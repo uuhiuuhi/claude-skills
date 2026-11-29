@@ -250,7 +250,7 @@ while :; do
       RE=""; [ -n "$BIZOK" ] && RE="(앞서 받은 답은 다른 커밋·문장·주제의 것 — 다시 물을 것) "
       hold "👤 업무 확인 필요 —$ASK$EFASK ${RE}질문: $BI (답을 받으면 businessApproved + businessApprovedKey=$AKEY)" "ask=$BI" "askTopics=$ASK$EFASK" "askKey=$AKEY"
     fi
-    say "👤 업무 확인 받음(${BOK:+$BIZOK}${BOK:-옛 승인 칸 $DBOK}) —$ASK$EFASK"
+    if [ -n "$BOK" ]; then say "👤 업무 확인 받음($BIZOK) —$ASK$EFASK"; else say "👤 업무 확인 — 옛 승인 칸으로 진행($DBOK) —$ASK$EFASK"; fi
   fi
   # ── ③ 합친 판 검사(요청 창이 이미 전체 검사를 했으므로 여기선 합친 결과가 깨지지 않았는지만)
   TREE=$(git rev-parse "$H^{tree}"); PC="$G/precheck/$ID.ok"
