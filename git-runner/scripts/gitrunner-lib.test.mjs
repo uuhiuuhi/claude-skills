@@ -105,6 +105,9 @@ test('비밀값 읽기 비교 — 공백·백틱도 이름으로 · 이름 없�
   assert.match(envDiff(dyn, ["const key = 'NEW'\nconst v = Deno.env.get(key)"]).unreadable, /정적으로 모름/)
   assert.deepEqual(envDiff(["// Deno.env.get('NEW') 는 나중에"], ["const v = Deno.env.get('NEW')"]).added, ['NEW'])
   assert.equal(envDiff(['// `Deno.env.get` 은 셋뿐'], ['// `Deno.env.get` 은 넷뿐']).unreadable, null)
+  // astra r2 — 블록 주석 뒤에 코드가 있는 줄은 코드 줄
+  assert.deepEqual(envDiff(["const v = Deno.env.get('OLD')"], ["/* 설정 */ const v = Deno.env.get('NEW')"]).added, ['NEW'])
+  assert.deepEqual(envDiff(['x'], [' * Deno.env.get(\'NEW\') 설명', ' */']).added, [])
 })
 
 test('A3 유일 색인 — 운영 중복 실측 질의(NULL 행 제외 · 조건 반영)', () => {
@@ -134,6 +137,9 @@ test('A3 색인 식 — 하위 질의·허용 밖 함수는 운영 질의를 만
   assert.match(uniquePlan('create unique index uq on public.t (pg_sleep(1));').bad, /허용 목록 밖/)
   assert.equal(unsafeExpr("status in ('a', 'b') and deleted_at is null"), null)
   assert.equal(unsafeExpr('lower(email)::text'), null)
+  assert.match(unsafeExpr('"pg_sleep"(30) is null'), /큰따옴표 이름 함수/)
+  // astra r2 — 한 줄로 만들 때 문자열 안 공백은 그대로
+  assert.match(uniquePlan("create unique index uq on t (a)\n where status = 'a  b';").items[0].sql, /status = 'a {2}b'/)
   // 여러 줄 조건 = 한 줄 질의
   const r = uniquePlan('create unique index uq on t (a)\n  where deleted_at is null\n  and archived_at is null;')
   assert.equal(r.items[0].sql.includes('\n'), false)

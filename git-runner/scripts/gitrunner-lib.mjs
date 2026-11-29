@@ -250,6 +250,14 @@ export function labelOnlyReason(diffText, newText) {
   return null
 }
 
+// 코드가 없는 주석 줄인가 — 「//」 로 시작하는 줄 · 블록 주석 시작·이음 줄 중 주석 끝 뒤에 코드가 없는 줄(astra r2 · 「주석 끝 뒤 코드」 줄은 코드 줄)
+export function isCommentOnlyLine(l) {
+  if (/^\s*\/\//.test(l)) return true
+  if (!/^\s*(\/\*|\*)/.test(l)) return false
+  const close = l.indexOf('*/')
+  return close === -1 || !/\S/.test(l.slice(close + 2))
+}
+
 /** 서버 기능 소스들 → { names: 글자 이름으로 읽는 환경값, other: Deno.serve·글자 환경값 읽기 밖의 Deno 사용 수 } */
 export function envAccess(texts) {
   const LIT = /\bDeno\s*\.\s*env\s*\.\s*get\s*\(\s*(['"`])([A-Za-z0-9_]+)\1\s*\)/g
@@ -257,11 +265,12 @@ export function envAccess(texts) {
   let other = 0
   for (const t of texts) {
     // 주석 줄(// · /* · * 로 시작)은 설명이라 세지 않는다 — 설명 속 이름을 진짜 읽기로 바꾸면 새 이름으로 잡힌다
-    const code = t.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).join('\n')
+    const code = t.split(/\r?\n/).filter((l) => !isCommentOnlyLine(l)).join('\n')
     let lit = 0
     for (const m of code.matchAll(LIT)) { names.add(m[2]); lit += 1 }
     const all = [...code.matchAll(/\bDeno\b/g)].length
-    const serve = [...code.matchAll(/\bDeno\s*\.\s*serve\s*\(/g)].length
+    // 비밀값과 무관한 사용: Deno.serve( · Deno.resolveDns( · 타입 선언 declare const Deno
+    const serve = [...code.matchAll(/\bDeno\s*\.\s*(?:serve|resolveDns)\s*\(|\bdeclare\s+const\s+Deno\b/g)].length
     other += all - lit - serve
   }
   return { names, other }
@@ -274,7 +283,7 @@ export function envDiff(beforeTexts, afterTexts) {
   return { added: [...b.names].filter((n) => !a.names.has(n)).sort(), unreadable: b.other > 0 ? `이름을 글자로 쓰지 않는 Deno 사용 ${b.other}곳(어떤 비밀값을 읽는지 정적으로 모름)` : null }
 }
 
-const oneLine = (q) => q.replace(/\s+/g, ' ').trim()
+const oneLine = (q) => q.split(/('(?:[^']|'')*')/).map((part, i) => (i % 2 ? part : part.replace(/\s+/g, ' '))).join('').trim()
 const SAFE_FN = new Set(['lower', 'upper', 'btrim', 'trim', 'coalesce', 'nullif', 'in'])  // in ( … ) 목록도 괄호가 붙는다
 const DENY_WORD = new Set(['select', 'from', 'with', 'union', 'exists', 'values', 'table', 'lateral', 'join', 'returning', 'into', 'case', 'when', 'execute', 'do', 'copy', 'perform', 'set', 'any', 'all', 'some', 'array'])
 /** 색인 식이 단순한지 — 칸 이름 · 글자/숫자 · 비교 · is [not] null · and/or/not · 괄호 · 형변환 · 허용 함수만. 아니면 이유 */
@@ -290,6 +299,7 @@ export function unsafeExpr(expr) {
   }
   for (let k = 0; k < toks.length; k += 1) {
     const t = toks[k]
+    if (t.startsWith('"') && toks[k + 1] === '(') return `큰따옴표 이름 함수 호출(${t})`
     if (!/^[A-Za-z_]/.test(t)) continue
     const w = t.toLowerCase()
     if (DENY_WORD.has(w)) return `쓸 수 없는 낱말(${t})`
