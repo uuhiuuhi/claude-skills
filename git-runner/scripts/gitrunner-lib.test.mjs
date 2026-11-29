@@ -108,6 +108,10 @@ test('비밀값 읽기 비교 — 공백·백틱도 이름으로 · 이름 없�
   // astra r2 — 블록 주석 뒤에 코드가 있는 줄은 코드 줄
   assert.deepEqual(envDiff(["const v = Deno.env.get('OLD')"], ["/* 설정 */ const v = Deno.env.get('NEW')"]).added, ['NEW'])
   assert.deepEqual(envDiff(['x'], [' * Deno.env.get(\'NEW\') 설명', ' */']).added, [])
+  // astra r3 — 앞 판의 주석 속 이름은 읽기가 아니다(같은 줄에 코드가 있어도)
+  assert.deepEqual(envDiff(["/* Deno.env.get('NEW') */ const v = 0"], ["const v = Deno.env.get('NEW')"]).added, ['NEW'])
+  assert.deepEqual(envDiff(["const u = 'https://x' // Deno.env.get('NEW')"], ["const u = 'https://x'; const v = Deno.env.get('NEW')"]).added, ['NEW'])
+  assert.deepEqual(envDiff(["const u = 'a//b'; const v = Deno.env.get('OLD')"], ["const u = 'a//b'; const v = Deno.env.get('OLD')"]).added, [])
 })
 
 test('A3 유일 색인 — 운영 중복 실측 질의(NULL 행 제외 · 조건 반영)', () => {

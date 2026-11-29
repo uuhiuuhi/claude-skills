@@ -259,13 +259,34 @@ export function isCommentOnlyLine(l) {
 }
 
 /** 서버 기능 소스들 → { names: 글자 이름으로 읽는 환경값, other: Deno.serve·글자 환경값 읽기 밖의 Deno 사용 수 } */
-export function envAccess(texts) {
+/** JS/TS 주석을 모두 지운다(문자열·템플릿 안은 그대로 · 정규식 글자는 모름 — 앞 판에만 쓴다: 틀려도 앞 판 이름이 줄어 더 많이 잡힌다) */
+export function stripJsComments(t) {
+  let out = ''
+  let i = 0
+  while (i < t.length) {
+    const c = t[i]
+    if (c === "'" || c === '"' || c === '`') {
+      let j = i + 1
+      while (j < t.length && t[j] !== c) j += t[j] === '\\' ? 2 : 1
+      out += t.slice(i, j + 1); i = j + 1; continue
+    }
+    if (c === '/' && t[i + 1] === '/') { const j = t.indexOf('\n', i); i = j === -1 ? t.length : j; continue }
+    if (c === '/' && t[i + 1] === '*') { const j = t.indexOf('*/', i + 2); out += ' '; i = j === -1 ? t.length : j + 2; continue }
+    out += c; i += 1
+  }
+  return out
+}
+
+/**
+ * 서버 기능 소스 → 환경값 읽기. mode = 'before'(주석 전부 지움 · astra r3) | 'after'(주석만 있는 줄만 뺌 — 남은 줄의 주석 속 읽기도 센다).
+ * 두 쪽 모두 「틀리면 더 많이 잡는」 쪽으로 기운다: 앞 판 이름은 적게, 뒤 판 이름·판독 불가는 많게.
+ */
+export function envAccess(texts, mode = 'after') {
   const LIT = /\bDeno\s*\.\s*env\s*\.\s*get\s*\(\s*(['"`])([A-Za-z0-9_]+)\1\s*\)/g
   const names = new Set()
   let other = 0
   for (const t of texts) {
-    // 주석 줄(// · /* · * 로 시작)은 설명이라 세지 않는다 — 설명 속 이름을 진짜 읽기로 바꾸면 새 이름으로 잡힌다
-    const code = t.split(/\r?\n/).filter((l) => !isCommentOnlyLine(l)).join('\n')
+    const code = mode === 'before' ? stripJsComments(t) : t.split(/\r?\n/).filter((l) => !isCommentOnlyLine(l)).join('\n')
     let lit = 0
     for (const m of code.matchAll(LIT)) { names.add(m[2]); lit += 1 }
     const all = [...code.matchAll(/\bDeno\b/g)].length
@@ -278,8 +299,8 @@ export function envAccess(texts) {
 
 /** 앞·뒤 판의 환경값 읽기 비교 → 새 이름 목록과 판독 불가 이유 */
 export function envDiff(beforeTexts, afterTexts) {
-  const a = envAccess(beforeTexts)
-  const b = envAccess(afterTexts)
+  const a = envAccess(beforeTexts, 'before')
+  const b = envAccess(afterTexts, 'after')
   return { added: [...b.names].filter((n) => !a.names.has(n)).sort(), unreadable: b.other > 0 ? `이름을 글자로 쓰지 않는 Deno 사용 ${b.other}곳(어떤 비밀값을 읽는지 정적으로 모름)` : null }
 }
 
