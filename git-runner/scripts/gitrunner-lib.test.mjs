@@ -1,0 +1,141 @@
+// 깃러너 C안(👤 2026-11-29 「추천으로」) 판정 함수 시험 — node --test git-runner/scripts/gitrunner-lib.test.mjs
+// 🔴 거짓 통과가 거짓 멈춤보다 위험하다: 애매하면 전부 「멈춤(이유 있음)」 쪽이어야 한다. DB·네트워크 0.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { dbPlan, envDiff, labelOnlyReason, parseConstraintDef, rowsOf, sqlStatements, topicOf, uniquePlan, unsafeExpr, widenMismatch, widenSql } from './gitrunner-lib.mjs'
+
+test('운영 읽기 결과 — 앞 경고 줄을 건너뛰고 배열·rows 둘 다 읽는다', () => {
+  assert.deepEqual(rowsOf('Warning: deprecated\nTarget: project x\n[\n  {"def": "a"}\n]\n'), [{ def: 'a' }])
+  assert.deepEqual(rowsOf('{"rows":[{"dup":0}]}'), [{ dup: 0 }])
+  // CLI 3.x 실물 모양(11-29 운영 읽기) — 경계 표식·경고 칸 + 뒤에 새 판 안내 2줄
+  assert.deepEqual(rowsOf('Warning: x\nTarget: project p (not the linked project)\n{\n  "boundary": "b",\n  "rows": [\n    {\n      "def": "CHECK (1)"\n    }\n  ],\n  "warning": "w"\n}\nA new version of Supabase CLI is available: v3.4.0\nWe recommend updating'), [{ def: 'CHECK (1)' }])
+  assert.equal(rowsOf('error: login'), null)
+  assert.equal(rowsOf('[ broken'), null)
+})
+
+test('A1 실측 질의 — 이름이 단순할 때만', () => {
+  assert.match(widenSql('public.notifications', 'notifications_type_check'), /conname = 'notifications_type_check'/)
+  assert.equal(widenSql('public.x; drop', 'c'), null)
+  assert.equal(widenSql('public.x', "c'--"), null)
+})
+
+test('pg_get_constraintdef 읽기 — text · varchar · 값 1개 · 그 밖은 null', () => {
+  assert.deepEqual(parseConstraintDef("CHECK ((type = ANY (ARRAY['a'::text, 'b''c'::text])))"), { column: 'type', values: ['a', "b'c"] })
+  assert.deepEqual(parseConstraintDef("CHECK (((kind)::text = ANY ((ARRAY['x'::character varying, 'y'::character varying])::text[])))"), { column: 'kind', values: ['x', 'y'] })
+  assert.deepEqual(parseConstraintDef("CHECK ((type = 'a'::text))"), { column: 'type', values: ['a'] })
+  assert.equal(parseConstraintDef("CHECK (((type = ANY (ARRAY['a'::text])) OR (type IS NULL)))"), null)
+  assert.equal(parseConstraintDef("CHECK ((type = ANY (ARRAY['a'::text]))) NOT VALID"), null)
+  assert.equal(parseConstraintDef('CHECK ((char_length(type) < 10))'), null)
+})
+
+const ITEM = { constraint: 'notifications_type_check', column: 'type', prev: ['a', 'b'], next: ['a', 'b', 'c'] }
+test('A1 대조 — 운영 = 직전 원문 · 새 목록이 다 품으면 통과', () => {
+  assert.equal(widenMismatch(ITEM, [{ def: "CHECK ((type = ANY (ARRAY['b'::text, 'a'::text])))" }]), null)
+})
+test('A1 대조 — 하나라도 다르면 멈춤', () => {
+  assert.match(widenMismatch(ITEM, [{ def: "CHECK ((type = ANY (ARRAY['a'::text, 'b'::text, 'z'::text])))" }]), /운영에만 z/)
+  assert.match(widenMismatch(ITEM, [{ def: "CHECK ((type = ANY (ARRAY['a'::text])))" }]), /원문에만 b/)
+  assert.match(widenMismatch(ITEM, [{ def: "CHECK ((kind = ANY (ARRAY['a'::text, 'b'::text])))" }]), /칸/)
+  assert.match(widenMismatch(ITEM, []), /0개/)
+  assert.match(widenMismatch(ITEM, null), /읽기 실패/)
+  assert.match(widenMismatch(ITEM, [{ def: 'CHECK ((x > 0))' }]), /읽지 못함/)
+  // 원문 판정이 틀려 새 목록이 운영 값을 빼는 경우도 막는다
+  assert.match(widenMismatch({ ...ITEM, next: ['a', 'c'] }, [{ def: "CHECK ((type = ANY (ARRAY['a'::text, 'b'::text])))" }]), /뺌/)
+})
+
+test('질문 주제 — 업무 말 4가지 · 나머지는 깃러너 창 기술 확인', () => {
+  assert.equal(topicOf('능동 객체(cron.schedule)'), '예약 실행·자동 알림/발송 켜기')
+  assert.equal(topicOf('트리거 생성'), '예약 실행·자동 알림/발송 켜기')
+  assert.equal(topicOf('DELETE(기존 자료)'), '기존 자료 바꾸기·지우기')
+  assert.equal(topicOf('DROP'), '자료 칸·표 없애기·바꾸기')
+  assert.equal(topicOf('RLS 축소(RESTRICTIVE 정책)'), '권한 줄이기')
+  assert.equal(topicOf('알 수 없는 문장'), null)
+  assert.equal(topicOf('판정 불가 — 사람 확인(DO 블록)'), null)
+})
+
+test('판정 보고서 → 넓히기 · 질문 · 기술 확인', () => {
+  const p = dbPlan({ files: [
+    { name: 'a.sql', verdict: 'additive', findings: [] },
+    { name: 'b.sql', verdict: 'widening', findings: [], widening: [{ table: 'public.n', constraint: 'n_type_check', column: 'type', prev: ['a'], next: ['a', 'b'], added: ['b'] }] },
+    { name: 'c.sql', verdict: 'approval', findings: [{ kind: '능동 객체(cron.schedule)' }, { kind: '능동 객체(cron.schedule)' }] },
+    { name: 'd.sql', verdict: 'approval', findings: [{ kind: '알 수 없는 문장' }] },
+  ] })
+  assert.deepEqual(p.widen.map((w) => [w.file, w.constraint]), [['b.sql', 'n_type_check']])
+  assert.deepEqual(p.ask, [{ file: 'c.sql', topic: '예약 실행·자동 알림/발송 켜기' }])
+  assert.deepEqual(p.tech, [{ file: 'd.sql', kind: '알 수 없는 문장' }])
+})
+
+const POLICY = [
+  "import x from './y.ts'",                                                   // 1
+  'export const TEAMS_TYPE_LABELS: Record<string, string> = {',               // 2
+  "  assigned: '배정되었습니다',",                                             // 3
+  '  // 5.56 휴면 라벨',                                                      // 4
+  "  attendance_daily_summary: '오늘 근태 아침 요약이 준비되었습니다',",       // 5
+  "  lead: '새 문의',",                                                         // 6
+  '}',                                                                         // 7
+  'export function send() { return 1 }',                                       // 8
+].join('\n')
+const diff = (body) => `diff --git a/supabase/functions/outbox-dispatch/policy.ts b/supabase/functions/outbox-dispatch/policy.ts\nindex 1..2 100644\n--- a/supabase/functions/outbox-dispatch/policy.ts\n+++ b/supabase/functions/outbox-dispatch/policy.ts\n${body}\n`
+test('A2 이름표 — 사전 안 줄 더하기만이면 통과(5.56 모양)', () => {
+  assert.equal(labelOnlyReason(diff("@@ -3,0 +4,2 @@\n+  // 5.56 휴면 라벨\n+  attendance_daily_summary: '오늘 근태 아침 요약이 준비되었습니다',"), () => POLICY), null)
+})
+test('A2 이름표 — 발송 논리가 바뀌면 멈춤', () => {
+  assert.match(labelOnlyReason(diff("@@ -8 +8 @@\n-export function send() { return 1 }\n+export function send() { return 2 }"), () => POLICY), /지운 줄/)
+  assert.match(labelOnlyReason(diff('@@ -7,0 +8,1 @@\n+export function send() { return 1 }'), () => POLICY), /사전 밖/)
+  assert.match(labelOnlyReason(diff('@@ -5,0 +6,1 @@\n+  lead: `${x}`,'), () => POLICY), /모양이 아님/)
+  assert.match(labelOnlyReason(diff("@@ -5,0 +6,1 @@\n+  lead: '새' + send(),"), () => POLICY), /모양이 아님/)
+  assert.match(labelOnlyReason('diff --git a/supabase/functions/outbox-dispatch/new.ts b/supabase/functions/outbox-dispatch/new.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+x', () => ''), /파일 추가/)
+  assert.match(labelOnlyReason('', () => ''), /바뀐 줄 없음/)
+})
+test('A2 이름표 — 기존 키를 한 줄 더 적어 덮어쓰기 · 허용 목록 밖 파일 = 멈춤(sol r1)', () => {
+  const dup = POLICY.replace("  lead: '새 문의',", "  lead: '새 문의',\n  assigned: '다른 문구',")
+  assert.match(labelOnlyReason(diff("@@ -6,0 +7,1 @@\n+  assigned: '다른 문구',"), () => dup), /두 번 이상/)
+  const other = 'diff --git a/supabase/functions/outbox-dispatch/x.ts b/supabase/functions/outbox-dispatch/x.ts\nindex 1..2 100644\n@@ -2,0 +3,1 @@\n+  a: \'b\','
+  assert.match(labelOnlyReason(other, () => 'export const X_LABELS = {\n  c: \'d\',\n  a: \'b\',\n}'), /허용 목록 밖/)
+})
+
+test('비밀값 읽기 비교 — 공백·백틱도 이름으로 · 이름 없는 읽기는 판독 불가(sol r1)', () => {
+  const before = ["const a = Deno.env.get('A')\nDeno.serve(() => 1)"]
+  assert.deepEqual(envDiff(before, ["const a = Deno.env.get('A')\nconst b = Deno.env.get( `NEW_TOKEN` )\nDeno.serve(() => 1)"]), { added: ['NEW_TOKEN'], unreadable: null })
+  assert.match(envDiff(before, ["const a = Deno.env.get('A')\nconst all = Deno.env.toObject()\nDeno.serve(() => 1)"]).unreadable, /Deno 사용/)
+  assert.match(envDiff(before, ["const a = Deno.env.get('A')\nconst k = 'X'; const v = Deno.env.get(k)\nDeno.serve(() => 1)"]).unreadable, /Deno 사용/)
+  assert.deepEqual(envDiff(before, before), { added: [], unreadable: null })
+  // astra r1 — 이름 없는 읽기는 개수가 같아도(문자열만 바꿔도) 판독 불가 · 설명 줄 속 이름을 진짜 읽기로 바꾸면 새 이름
+  const dyn = ["const key = 'OLD'\nconst v = Deno.env.get(key)"]
+  assert.match(envDiff(dyn, ["const key = 'NEW'\nconst v = Deno.env.get(key)"]).unreadable, /정적으로 모름/)
+  assert.deepEqual(envDiff(["// Deno.env.get('NEW') 는 나중에"], ["const v = Deno.env.get('NEW')"]).added, ['NEW'])
+  assert.equal(envDiff(['// `Deno.env.get` 은 셋뿐'], ['// `Deno.env.get` 은 넷뿐']).unreadable, null)
+})
+
+test('A3 유일 색인 — 운영 중복 실측 질의(NULL 행 제외 · 조건 반영)', () => {
+  assert.match(uniquePlan('create unique index if not exists q on t (a);').bad, /if not exists/)
+  const r = uniquePlan('create unique index q_no_uniq on public.quotes (company_id, lower(doc_no)) where deleted_at is null;')
+  assert.equal(r.items.length, 1)
+  assert.equal(r.items[0].table, 'public.quotes')
+  assert.equal(r.items[0].sql, 'select count(*)::int as dup from (select 1 from public.quotes where (company_id) is not null and (lower(doc_no)) is not null and (deleted_at is null) group by company_id, lower(doc_no) having count(*) > 1) x')
+  assert.match(uniquePlan('create unique index x on t (a) nulls not distinct;').items[0].sql, /from public\.t group by a having/)
+  assert.deepEqual(uniquePlan('create index x on t (a);').items, [])
+})
+test('A3 유일 색인 — 읽지 못하면 멈춤', () => {
+  assert.ok(uniquePlan('create unique index concurrently x on t (a);').bad)
+  assert.ok(uniquePlan('create unique index x on t using gin (a);').bad)
+  assert.ok(uniquePlan('create unique index x on t (a desc);').bad)
+  assert.ok(uniquePlan("create unique index x on t ((a || 'x'));").bad)
+  assert.ok(uniquePlan('create unique index x on t (a) include (b);').bad)
+})
+
+test('SQL 훑기 — 문자열 속 -- · ; 는 주석·문장 끝이 아니다(astra r1)', () => {
+  assert.deepEqual(sqlStatements("insert into m(v) values ('--'); create unique index uq on t(a);").map((x) => x.trim()), ["insert into m(v) values ('--')", 'create unique index uq on t(a)'])
+  assert.deepEqual(sqlStatements("select 'a;b'; -- 주석 ; \ncreate function f() returns int as $f$ select 1; $f$ language sql;").map((x) => x.trim()), ["select 'a;b'", 'create function f() returns int as $$ language sql'])
+  assert.match(uniquePlan("insert into m(v) values ('--'); create unique index if not exists uq on t(a);").bad, /if not exists/)
+})
+test('A3 색인 식 — 하위 질의·허용 밖 함수는 운영 질의를 만들지 않는다(astra r1)', () => {
+  assert.match(uniquePlan('create unique index uq on public.t(a) where (select true from pg_sleep(30));').bad, /쓸 수 없는 낱말|허용 목록 밖/)
+  assert.match(uniquePlan('create unique index uq on public.t (pg_sleep(1));').bad, /허용 목록 밖/)
+  assert.equal(unsafeExpr("status in ('a', 'b') and deleted_at is null"), null)
+  assert.equal(unsafeExpr('lower(email)::text'), null)
+  // 여러 줄 조건 = 한 줄 질의
+  const r = uniquePlan('create unique index uq on t (a)\n  where deleted_at is null\n  and archived_at is null;')
+  assert.equal(r.items[0].sql.includes('\n'), false)
+  assert.match(r.items[0].sql, /\(deleted_at is null and archived_at is null\)/)
+})

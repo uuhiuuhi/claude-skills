@@ -3,16 +3,23 @@
 # (👤 2026-11-11 「깃러너 = 배포·main 전담 · 요청 오면 바로 main 먼저 → 배포 · 운영 DB 덧셈도 예약 작업이 직접」)
 # 실행 = 예약 작업 BaroOS-gitrunner(1분마다 · 요청 없으면 바로 끝) 또는 손으로 `bash gitrunner.sh`.
 # 요청서 양식 = 같은 폴더 REQUEST-FORM.md · 넣는 곳 = queue/ · 결과 = done/<id>.result.json(성공) · held/<id>.result.json(멈춤 = 깃러너 창 몫)
-# 멈추는 경우(아무것도 올리지 않음): 합치기 충돌 · 검사 RED · 덧셈 아닌 DB 변경 · Edge Function 변경 · 유일 색인 · 운영 DB 로그인 실패.
+# 멈추는 경우(아무것도 올리지 않음): 합치기 충돌 · 검사 RED · 👤 업무 확인이 필요한 변경(예약 실행·발송 켜기 · 자료 삭제·변경 · 칸·표 없애기 · 권한 축소 ·
+#   새 서버 기능 · 발송 방식 변경 · 새 비밀값 — 요청서 businessImpact 문장으로 묻는다) · 판정기가 읽지 못한 문장 · 운영 실측 불일치 · 운영 DB 로그인 실패.
+# 자동(👤 2026-11-29 C안): 덧셈 · 허용 값 목록 넓히기(운영 실측 = 직전 정의) · 발송 함수 이름표 줄 더하기 · 유일 색인(운영 중복 0 실측) · 기존 서버 기능 수정.
 # 연습: GR_DRY=1(푸시·DB·배포 끔 — 합치기·검사·판정까지만)
+#   판정만 연습(👤 2026-11-29 C안 확인용 · 대기열·held/·STATUS.log 무변경): GR_DRY=1 GR_DRY_REQ=<요청서 파일> [GR_DRY_MAIN=<그때 main>]
+#     [GR_DRY_LEDGER_EMPTY=1 = 운영 장부에 아직 없다고 보고 판정] [GR_DRY_FAKE_WIDEN=<운영 읽기 결과 파일> = 목록 넓히기 실측 대신 그 파일]
+#     → 검사(③)는 건너뛰고 결과는 dry/<id>.result.json
 set -uo pipefail
 export PATH="/c/nvm4w/nodejs:$PATH"
 B=/c/Users/user/.baroos-auto; G=$B/gitrunner; M=/c/Projects/jng-os; W=/c/Projects/jng-os-gitrunner
 PROD=eubtqkueostvgmvschfa; DEV=dahsgpporxvdstqayqla; SITE=https://baro.jngsystem.co.kr
 SB="/c/Users/user/.baroos-auto/bin/supabase.exe"  # 11-17: npx 임시 폴더가 지워져 멈춤 → 고정 폴더 복사본(3.1.0 · 앱 제어 허용판)
 LIB="$G/gitrunner-lib.mjs"; DRY=${GR_DRY:-0}
-SEND_EF="outbox-dispatch marketing-publish"  # 👤 11-12: 발송 담당 서버 기능은 코드 수정도 계속 👤 승인(외부 발송 · 절대 제약 1)
-mkdir -p "$G/queue" "$G/running" "$G/done" "$G/held" "$G/logs"
+DRYREQ=0; [ "$DRY" = 1 ] && [ -n "${GR_DRY_REQ:-}" ] && DRYREQ=1
+PRE=0  # 미리 검사 표시(아래 배포 안 하는 시간에만 1) — 바깥 환경값을 물려받지 않는다(sol r1)
+SEND_EF="outbox-dispatch marketing-publish"  # 👤 11-12: 발송 담당 서버 기능 — 👤 11-29 C안: 알림 이름표 줄 더하기만이면 자동 · 발송 논리가 바뀌면 👤 업무 확인(절대 제약 1)
+mkdir -p "$G/queue" "$G/running" "$G/done" "$G/held" "$G/logs" "$G/dry"
 LOG="$G/logs/gitrunner-$(date +%Y%m%d).log"
 say() { echo "$(date '+%F %T') [깃러너] $*" | tee -a "$LOG"; }
 
@@ -28,13 +35,13 @@ echo $$ > "$LK/pid"; trap 'rm -rf "$LK"' EXIT
 # ── 처리 순서(👤 2026-11-13): 배포 뒤 대화 창이 후속 작업을 기다리는 요청("waitingFollowUp": "<무엇을 기다리나>")을 먼저 · 그 안과 나머지는 이름 순서
 qlist() { local q; for q in $(ls "$G/queue"/*.json 2>/dev/null | sort); do [ -n "$(node "$LIB" get "$q" waitingFollowUp 2>/dev/null)" ] && echo "$q"; done
   for q in $(ls "$G/queue"/*.json 2>/dev/null | sort); do [ -n "$(node "$LIB" get "$q" waitingFollowUp 2>/dev/null)" ] || echo "$q"; done; }
-REQ=$(qlist | head -1); [ -n "$REQ" ] || exit 0
+REQ=$(qlist | head -1); [ "$DRYREQ" = 1 ] && REQ=$GR_DRY_REQ; [ -n "$REQ" ] || exit 0
 # ── 배포 안 하는 시간(👤 2026-11-11 · 끝 18:10→19:00 👤 2026-11-13): 평일 08:50~12:00 · 13:00~19:00 — 사람이 요청한 건("humanRequested": true)만 처리 · 나머지는 미리 검사 · 배포 가능 시간엔 묻지 않고 바로 진행
 HM=$((10#$(date +%H%M)))
 # 토·일·공휴일은 시간 지정 없이 바로 배포(👤 2026-11-14) — 공휴일 = 이 폴더 holidays.txt 의 YYYY-MM-DD 줄(대체공휴일·임시공휴일은 그 파일에 더한다)
 FREE_DAY=0; [ "$(date +%u)" -ge 6 ] && FREE_DAY=1
 tr -d "\r" < "$G/holidays.txt" 2>/dev/null | grep -qx "$(date +%F)" && FREE_DAY=1
-if [ "${QUIET_HOURS:-1}" = 1 ] && [ $FREE_DAY = 0 ] && { { [ $HM -ge 850 ] && [ $HM -lt 1200 ]; } || { [ $HM -ge 1300 ] && [ $HM -lt 1900 ]; }; }; then
+if [ "$DRYREQ" = 0 ] && [ "${QUIET_HOURS:-1}" = 1 ] && [ $FREE_DAY = 0 ] && { { [ $HM -ge 850 ] && [ $HM -lt 1200 ]; } || { [ $HM -ge 1300 ] && [ $HM -lt 1900 ]; }; }; then
   # 사람 요청은 깃러너 창이 「배포 진행합니다」 확인 칩으로 👤 재확인을 받아 "humanConfirmed" 를 적은 것만(👤 2026-11-13 — 말이 엇갈려 원치 않은 배포가 나간 사례)
   REQ=""; for q in $(qlist); do
     [ "$(node "$LIB" get "$q" humanRequested 2>/dev/null)" = true ] && [ -n "$(node "$LIB" get "$q" humanConfirmed 2>/dev/null)" ] && { REQ=$q; break; }
@@ -52,15 +59,27 @@ if [ "${QUIET_HOURS:-1}" = 1 ] && [ $FREE_DAY = 0 ] && { { [ $HM -ge 850 ] && [ 
 fi
 PRE=${PRE:-0}; mkdir -p "$G/precheck"
 ID=$(basename "$REQ" .json); RUN="$G/running/$ID.json"
-if [ "$PRE" = 1 ]; then cp "$REQ" "$RUN"; else mv "$REQ" "$RUN"; fi
+if [ "$PRE" = 1 ] || [ "$DRYREQ" = 1 ]; then cp "$REQ" "$RUN"; else mv "$REQ" "$RUN"; fi
 REL="$B/archive/release-$(date +%Y-%m-%d)-gitrunner-$ID"; mkdir -p "$REL"; cp "$RUN" "$REL/request.json"
 get() { node "$LIB" get "$RUN" "$1"; }
+prod_ro() { timeout 180 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --read-only --project-ref $PROD "$1" 2>&1; }  # 운영 DB 읽기 전용
+ledger_have() {  # $@ = 마이그레이션 파일 → 운영 장부에 이미 있는 판 번호(줄마다) · 읽기 실패 = exit 1
+  local vers inl qo try
+  vers=$(for f in "$@"; do basename "$f" | cut -d_ -f1; done | grep -xE '[0-9]{14}'); [ -n "$vers" ] || return 1; inl=$(echo "$vers" | sed "s/.*/'&'/" | paste -sd,)
+  for try in 1 2 3; do
+    qo=$(prod_ro "select version from supabase_migrations.schema_migrations where version in ($inl)")
+    echo "$qo" | grep -qE '"rows"|^\[\]$|"version"' && break; sleep 10
+  done
+  echo "$qo" | grep -qE '"rows"|^\[\]$|"version"' || return 1
+  echo "$qo" | grep -oE '"version": *"[0-9]{14}"' | grep -oE '[0-9]{14}' | sort -u
+  return 0  # 아직 하나도 적용 안 됨 = 빈 목록(정상 · astra r1)
+}
 finish() {  # $1 = done|held · $2 = 한 줄 · 나머지 = 키=값
-  local st=$1 line=$2; shift 2; local dir=$G/$st; [ "$st" = done ] || dir=$G/held
-  [ "$PRE" = 1 ] && { rm -f "$REQ" "$G/precheck/$ID.ok"; line="미리 검사 멈춤 — $line"; }   # 미리 검사에서 걸리면 대기열에서 빼서 멈춤 칸으로(요청 창이 고칠 시간)
+  local st=$1 line=$2; shift 2; local dir=$G/$st; [ "$st" = done ] || dir=$G/held; [ "$DRYREQ" = 1 ] && dir=$G/dry
+  [ "$PRE" = 1 ] && [ "$DRYREQ" = 0 ] && { rm -f "$REQ" "$G/precheck/$ID.ok"; line="미리 검사 멈춤 — $line"; }   # 미리 검사에서 걸리면 대기열에서 빼서 멈춤 칸으로(요청 창이 고칠 시간)
   node "$LIB" result "$RUN" "$RUN.result.json" "$st" "$line" "release=$REL" "$@"
   mv "$RUN" "$dir/$ID.json"; mv "$RUN.result.json" "$dir/$ID.result.json"
-  printf '%s · %s · %s · %s\n' "$(date '+%F %T')" "$ID" "$st" "$line" >> "$G/STATUS.log"
+  [ "$DRYREQ" = 1 ] || printf '%s · %s · %s · %s\n' "$(date '+%F %T')" "$ID" "$st" "$line" >> "$G/STATUS.log"
   say "$( [ "$st" = done ] && echo ✅ || echo ⏸ ) $ID — $line"; exit 0
 }
 hold() { finish held "$@"; }
@@ -77,7 +96,8 @@ tries=0
 while :; do
   tries=$((tries+1)); [ $tries -le 3 ] || hold "main 이 계속 움직여 3번 다 푸시 거절됨"
   git reset -q --hard; git clean -q -fd -e node_modules -e .env.production -e .env.local -e public/manual
-  OM=$(git rev-parse origin/main); git checkout -q --detach "$OM" || hold "main 판으로 옮기기 실패"
+  OM=$(git rev-parse origin/main); [ "$DRYREQ" = 1 ] && [ -n "${GR_DRY_MAIN:-}" ] && OM=$(git rev-parse "$GR_DRY_MAIN")
+  git checkout -q --detach "$OM" || hold "main 판으로 옮기기 실패"
   # ── ① 최신 main 과 합치기
   if git merge-base --is-ancestor "$C" "$OM"; then MODE=already
   elif git merge-base --is-ancestor "$OM" "$C"; then MODE=ff; git merge -q --ff-only "$C" || hold "앞으로 감기 실패"
@@ -100,54 +120,143 @@ while :; do
   CH=$(git diff --name-only "$OM" "$H")
   [ -n "$CH" ] || [ "$MODE" = already ] || hold "바뀐 파일 0"
   # 11-18: 재시도(main 에 이미 있음)면 OM..H 가 비어 EF 배포를 건너뛰었다 — 요청 기준(base)부터 바뀐 파일을 센다
-  if [ "$MODE" = already ]; then BS0=$(get base 2>/dev/null); git cat-file -e "$BS0^{commit}" 2>/dev/null && CH=$(git diff --name-only "$BS0" "$C"); fi
-  # ── ② 판정: Edge Function · DB
+  if [ "$MODE" = already ]; then
+    BS0=$(get base 2>/dev/null); { echo "$BS0" | grep -qxE '[0-9a-f]{40}' && git cat-file -e "$BS0^{commit}" 2>/dev/null && git merge-base --is-ancestor "$BS0" "$C"; } \
+      || hold "재시도(main 에 이미 있음)인데 요청 기준(base)이 없거나 요청 커밋의 조상이 아님 — 바뀐 범위를 알 수 없어 멈춤(깃러너 창 확인)"
+    CH=$(git diff --name-only "$BS0" "$C")
+  fi
+  # ── ② 판정(C안 · 👤 2026-11-29 「추천으로」): 기술 판정은 자동 검사 · 👤 에게는 업무 영향 질문만
+  #   ASK  = 👤 업무 질문 주제(요청서 businessImpact 문장을 깃러너 창이 그대로 묻는다 → businessApproved)
+  #   TECH = 판정기가 읽지 못한 DB 문장(깃러너 창이 직접 확인 → techChecked · 👤 질문 아님)
+  #   옛 칸 efApproved·dbApproved(11-11~11-29)가 적힌 요청은 종전대로 통과한다
+  BIZOK=$(get businessApproved 2>/dev/null); [ "$BIZOK" = false ] && BIZOK=""
+  EFOLD=$(get efApproved 2>/dev/null); [ "$EFOLD" = false ] && EFOLD=""; EFOK=""
+  DBOK=$(get dbApproved 2>/dev/null); [ "$DBOK" = false ] && DBOK=""
+  TECHOK=$(get techChecked 2>/dev/null); [ "$TECHOK" = false ] && TECHOK=""
+  ASK=""; EFASK=""; TECH=""; TECHEF=""; BS=""; TGDONE=""  # BS0 = 위 재시도 확인에서 정함
+  # 확인 기록은 이 요청 내용에 묶는다(sol r1) — 열쇠 = 요청 커밋 + (업무 영향 문장) + 주제 이름. 커밋·문장·주제가 바뀌면 다시 묻는다
+  akey() { printf '%s|%s|%s' "$C" "$1" "$(echo "$2" | sed 's/([^)]*)//g')" | sha256sum | cut -c1-12; }
+  # 깃러너 창 기술 확인(C · 👤 질문 아님) — 판정기가 읽지 못한 DB 문장 · 서버 기능 비밀값 판독 불가
+  tech_gate() {
+    [ -n "$TECH" ] || return 0
+    local tk; tk=$(akey "" "$TECH")
+    if [ -n "$TECHOK" ] && [ "$(get techCheckedKey 2>/dev/null)" = "$tk" ]; then [ -n "$TGDONE" ] || say "판정기가 읽지 못한 문장 — 깃러너 창 확인 기록으로 진행($TECHOK)"
+    elif [ -n "$DBOK" ] && [ -z "$TECHEF" ]; then [ -n "$TGDONE" ] || say "판정기가 읽지 못한 DB 문장 — 옛 승인 칸으로 진행($DBOK)"
+    else hold "판정기가 읽지 못한 문장 — 깃러너 창이 직접 확인(👤 질문 아님 · 확인 뒤 techChecked + techCheckedKey=$tk):$TECH 판정 $REL/additive-check.txt" "additive=$ACRC" "techKey=$tk"; fi
+    TGDONE=1
+  }
+  # 비교 기준 — 재시도(main 에 이미 있음)면 main..H 가 비어 새 함수·새 비밀값·이름표 판정이 헛돈다 → 요청 기준(base)..요청 커밋
+  EFA=$OM; EFB=$H
+  if [ "$MODE" = already ]; then BS0=$(get base 2>/dev/null); git cat-file -e "$BS0^{commit}" 2>/dev/null && { EFA=$BS0; EFB=$C; }; fi
   EF=$(echo "$CH" | grep '^supabase/functions/' | cut -d/ -f3 | sort -u | grep -v '^_shared$' | tr '\n' ' ')
   echo "$CH" | grep -q '^supabase/functions/_shared/' && EF="$EF(공용 _shared 바뀜)"
-  EFOK=$(get efApproved 2>/dev/null)  # 👤 11-11 16시: 깃러너 창이 efApproved 에 승인 원문·시각을 적은 요청만 EF 를 DB 다음·화면 전에 배포(_shared 바뀜은 여전히 멈춤)
-  # 👤 11-12 07:3x: 기존 Edge Function 코드 수정은 자동 배포 — 조건 = 교차 검토 기록(crossReview) · 검사 통과 · 배포 뒤 익명 401/403 · 실패면 직전 main 판으로 되돌림
-  #   계속 👤 승인(efApproved) = 새 Edge Function · 새 비밀값 이름(Deno.env.get) · 공용 _shared · 발송 담당 함수(SEND_EF) — pg_cron·발송 트리거는 DB 판정기가 멈춘다
   if [ -n "${EF// /}" ]; then
-    echo "$EF" | grep -q '_shared' && hold "Edge Function 공용 _shared 바뀜 — 👤 승인 밖(깃러너 창이 처리): $EF" "ef=$EF"
-    if [ -n "$EFOK" ] && [ "$EFOK" != false ]; then say "Edge Function 변경 — 👤 승인으로 진행($EFOK): $EF"
+    echo "$EF" | grep -q '_shared' && hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $EF" "ef=$EF"
+    [ "$MODE" = already ] && [ "$EFA" = "$OM" ] && [ -z "$EFOLD" ] && hold "재시도(main 에 이미 있음)인데 요청 기준(base)이 없어 서버 기능 판정 불가 — 깃러너 창 확인: $EF" "ef=$EF"
+    if [ -n "$EFOLD" ]; then EFOK=$EFOLD; say "Edge Function 변경 — 옛 승인 칸으로 진행($EFOLD): $EF"
     else
-      WHY=""
       for f in $EF; do
-        git cat-file -e "$OM:supabase/functions/$f/index.ts" 2>/dev/null || WHY="$WHY 새 서버 기능 $f ·"
-        case " $SEND_EF " in *" $f "*) WHY="$WHY 발송 담당 $f ·";; esac
-        NS=$(comm -13 <(git grep -ohE "Deno\.env\.get\(['\"][A-Z0-9_]+" "$OM" -- "supabase/functions/$f" 2>/dev/null | sed 's/.*[(]["'"'"']//' | sort -u)                       <(git grep -ohE "Deno\.env\.get\(['\"][A-Z0-9_]+" "$H" -- "supabase/functions/$f" 2>/dev/null | sed 's/.*[(]["'"'"']//' | sort -u) | tr '\n' ' ')
-        [ -z "${NS// /}" ] || WHY="$WHY $f 새 비밀값 이름($NS) ·"
+        git cat-file -e "$EFA:supabase/functions/$f/index.ts" 2>/dev/null || EFASK="$EFASK 새 서버 기능 만들기($f) ·"
+        case " $SEND_EF " in *" $f "*)  # A2: 발송 담당 함수 = 이름표 사전 줄 더하기뿐이면 자동 · 발송 논리가 바뀌면 👤
+          if LO=$(node "$LIB" label-only "$EFA" "$EFB" "$f" 2>&1); then say "발송 담당 $f — 알림 이름표 줄 더하기만(발송 논리 그대로) · 자동"
+          else EFASK="$EFASK 고객·직원에게 나가는 발송 방식 바꾸기($f — $LO) ·"; fi;;
+        esac
+        ED=$(node "$LIB" env-diff "$EFA" "$EFB" "$f" 2>&1); NS=$(echo "$ED" | grep -v '^?' | tr '\n' ' '); NU=$(echo "$ED" | grep '^?' | cut -c2-)
+        [ -z "${NS// /}" ] || EFASK="$EFASK 새 비밀값 쓰기($f: $NS) ·"
+        [ -z "$NU" ] || { TECH="$TECH 서버 기능 $f 비밀값 읽기 판독 불가: $NU ·"; TECHEF=1; }
       done
-      XR=$(get crossReview 2>/dev/null); { [ -n "$XR" ] && [ "$XR" != false ]; } || WHY="$WHY 교차 검토 기록(crossReview) 없음 ·"
-      [ -z "$WHY" ] || hold "Edge Function 변경 — 자동 배포 조건 밖(👤 승인 · 깃러너 창이 처리):$WHY 대상 $EF" "ef=$EF"
-      EFOK="자동(기존 서버 기능 수정 · 교차 검토 $XR)"; say "Edge Function 변경 — 기존 서버 기능 수정 · 자동 배포: $EF"
+      XR=$(get crossReview 2>/dev/null); { [ -n "$XR" ] && [ "$XR" != false ]; } || hold "Edge Function 변경인데 교차 검토 기록(crossReview) 없음 — 요청 창이 채워 다시 넣을 것: $EF" "ef=$EF"
+      EFOK="자동(교차 검토 $XR)"
     fi
   fi
   NEWM=$(git diff --name-only --diff-filter=A "$OM" "$H" -- supabase/migrations/ | grep '\.sql$')
   if [ "$MODE" = already ]; then  # 👤 11-11 13:18 재시도 때 main 이 이미 올라가 있어 DB 적용을 건너뛰고 화면만 나갔다 — 요청 기준(base)부터 다시 센다(운영 장부에 있는 것은 ⑤가 뺀다)
-    BS=$(get base 2>/dev/null); git cat-file -e "$BS^{commit}" 2>/dev/null || BS=$(git merge-base "$C" "$OM~1" 2>/dev/null)
+    BS=$BS0  # 위에서 유효성 확인(대체값 없음 · astra r1)
     [ -n "$BS" ] && NEWM=$(git diff --name-only --diff-filter=A "$BS" "$C" -- supabase/migrations/ | grep '\.sql$')
   fi
+  BADN=$(for f in $NEWM; do basename "$f" | grep -qE '^[0-9]{14}_[A-Za-z0-9_-]+\.sql$' || echo "$f"; done)
+  [ -z "$BADN" ] || hold "마이그레이션 파일 이름이 <14자리>_<영문·숫자·_-> 모양이 아님(운영 조회에 넣지 않는다) — $(echo $BADN)"
   MODM=$(git diff --name-only --diff-filter=MDR "$OM" "$H" -- supabase/migrations/)
-  [ -z "$MODM" ] || hold "이미 있던 마이그레이션 파일이 바뀜/지워짐 — $(echo $MODM)"
+  if [ "$MODE" = already ]; then  # 재시도면 main..H 가 비어 기존 파일 수정을 놓친다 — 요청 기준(base)..요청 커밋으로(sol r1)
+    [ -n "$BS" ] || hold "재시도(main 에 이미 있음)인데 요청 기준(base)을 찾지 못함 — 깃러너 창 확인"
+    MODM=$(git diff --name-only --diff-filter=MDR "$BS" "$C" -- supabase/migrations/)
+  fi
+  [ -z "$MODM" ] || hold "이미 있던 마이그레이션 파일이 바뀜/지워짐 — 깃러너 창이 직접 처리: $(echo $MODM)"
+  ACRC=0; WIDEN_OK=""; UQ=""; UQOK=""
   if [ -n "$NEWM" ]; then
-    AC=$(node tools/ops/additive-check.mjs --since "$OM" 2>&1); rc=$?
+    AJ="$REL/additive-check.json"; rm -f "$AJ"
+    # 재시도(already)면 HEAD = main 이라 --since 가 비어 판정이 헛돈다 — 이번 요청의 새 파일을 직접 준다
+    if [ "$MODE" = already ]; then AC=$(node tools/ops/additive-check.mjs $NEWM --json "$AJ" 2>&1); ACRC=$?
+    else AC=$(node tools/ops/additive-check.mjs --since "$OM" --json "$AJ" 2>&1); ACRC=$?; fi
     echo "$AC" > "$REL/additive-check.txt"
-    # 👤 이 이 요청의 DB 를 승인했으면(깃러너 창이 dbApproved 에 승인 원문·시각을 적음) 통과 — 기존 마이그레이션 수정·유일 색인·EF 는 여전히 멈춤
-    DBOK=$(get dbApproved 2>/dev/null)
-    if [ $rc -ne 0 ] && [ -n "$DBOK" ] && [ "$DBOK" != false ]; then say "덧셈 아닌 DB 변경 — 👤 승인으로 진행($DBOK)"
-    else [ $rc -eq 0 ] || hold "덧셈 아닌 DB 변경 — 👤 승인 필요(판정 $REL/additive-check.txt)" "additive=$rc"; fi
-    UQ=$(node "$LIB" replaced $NEWM | grep '^unique ' | cut -d' ' -f2 | tr '\n' ' ')
-    # 11-17: 깃러너 창이 운영 중복 0 을 실측해 uniqueChecked 에 적었으면(👤 dbApproved 도 있을 때만) 통과
-    UQOK=$(get uniqueChecked 2>/dev/null)
-    if [ -n "$UQ" ] && [ -n "$UQOK" ] && [ "$UQOK" != false ] && [ -n "$DBOK" ] && [ "$DBOK" != false ]; then say "유일 색인 — 깃러너 창 실측으로 진행($UQOK)"
-    else [ -z "$UQ" ] || hold "유일 색인 — 기존 자료 중복 0 실측이 먼저(ⓘ · 깃러너 창 몫): $UQ"; fi
+    case $ACRC in 0|2|3) ;; *) hold "덧셈 판정기 실패(exit $ACRC · $REL/additive-check.txt)";; esac
+    [ -f "$AJ" ] || hold "덧셈 판정 결과 파일 없음(판정기가 --json 을 모르는 옛 판?) — $REL/additive-check.txt"
+    node "$LIB" db-plan "$AJ" > "$REL/db-plan.txt" || hold "판정 분류 실패($REL/db-plan.txt)"
+    UQF=$(for f in $NEWM; do node "$LIB" replaced "$f" | grep -q '^unique ' && echo "$f"; done)
+    # 운영 장부에 이미 있는 파일은 적용하지 않는다(⑤) — 실측·질문도 하지 않는다
+    HAVE0=""
+    if [ -s "$REL/db-plan.txt" ] || [ -n "$UQF" ]; then HAVE0=$(ledger_have $NEWM) || hold "운영 DB 장부 읽기 실패(로그인 만료?) — 판정 단계 · 아무것도 올리지 않음"; fi
+    [ "$DRYREQ" = 1 ] && [ "${GR_DRY_LEDGER_EMPTY:-0}" = 1 ] && { HAVE0=""; say "연습 — 운영 장부에 아직 없다고 보고 판정"; }
+    pending() { ! echo "$HAVE0" | grep -qx "$(basename "$1" | cut -d_ -f1)"; }
+    while IFS=$'\t' read -r k a b c; do
+      [ -n "$k" ] || continue
+      case $k in
+        widen)  # A1: 허용 값 목록 넓히기 — 적용 직전 운영 정의(pg_get_constraintdef) = 직전 원문 정의일 때만 자동
+          pending "$a" || continue
+          WQ=$(node "$LIB" widen-sql "$b" "$c") || hold "허용 값 목록 넓히기 $b.$c — 이름이 단순하지 않아 운영 실측 불가(깃러너 창 확인)"
+          if [ "$DRYREQ" = 1 ] && [ -n "${GR_DRY_FAKE_WIDEN:-}" ]; then cp "$GR_DRY_FAKE_WIDEN" "$REL/widen-$c.out"; say "연습 — 운영 실측 대신 $GR_DRY_FAKE_WIDEN"
+          else prod_ro "$WQ" > "$REL/widen-$c.out"; fi
+          if WM=$(node "$LIB" widen-check "$AJ" "$a" "$b" "$c" "$REL/widen-$c.out"); then say "허용 값 목록 넓히기 $b.$c — 운영 실측 = 직전 정의 · 빠지는 값 0 · 자동"; WIDEN_OK="$WIDEN_OK $b.$c"
+          else hold "허용 값 목록 넓히기 $b.$c — 운영 실측이 직전 정의와 다름: $WM(깃러너 창 확인 · $REL/widen-$c.out)"; fi;;
+        ask)  pending "$b" && ASK="$ASK $a($b) ·";;
+        tech) pending "$a" && TECH="$TECH $a: $b ·";;
+      esac
+    done < "$REL/db-plan.txt"
+    tech_gate  # 판독 불가 문장이 있으면 운영 질의(색인 실측)를 만들기 전에 멈춘다(astra r1)
+    # A3: 유일 색인 — 운영 기존 자료 중복 0 을 깃러너가 실측하면 진행(옛 uniqueChecked = 깃러너 창 손 실측 기록도 인정)
+    UQ=$(for f in $UQF; do pending "$f" && basename "$f"; done | tr '\n' ' ')
+    UQOK=$(get uniqueChecked 2>/dev/null); [ "$UQOK" = false ] && UQOK=""
+    if [ -n "${UQ// /}" ] && [ -z "$UQOK" ]; then
+      UQP=$(for f in $UQF; do pending "$f" && echo "$f"; done)
+      node "$LIB" unique-plan $UQP > "$REL/unique-plan.txt" || hold "유일 색인 — 자동 실측 질의를 만들지 못함(깃러너 창이 실측해 uniqueChecked): $(grep '^bad' "$REL/unique-plan.txt" | cut -f2- | tr '\n' ' ')"
+      n=0
+      while IFS=$'\t' read -r uf ut uq; do
+        [ -n "$uf" ] || continue; n=$((n+1))
+        prod_ro "select (to_regclass('$ut') is not null)::int as dup" > "$REL/unique-$n-table.out"
+        EX=$(node "$LIB" count-of "$REL/unique-$n-table.out" dup) || hold "유일 색인 — 운영 표 $ut 확인 실패($REL/unique-$n-table.out)"
+        if [ "$EX" = 0 ]; then
+          tn=${ut#public.}; pat="${ut//./\\.}"; [ "$ut" != "$tn" ] && pat="(public\\.)?$tn"
+          grep -qiE "create[[:space:]]+table[[:space:]]+(if[[:space:]]+not[[:space:]]+exists[[:space:]]+)?$pat[[:space:]]*\(" $UQP || hold "유일 색인 — 운영에 표 $ut 가 없고 이번 요청이 만들지도 않음"
+          say "유일 색인 $uf — 이번에 새로 만드는 빈 표 $ut · 중복 0"; continue
+        fi
+        prod_ro "$uq" > "$REL/unique-$n.out"
+        ND=$(node "$LIB" count-of "$REL/unique-$n.out" dup) || hold "유일 색인 — 운영 중복 실측 실패($REL/unique-$n.out)"
+        [ "$ND" = 0 ] || hold "유일 색인 $uf — 운영 $ut 에 겹치는 자료 ${ND}묶음 · 그대로 만들면 실패한다(요청 창이 자료 정리 계획을 먼저)"
+        say "유일 색인 $uf — 운영 $ut 중복 0(실측)"
+      done < "$REL/unique-plan.txt"
+      UQOK="깃러너 자동 실측(운영 중복 0 · $REL/unique-plan.txt)"
+    fi
+  fi
+  tech_gate
+  # 👤 업무 질문 — 요청서의 businessImpact 문장을 그대로 묻는다(없으면 요청 창이 채운다)
+  if [ -n "$ASK$EFASK" ]; then
+    BI=$(get businessImpact 2>/dev/null); AKEY=$(akey "$BI" "$ASK$EFASK")
+    BOK=""; [ -n "$BIZOK" ] && [ -n "$BI" ] && [ "$(get businessApprovedKey 2>/dev/null)" = "$AKEY" ] && BOK=1
+    NEED=""
+    [ -n "$ASK" ] && [ -z "$BOK" ] && [ -z "$DBOK" ] && NEED=1
+    [ -n "$EFASK" ] && [ -z "$BOK" ] && NEED=1
+    if [ -n "$NEED" ]; then
+      [ -n "$BI" ] || hold "👤 에게 물을 일이 있는데 요청서에 businessImpact(업무 영향 한 줄 — 누가 무엇을 새로 받기 시작하나 · 무엇이 사라지나)가 없음 — 요청 창이 채워 다시 넣을 것 · 주제:$ASK$EFASK" "askTopics=$ASK$EFASK"
+      RE=""; [ -n "$BIZOK" ] && RE="(앞서 받은 답은 다른 커밋·문장·주제의 것 — 다시 물을 것) "
+      hold "👤 업무 확인 필요 —$ASK$EFASK ${RE}질문: $BI (답을 받으면 businessApproved + businessApprovedKey=$AKEY)" "ask=$BI" "askTopics=$ASK$EFASK" "askKey=$AKEY"
+    fi
+    say "👤 업무 확인 받음(${BOK:+$BIZOK}${BOK:-옛 승인 칸 $DBOK}) —$ASK$EFASK"
   fi
   # ── ③ 합친 판 검사(요청 창이 이미 전체 검사를 했으므로 여기선 합친 결과가 깨지지 않았는지만)
   TREE=$(git rev-parse "$H^{tree}"); PC="$G/precheck/$ID.ok"
   if [ "$PRE" != 1 ] && [ -f "$PC" ] && [ "$(cat "$PC")" = "$OM $C $TREE" ]; then
     say "미리 검사 재사용 — main ${OM:0:9} 이후 안 바뀜 · 합친 결과 같음"
-  elif [ "$MODE" != already ]; then
+  elif [ "$MODE" != already ] && [ "$DRYREQ" = 0 ]; then
     if [ -n "$(git diff --name-only "$OM" "$H" -- package-lock.json)" ]; then npm ci --no-audit --no-fund >>"$LOG" 2>&1 || hold "npm ci 실패"; fi
     timeout 3600 npm run -s typecheck > "$REL/typecheck.log" 2>&1 || hold "타입 검사 RED($REL/typecheck.log)"
     LINT=$(echo "$CH" | grep -E '\.(ts|tsx|js|mjs)$' | while read -r f; do [ -f "$f" ] && echo "$f"; done)
@@ -206,14 +315,23 @@ if [ -n "$NEWM" ]; then
       else sql="select pg_get_viewdef('$sch.$obj'::regclass, true) as def where to_regclass('$sch.$obj') is not null"; fi
       timeout 120 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --read-only --project-ref $PROD "$sql" > "$REL/before-$kind-$name.json" 2>&1
     done
-    node "$LIB" build-apply "$REL/apply-prod.sql" "$ID" $TODO > "$REL/apply-versions.txt" || hold "적용 묶음 만들기 실패 — main 은 올라감"
+    # 11-18: enum 값 추가(alter type … add value)는 같은 트랜잭션에서 그 값을 못 쓴다 — 그 파일들을 먼저 따로 묶어 적용한다
+    ENUMF=$(for f in $TODO; do grep -v '^[[:space:]]*--' "$f" | grep -qiE 'alter[[:space:]]+type[^;]*add[[:space:]]+value' && echo "$f"; done)
+    RESTF=$(for f in $TODO; do echo "$ENUMF" | grep -qxF "$f" || echo "$f"; done)
+    : > "$REL/apply-versions.txt"; NG=0
+    for grp in "$ENUMF" "$RESTF"; do [ -n "${grp// /}" ] || continue; NG=$((NG+1))
+      node "$LIB" build-apply "$REL/apply-prod-$NG.sql" "$ID-$NG" $grp >> "$REL/apply-versions.txt" || hold "적용 묶음 만들기 실패 — main 은 올라감"
+    done
     {
-      echo "# 운영 DB 반영 ⓖ~ⓙ — $ID"; echo "- 파일: $(echo $TODO)"; echo "- 덧셈 판정: tools/ops/additive-check.mjs exit 0(additive-check.txt)"
-      echo "- ⓖ $(get db.compat)"; echo "- ⓗ $(get db.access)"; echo "- ⓘ ${UQ:+유일 색인 $UQ — 깃러너 창 실측 $UQOK}${UQ:-유일 색인 없음(있으면 자동 적용 안 함)} · $(get db.index)"; echo "- ⓙ 교체 전 정의 = before-*.json"
+      echo "# 운영 DB 반영 ⓖ~ⓙ — $ID"; echo "- 파일: $(echo $TODO)"; echo "- 덧셈 판정: tools/ops/additive-check.mjs exit $ACRC(additive-check.txt · db-plan.txt)${WIDEN_OK:+ · 허용 값 목록 넓히기 자동(운영 실측 = 직전 정의):$WIDEN_OK}${BIZOK:+ · 👤 업무 확인 $BIZOK}${TECHOK:+ · 깃러너 창 기술 확인 $TECHOK}${DBOK:+ · 옛 승인 칸 $DBOK}"
+      echo "- ⓖ $(get db.compat)"; echo "- ⓗ $(get db.access)"; echo "- ⓘ ${UQ:+유일 색인 $UQ — $UQOK}${UQ:-유일 색인 없음} · $(get db.index)"; echo "- ⓙ 교체 전 정의 = before-*.json"
     } > "$REL/CHECKS.md"
-    # 11-17: CLI 3.x 는 json 출력·무인 실행에서 확인 없이는 쓰지 않는다 → 여기(덧셈 판정 통과 또는 👤 dbApproved 뒤)만 --yes
-    AO=$(timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --project-ref $PROD --yes -f "$REL/apply-prod.sql" 2>&1); arc=$?
-    echo "$AO" > "$REL/apply-prod.out"
+    # 11-17: CLI 3.x 는 json 출력·무인 실행에서 확인 없이는 쓰지 않는다 → 여기(② 판정 통과 뒤 — 덧셈·자동 조건·👤 업무 확인)만 --yes
+    : > "$REL/apply-prod.out"; arc=0
+    for n in $(seq 1 $NG); do  # 묶음마다 따로(앞 묶음이 실패하면 뒤 묶음은 안 돌린다)
+      AO=$(timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --project-ref $PROD --yes -f "$REL/apply-prod-$n.sql" 2>&1); arc=$?
+      echo "## 묶음 $n (exit $arc)" >> "$REL/apply-prod.out"; echo "$AO" >> "$REL/apply-prod.out"; [ $arc -eq 0 ] || break
+    done
     QO=$(timeout 180 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --read-only --project-ref $PROD "select version from supabase_migrations.schema_migrations where version in ($IN)" 2>&1)
     NOW=$(echo "$QO" | grep -oE '"version": *"[0-9]{14}"' | grep -oE '[0-9]{14}' | sort -u | grep -c .)
     [ "$NOW" -eq "$(echo "$VERS" | grep -c .)" ] || hold "운영 DB 적용 실패(exit $arc · 장부 $NOW/$(echo "$VERS" | grep -c .)) — main 은 올라감 · 화면 배포 안 함 · $REL/apply-prod.out"
@@ -221,8 +339,8 @@ if [ -n "$NEWM" ]; then
   else say "새 마이그레이션은 운영에 이미 다 있음"; fi
 fi
 
-# ── ⑤-2 Edge Function 배포(👤 efApproved 또는 기존 서버 기능 자동 조건 · 합친 main 판 그대로 · DB 다음 · 화면 전) — 익명 POST 401/403 실측
-if [ -n "${EF// /}" ] && [ -n "$EFOK" ] && [ "$EFOK" != false ]; then
+# ── ⑤-2 Edge Function 배포(② 판정 통과 — 자동 조건 · 👤 업무 확인 · 옛 efApproved · 합친 main 판 그대로 · DB 다음 · 화면 전) — 익명 POST 401/403 실측
+if [ -n "${EF// /}" ] && [ -n "$EFOK" ]; then
   for f in $EF; do
     PC=fail; timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" functions deploy "$f" --project-ref $PROD --use-api --yes >> "$REL/ef-deploy.log" 2>&1       && PC=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "https://$PROD.supabase.co/functions/v1/$f")
     echo "$f 익명 POST $PC" >> "$REL/ef-deploy.log"
@@ -230,8 +348,10 @@ if [ -n "${EF// /}" ] && [ -n "$EFOK" ] && [ "$EFOK" != false ]; then
       401|403) say "EF $f 운영 배포 · 익명 POST $PC(정상 차단)";;
       *) # 👤 11-12: 실패면 직전 main 판(OM)으로 되돌린다 — 새 기능이면 되돌릴 판이 없어 멈춤만
         RB="되돌릴 판 없음(새 서버 기능)"
-        if git cat-file -e "$OM:supabase/functions/$f/index.ts" 2>/dev/null; then
-          RW="$REL/ef-prev"; rm -rf "$RW"; git worktree add -f -q --detach "$RW" "$OM" >> "$REL/ef-deploy.log" 2>&1             && (cd "$RW" && timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" functions deploy "$f" --project-ref $PROD --use-api --yes) >> "$REL/ef-deploy.log" 2>&1             && RB="직전 main 판 ${OM:0:9} 으로 되돌림" || RB="⚠ 되돌리기도 실패 — 사람 확인 필요"
+        if git cat-file -e "$EFA:supabase/functions/$f/index.ts" 2>/dev/null; then
+          RW="$REL/ef-prev"; rm -rf "$RW"; git worktree add -f -q --detach "$RW" "$EFA" >> "$REL/ef-deploy.log" 2>&1             && (cd "$RW" && timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" functions deploy "$f" --project-ref $PROD --use-api --yes) >> "$REL/ef-deploy.log" 2>&1             && RB="직전 판 ${EFA:0:9} 으로 되돌림" || RB="⚠ 되돌리기도 실패 — 사람 확인 필요"
+          case "$RB" in 직전*) P2=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "https://$PROD.supabase.co/functions/v1/$f"); echo "$f 되돌린 뒤 익명 POST $P2" >> "$REL/ef-deploy.log"
+            case "$P2" in 401|403) RB="$RB(되돌린 뒤 익명 $P2 정상 차단)";; *) RB="$RB · ⚠ 되돌린 뒤 익명 POST $P2 — 사람 확인 필요";; esac;; esac
           git worktree remove --force "$RW" >/dev/null 2>&1
         fi
         hold "EF $f 배포 실패/익명 POST $PC — $RB · main·DB 는 반영됨 · 화면 배포 안 함($REL/ef-deploy.log)";;
@@ -267,7 +387,7 @@ TAG="prod/$(date +%Y%m%d-%H%M)-${VER:0:8}"
   echo ""
   echo "## $(date '+%Y-%m-%d %H:%M') KST · $BR(${C:0:9}) → main(${H:0:9} · $MODE · 깃러너 자동) · 운영 DB $( [ -n "$APPLIED" ] && echo "$(echo $APPLIED | wc -w)파일" || echo 0) · 배포 \`$VER\`"
   echo "- **무엇**: $(get summary)"
-  echo "- **검사**: 요청 창 — $(get checks) · 깃러너 — 합친 판 typecheck·eslint·정적 시험 GREEN · 덧셈 판정 $( [ -n "$NEWM" ] && echo 'exit 0' || echo '대상 없음')"
+  echo "- **검사**: 요청 창 — $(get checks) · 깃러너 — 합친 판 typecheck·eslint·정적 시험 GREEN · 덧셈 판정 $( [ -n "$NEWM" ] && echo "exit $ACRC${WIDEN_OK:+ · 목록 넓히기 자동$WIDEN_OK}${BIZOK:+ · 👤 업무 확인 $BIZOK}" || echo '대상 없음')"
   [ -n "$APPLIED" ] && echo "- **운영 DB**: $APPLIED · ⓖ~ⓙ = \`$REL/CHECKS.md\`"
   echo "- **실측**: 번들 \`$BUNDLE\` 운영 ref $NPROD·개발 ref 0 · 서빙 일치 · 조각 200 · /manual/ ${MSZ}B(장 표식 있음) · 태그 \`$TAG\`"
   echo "- **되돌리기**: 화면 = \`wrangler rollback ${PREV} --env production\` · $(get rollback)"

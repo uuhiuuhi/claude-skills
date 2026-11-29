@@ -5,8 +5,11 @@
 //   node gitrunner-lib.mjs replaced <a.sql> …              → 「function 이름」「view 이름」 줄(교체 전 정의를 떠 둘 대상) · 유일 색인이면 「unique 파일」
 //   node gitrunner-lib.mjs build-apply <출력.sql> <묶음이름> <a.sql> …  → begin · 이미 적용 검사 · 파일 통째 · 장부 기록 · commit
 //   node gitrunner-lib.mjs result <요청.json> <결과.json> <상태> <한 줄> [키=값 …]  → 결과 파일 쓰기(요청 내용 + 상태)
+//   C안(👤 2026-11-29): db-plan · widen-sql · widen-check · label-only · unique-plan · count-of — 아래 각 명령 주석
+import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const [cmd, ...args] = process.argv.slice(2)
 const SHA = /^[0-9a-f]{40}$/
@@ -20,6 +23,7 @@ if (cmd === 'validate') {
   if (r.branch && !/^auto\//.test(r.branch)) bad.push('branch 는 auto/ 로 시작')
   if (r.db && !Array.isArray(r.db.files)) bad.push('db.files 는 배열')
   if (r.db?.files?.length && (!r.db.compat || !r.db.access)) bad.push('DB 파일이 있으면 db.compat(ⓖ 지금 화면이 그대로 도는 이유)·db.access(ⓗ 누가 읽고 실행) 필수')
+  if (r.businessImpact != null && (typeof r.businessImpact !== 'string' || !r.businessImpact.trim())) bad.push('businessImpact 는 업무 영향 한 줄(글자)')
   for (const b of bad) console.log(b)
   process.exit(bad.length ? 1 : 0)
 }
@@ -33,7 +37,42 @@ if (cmd === 'get') {
 }
 
 // 주석·문자열 대충 걷어 내기(판정용 — 정본 판정은 tools/ops/additive-check.mjs)
-const strip = (s) => s.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\$([A-Za-z_]*)\$[\s\S]*?\$\1\$/g, '$$$$')
+/**
+ * SQL 훑기(문자열·큰따옴표 이름·달러 인용을 안다 · astra r1): 주석 제거 · 달러 인용 본문은 `$$` 로 접기 · 최상위 `;` 로 문장 나누기.
+ * 문자열·이름은 그대로 둔다. 닫히지 않은 따옴표·주석은 끝까지 그 안으로 본다(그 뒤 문장을 만들지 않는다 = 아래 판정이 「읽지 못함」).
+ */
+export function sqlStatements(text) {
+  const out = []
+  let cur = ''
+  let i = 0
+  const n = text.length
+  while (i < n) {
+    const c = text[i]
+    if (c === '-' && text[i + 1] === '-') { const j = text.indexOf('\n', i); i = j === -1 ? n : j; continue }
+    if (c === '/' && text[i + 1] === '*') {
+      let depth = 1; let j = i + 2
+      while (j < n && depth > 0) { if (text[j] === '/' && text[j + 1] === '*') { depth += 1; j += 2 } else if (text[j] === '*' && text[j + 1] === '/') { depth -= 1; j += 2 } else j += 1 }
+      cur += ' '; i = j; continue
+    }
+    if (c === "'" || c === '"') {
+      let j = i + 1
+      while (j < n) { if (text[j] === c) { if (text[j + 1] === c) { j += 2; continue } break } j += 1 }
+      cur += text.slice(i, j + 1); i = j + 1; continue
+    }
+    if (c === '$') {
+      const t = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(text.slice(i, i + 66))
+      if (t && !/[A-Za-z0-9_]/.test(text[i - 1] ?? '')) {
+        const close = text.indexOf(t[0], i + t[0].length)
+        cur += '$$'; i = close === -1 ? n : close + t[0].length; continue
+      }
+    }
+    if (c === ';') { out.push(cur); cur = ''; i += 1; continue }
+    cur += c; i += 1
+  }
+  out.push(cur)
+  return out.filter((x) => x.trim())
+}
+const strip = (s) => sqlStatements(s).join(';')
 
 if (cmd === 'replaced') {
   for (const f of args) {
@@ -81,4 +120,285 @@ if (cmd === 'result') {
   process.exit(0)
 }
 
-console.error('모르는 명령: ' + cmd); process.exit(2)
+// ─────────────────────────────────────────────────────────────────────────────
+// C안(👤 2026-11-29 「추천으로」) — 기술 판정은 자동 검사로 · 👤 에게는 업무 영향 질문만.
+// 판정 함수는 export(시험 = gitrunner-lib.test.mjs) · 명령은 아래 if 들.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 운영 DB 읽기 결과(supabase CLI json · 앞뒤에 경고·새 판 안내 줄이 붙는다) → 행 배열 · 못 읽으면 null */
+export function rowsOf(text) {
+  const lines = String(text).split(/\r?\n/)
+  const k = lines.findIndex((l) => /^\s*[[{]/.test(l))
+  if (k === -1) return null
+  for (let end = lines.length; end > k; end -= 1) {
+    if (!/[\]}]\s*$/.test(lines[end - 1])) continue
+    try {
+      const v = JSON.parse(lines.slice(k, end).join('\n'))
+      return Array.isArray(v) ? v : Array.isArray(v?.rows) ? v.rows : null
+    } catch { /* 더 짧게 */ }
+  }
+  return null
+}
+
+const SAFE_NAME = /^[a-z_][a-z0-9_$]*\.[a-z_][a-z0-9_$]*$/
+const SAFE_IDENT = /^[a-z_][a-z0-9_$]*$/
+
+/** A1 운영 실측 질의 — 표·제약 이름이 단순 소문자 이름일 때만(아니면 null = 멈춤) */
+export function widenSql(table, constraint) {
+  if (!SAFE_NAME.test(table) || !SAFE_IDENT.test(constraint)) return null
+  const [s, t] = table.split('.')
+  return `select pg_get_constraintdef(c.oid) as def from pg_constraint c join pg_class t on t.oid = c.conrelid join pg_namespace n on n.oid = t.relnamespace where n.nspname = '${s}' and t.relname = '${t}' and c.conname = '${constraint}'`
+}
+
+/** pg_get_constraintdef 의 「칸 = ANY (ARRAY[…])」(값 1개면 「칸 = '…'」) → { column, values } · 그 밖 = null */
+export function parseConstraintDef(def) {
+  const LIT = /'((?:[^']|'')*)'::[\w ]+?(?=[,\])])/g
+  const values = [...String(def).matchAll(LIT)].map((m) => m[1].replace(/''/g, "'"))
+  const skel = String(def).replace(LIT, 'V').replace(/\s+/g, '').replace(/V(?:,V)*/, 'L')
+  const m = /^CHECK\(\((?:"?([\w$]+)"?|\("?([\w$]+)"?\)::text)=(?:ANY\((?:ARRAY\[L\]|\(ARRAY\[L\]\)::text\[\])\)|L)\)\)$/.exec(skel)
+  if (!m || values.length === 0 || /V/.test(skel)) return null
+  return { column: (m[1] ?? m[2]).toLowerCase(), values }
+}
+
+/** A1 대조 — 운영 정의가 직전 정의(원문)와 같은 칸·같은 값 집합이고 새 목록이 그것을 다 품으면 null(통과) · 아니면 이유 */
+export function widenMismatch(item, prodRows) {
+  if (!prodRows) return '운영 DB 읽기 실패'
+  if (prodRows.length !== 1) return `운영에 제약 ${item.constraint} 가 ${prodRows.length}개`
+  const p = parseConstraintDef(prodRows[0].def)
+  if (!p) return `운영 정의를 읽지 못함(${String(prodRows[0].def).slice(0, 80)})`
+  if (p.column !== item.column) return `운영 칸 ${p.column} ≠ 원문 칸 ${item.column}`
+  const prod = new Set(p.values)
+  const prev = new Set(item.prev)
+  const onlyProd = [...prod].filter((v) => !prev.has(v))
+  const onlyPrev = [...prev].filter((v) => !prod.has(v))
+  if (onlyProd.length || onlyPrev.length) return `운영 값 목록이 직전 원문과 다름(운영에만 ${onlyProd.join(',') || '0'} · 원문에만 ${onlyPrev.join(',') || '0'})`
+  const next = new Set(item.next)
+  const lost = [...prod].filter((v) => !next.has(v))
+  return lost.length ? `새 목록이 운영 값을 뺌(${lost.join(',')})` : null
+}
+
+/** 판정기(tools/ops/additive-check.mjs --json)가 찾은 종류 → 업무 질문 주제(👤 말) · null = 깃러너 창 기술 확인 몫 */
+export function topicOf(kind) {
+  if (/^능동 객체|^트리거 생성/.test(kind)) return '예약 실행·자동 알림/발송 켜기'
+  if (/^(UPDATE|DELETE|TRUNCATE)\(기존 자료\)/.test(kind)) return '기존 자료 바꾸기·지우기'
+  if (/^(DROP|RENAME|TYPE 변경|SET NOT NULL|NOT NULL 새 칸)/.test(kind)) return '자료 칸·표 없애기·바꾸기'
+  if (/^REVOKE|^RLS 축소/.test(kind)) return '권한 줄이기'
+  return null
+}
+
+/** 판정 보고서 → { widen: [{ file, ...항목 }], ask: [{ file, topic }], tech: [{ file, kind }] } */
+export function dbPlan(report) {
+  const out = { widen: [], ask: [], tech: [] }
+  for (const f of report.files ?? []) {
+    if (f.verdict === 'widening') for (const i of f.widening) out.widen.push({ file: f.name, ...i })
+    if (f.verdict !== 'approval') continue
+    const seen = new Set()
+    for (const x of f.findings) {
+      const t = topicOf(x.kind)
+      if (t && !seen.has(t)) { seen.add(t); out.ask.push({ file: f.name, topic: t }) }
+      if (!t) out.tech.push({ file: f.name, kind: x.kind })
+    }
+  }
+  return out
+}
+
+/** A2 이름표 사전 허용 목록 — 파일 → 상수 이름(여기 없는 파일·상수 안의 줄은 이름표로 보지 않는다) */
+export const LABEL_DICTS = { 'supabase/functions/outbox-dispatch/policy.ts': 'TEAMS_TYPE_LABELS' }
+
+/**
+ * A2 — 발송 담당 서버 기능의 변경이 「이름표 사전(LABEL_DICTS) 안에 새 키 줄 더하기」뿐인지.
+ * `diffText` = git diff -U0 · `newText(path)` = 바뀐 뒤 파일 내용. 맞으면 null · 아니면 이유.
+ */
+export function labelOnlyReason(diffText, newText) {
+  const files = String(diffText).split(/^diff --git /m).slice(1)
+  if (files.length === 0) return '바뀐 줄 없음'
+  for (const f of files) {
+    const path = /^a\/\S+ b\/(\S+)/.exec(f)?.[1]
+    if (!path) return '변경 머리 읽기 실패'
+    if (/^(new file|deleted file|rename|similarity|old mode|new mode|Binary)/m.test(f)) return `${path} 파일 추가·삭제·이름·모드 변경`
+    const added = []
+    let n = 0
+    for (const line of f.split(/\r?\n/).slice(1)) {
+      const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+      if (h) { n = Number(h[1]); continue }
+      if (/^(---|\+\+\+|index )/.test(line) || line === '') continue
+      if (line.startsWith('-')) return `${path} 지운 줄 있음`
+      if (line.startsWith('\\')) return `${path} 파일 끝 줄바꿈 변경`
+      if (line.startsWith('+')) { added.push([n, line.slice(1)]); n += 1 }
+    }
+    if (added.length === 0) return `${path} 더한 줄 없음`
+    const dict = LABEL_DICTS[path]
+    if (!dict) return `${path} 는 이름표 사전 허용 목록 밖의 파일`
+    const lines = newText(path).split(/\r?\n/)
+    const start = lines.findIndex((l) => new RegExp(`^export const ${dict}\\b[^=]*=\\s*\\{\\s*$`).test(l))
+    const end = start === -1 ? -1 : lines.findIndex((l, j) => j > start && /^\}\s*;?\s*$/.test(l))
+    if (start === -1 || end === -1) return `${path} 에서 ${dict} 사전을 찾지 못함`
+    const ENTRY = /^\s*['"]?([a-z][a-z0-9_]*)['"]?\s*:\s*'[^'\\`$]*'\s*,?\s*(\/\/.*)?$/
+    const keys = new Map()
+    for (let j = start + 1; j < end; j += 1) {
+      const e = /^\s*['"]?([a-z][a-z0-9_]*)['"]?\s*:/.exec(lines[j])  // 여러 줄 항목의 키도 센다
+      if (e) keys.set(e[1], (keys.get(e[1]) ?? 0) + 1)
+    }
+    for (const [no, text] of added) {
+      if (!(no > start + 1 && no < end + 1)) return `${path}:${no} 이름표 사전 밖의 줄`
+      if (/^\s*(\/\/.*)?$/.test(text)) continue
+      const e = ENTRY.exec(text)
+      if (!e) return `${path}:${no} 이름표 줄 모양이 아님`
+      if (keys.get(e[1]) !== 1) return `${path}:${no} 키 ${e[1]} 가 사전에 두 번 이상(기존 문구 덮어쓰기)`
+    }
+  }
+  return null
+}
+
+/** 서버 기능 소스들 → { names: 글자 이름으로 읽는 환경값, other: Deno.serve·글자 환경값 읽기 밖의 Deno 사용 수 } */
+export function envAccess(texts) {
+  const LIT = /\bDeno\s*\.\s*env\s*\.\s*get\s*\(\s*(['"`])([A-Za-z0-9_]+)\1\s*\)/g
+  const names = new Set()
+  let other = 0
+  for (const t of texts) {
+    // 주석 줄(// · /* · * 로 시작)은 설명이라 세지 않는다 — 설명 속 이름을 진짜 읽기로 바꾸면 새 이름으로 잡힌다
+    const code = t.split(/\r?\n/).filter((l) => !/^\s*(\/\/|\/\*|\*)/.test(l)).join('\n')
+    let lit = 0
+    for (const m of code.matchAll(LIT)) { names.add(m[2]); lit += 1 }
+    const all = [...code.matchAll(/\bDeno\b/g)].length
+    const serve = [...code.matchAll(/\bDeno\s*\.\s*serve\s*\(/g)].length
+    other += all - lit - serve
+  }
+  return { names, other }
+}
+
+/** 앞·뒤 판의 환경값 읽기 비교 → 새 이름 목록과 판독 불가 이유 */
+export function envDiff(beforeTexts, afterTexts) {
+  const a = envAccess(beforeTexts)
+  const b = envAccess(afterTexts)
+  return { added: [...b.names].filter((n) => !a.names.has(n)).sort(), unreadable: b.other > 0 ? `이름을 글자로 쓰지 않는 Deno 사용 ${b.other}곳(어떤 비밀값을 읽는지 정적으로 모름)` : null }
+}
+
+const oneLine = (q) => q.replace(/\s+/g, ' ').trim()
+const SAFE_FN = new Set(['lower', 'upper', 'btrim', 'trim', 'coalesce', 'nullif', 'in'])  // in ( … ) 목록도 괄호가 붙는다
+const DENY_WORD = new Set(['select', 'from', 'with', 'union', 'exists', 'values', 'table', 'lateral', 'join', 'returning', 'into', 'case', 'when', 'execute', 'do', 'copy', 'perform', 'set', 'any', 'all', 'some', 'array'])
+/** 색인 식이 단순한지 — 칸 이름 · 글자/숫자 · 비교 · is [not] null · and/or/not · 괄호 · 형변환 · 허용 함수만. 아니면 이유 */
+export function unsafeExpr(expr) {
+  const re = /\s+|'(?:[^'\n]|'')*'|"[^"\n]+"|[A-Za-z_][A-Za-z0-9_$]*|\d+(?:\.\d+)?|::|<>|!=|<=|>=|[=<>(),.]/y
+  const toks = []
+  re.lastIndex = 0
+  while (re.lastIndex < expr.length) {
+    const at = re.lastIndex
+    const m = re.exec(expr)
+    if (!m) return `읽지 못하는 글자(${expr.slice(at, at + 12)})`
+    if (!/^\s+$/.test(m[0])) toks.push(m[0])
+  }
+  for (let k = 0; k < toks.length; k += 1) {
+    const t = toks[k]
+    if (!/^[A-Za-z_]/.test(t)) continue
+    const w = t.toLowerCase()
+    if (DENY_WORD.has(w)) return `쓸 수 없는 낱말(${t})`
+    if (toks[k + 1] === '(' && !SAFE_FN.has(w)) return `허용 목록 밖 함수(${t})`
+  }
+  return null
+}
+
+/** A3 — 유일 색인 문장 → 운영 중복 실측 질의 { items: [{ table, sql }] } · 읽지 못하면 { bad } */
+export function uniquePlan(sqlText) {
+  const out = []
+  for (const st of sqlStatements(sqlText)) {
+    if (/^\s*create\s+unique\s+index\s+(?:concurrently\s+)?if\s+not\s+exists\b/i.test(st)) return { bad: 'if not exists 유일 색인(같은 이름 색인이 있으면 조용히 건너뛴다) — 자동 실측 대상 아님' }
+    const m = /^\s*create\s+unique\s+index\s+(?:"?[\w$]+"?\s+)?on\s+(?:only\s+)?("?[\w$]+"?(?:\."?[\w$]+"?)?)\s*(?:using\s+btree\s*)?\(/i.exec(st)
+    if (!m) {
+      if (/create\s+unique\s+index/i.test(st)) return { bad: `유일 색인 문장을 읽지 못함(${st.trim().replace(/\s+/g, ' ').slice(0, 60)})` }
+      continue
+    }
+    const raw = m[1].replace(/"/g, '').toLowerCase()
+    const table = raw.includes('.') ? raw : `public.${raw}`
+    if (!SAFE_NAME.test(table)) return { bad: `표 이름이 단순하지 않음(${m[1]})` }
+    const open = m.index + m[0].length - 1
+    const cols = []
+    let depth = 0
+    let from = open + 1
+    let close = -1
+    for (let j = open; j < st.length; j += 1) {
+      const c = st[j]
+      if (c === '(') depth += 1
+      else if (c === ')') { depth -= 1; if (depth === 0) { cols.push(st.slice(from, j).trim()); close = j; break } }
+      else if (c === ',' && depth === 1) { cols.push(st.slice(from, j).trim()); from = j + 1 }
+    }
+    if (close === -1) return { bad: '괄호 짝이 안 맞음' }
+    if (cols.some((c) => !/^("?[\w$]+"?|\([\s\S]+\)|[\w$]+\([\s\S]*\))$/.test(c) || c.includes("'"))) return { bad: `색인 칸 모양이 단순하지 않음(${cols.join(', ')})` }
+    for (const c of cols) { const u = unsafeExpr(c); if (u) return { bad: `색인 칸 식 — ${u}` } }
+    let rest = st.slice(close + 1).trim()
+    const nnd = /^nulls\s+not\s+distinct\b/i.test(rest)
+    rest = rest.replace(/^nulls\s+(?:not\s+)?distinct\b\s*/i, '')
+    const w = /^where\s+([\s\S]+)$/i.exec(rest)
+    if (rest && !w) return { bad: `색인 뒤 조건을 읽지 못함(${rest.slice(0, 40)})` }
+    if (w) { const u = unsafeExpr(w[1]); if (u) return { bad: `색인 조건 식 — ${u}` } }
+    // 기본(NULLS DISTINCT) = 칸 하나라도 NULL 인 행은 겹쳐도 거절되지 않는다 — 그 행은 세지 않는다
+    const conds = [...(nnd ? [] : cols.map((c) => `(${c}) is not null`)), ...(w ? [`(${w[1].trim()})`] : [])]
+    out.push({ table, sql: oneLine(`select count(*)::int as dup from (select 1 from ${table}${conds.length ? ` where ${conds.join(' and ')}` : ''} group by ${cols.join(', ')} having count(*) > 1) x`) })
+  }
+  return { items: out }
+}
+
+const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href
+
+// db-plan <판정.json> → 「widen\t파일\t표\t제약」 「ask\t주제\t파일」 「tech\t파일\t종류」 줄
+if (isMain && cmd === 'db-plan') {
+  const p = dbPlan(read(args[0]))
+  for (const w of p.widen) console.log(['widen', w.file, w.table, w.constraint].join('\t'))
+  for (const a of p.ask) console.log(['ask', a.topic, a.file].join('\t'))
+  for (const t of p.tech) console.log(['tech', t.file, t.kind].join('\t'))
+  process.exit(0)
+}
+// widen-sql <표> <제약> → 운영 실측 질의 · 이름이 단순하지 않으면 exit 1
+if (isMain && cmd === 'widen-sql') { const q = widenSql(args[0], args[1]); if (!q) process.exit(1); console.log(q); process.exit(0) }
+// widen-check <판정.json> <파일> <표> <제약> <운영 읽기 결과 파일> → 통과 exit 0 · 아니면 이유 · exit 1
+if (isMain && cmd === 'widen-check') {
+  const item = dbPlan(read(args[0])).widen.find((w) => w.file === args[1] && w.table === args[2] && w.constraint === args[3])
+  const why = item ? widenMismatch(item, rowsOf(readFileSync(args[4], 'utf8'))) : '판정 보고서에 그 항목 없음'
+  if (why) { console.log(why); process.exit(1) }
+  process.exit(0)
+}
+// label-only <앞 판> <뒤 판> <함수 이름> (작업 폴더에서) → 이름표 줄 더하기뿐이면 exit 0 · 아니면 이유 · exit 1
+if (isMain && cmd === 'label-only') {
+  const [a, b, fn] = args
+  const git = (xs) => execFileSync('git', ['-c', 'core.quotePath=false', ...xs], { encoding: 'utf8', maxBuffer: 64 << 20 })
+  let why
+  try {
+    why = labelOnlyReason(git(['diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', a, b, '--', `supabase/functions/${fn}`]), (p) => git(['show', `${b}:${p}`]))
+  } catch (e) { why = `git 실패(${String(e.message).split('\n')[0]})` }
+  if (why) { console.log(why); process.exit(1) }
+  process.exit(0)
+}
+// env-diff <앞 판> <뒤 판> <함수 이름> (작업 폴더에서) → 새 비밀값 이름 줄 · 판독 불가면 「?<이유>」 줄
+if (isMain && cmd === 'env-diff') {
+  const [a, b, fn] = args
+  const git = (xs) => execFileSync('git', ['-c', 'core.quotePath=false', ...xs], { encoding: 'utf8', maxBuffer: 64 << 20 })
+  const texts = (rev) => {
+    let files = []
+    try { files = git(['ls-tree', '-r', '--name-only', rev, '--', `supabase/functions/${fn}`]).split('\n').filter(Boolean) } catch { files = [] }
+    return files.map((p) => git(['show', `${rev}:${p}`]))
+  }
+  let d
+  try { d = envDiff(texts(a), texts(b)) } catch (e) { d = { added: [], unreadable: `git 실패(${String(e.message).split('\n')[0]})` } }
+  for (const n of d.added) console.log(n)
+  if (d.unreadable) console.log(`?${d.unreadable}`)
+  process.exit(0)
+}
+// unique-plan <a.sql> … → 「파일\t표\t질의」 줄 · 못 읽으면 「bad\t파일\t이유」 + exit 1
+if (isMain && cmd === 'unique-plan') {
+  let bad = false
+  for (const f of args) {
+    const r = uniquePlan(readFileSync(f, 'utf8'))
+    if (r.bad) { console.log(['bad', basename(f), r.bad].join('\t')); bad = true; continue }
+    for (const i of r.items) console.log([basename(f), i.table, i.sql].join('\t'))
+  }
+  process.exit(bad ? 1 : 0)
+}
+// count-of <운영 읽기 결과 파일> <칸> → 정수 · 못 읽으면 exit 1
+if (isMain && cmd === 'count-of') {
+  const rows = rowsOf(readFileSync(args[0], 'utf8'))
+  const v = rows?.length === 1 ? rows[0][args[1]] : undefined
+  if (v === undefined || v === null || !/^-?\d+$/.test(String(v))) process.exit(1)
+  console.log(String(v)); process.exit(0)
+}
+
+if (isMain) { console.error('모르는 명령: ' + cmd); process.exit(2) }
