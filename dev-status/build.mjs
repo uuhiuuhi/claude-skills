@@ -1,8 +1,8 @@
 // dev-status — BMad 프로젝트 개발 현황판: HTML 생성기 (다크 슬레이트 중립 팔레트)
-import { writeFileSync, mkdirSync, existsSync, copyFileSync } from 'node:fs'
+import { writeFileSync, mkdirSync, existsSync, copyFileSync, statSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { scan, OUT_DIR } from './scan.mjs'
+import { scan, OUT_DIR, ROOT } from './scan.mjs'
 import {
   BATCH_CSS, renderDiagnosis, renderHero, renderInbox, renderMetrics,
   renderNight, renderQueue, renderVerdictTick, storyExtras,
@@ -579,6 +579,25 @@ function writeErrorPage(outDir, data) {
 }
 
 /**
+ * 프로젝트 고유 블록(플러그인)을 프로젝트 루트의 `tools/dev-status/plugins.mjs` 에서 읽는다.
+ * 그 파일이 `export default [ { name, sections(data) } ]` 를 내보내면 그대로 쓴다. 파일이 없으면 빈 목록,
+ * 읽다가 실패하면 그 사유를 경고 박스로 그리는 플러그인 1개를 돌려준다(화면의 나머지는 그대로).
+ * sources.json 과 같은 자리 · 같은 소유(프로젝트)다 — 이 스킬에는 프로젝트 블록을 두지 않는다.
+ */
+export const PLUGINS_FILE = join(ROOT, 'tools', 'dev-status', 'plugins.mjs')
+export async function loadProjectPlugins(file = PLUGINS_FILE) {
+  if (!existsSync(file)) return []
+  try {
+    const m = await import(pathToFileURL(file).href + '?v=' + statSync(file).mtimeMs)
+    const list = m.default ?? m.plugins ?? []
+    return Array.isArray(list) ? list : [list]
+  } catch (e) {
+    const msg = String(e?.message ?? e)
+    return [{ name: 'plugins.mjs', sections() { throw new Error('읽지 못했습니다 — ' + msg) } }]
+  }
+}
+
+/**
  * 현황판 1장을 만든다.
  *
  * @param {object} [opts]
@@ -913,7 +932,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const argv = process.argv.slice(2)
   const i = argv.findIndex((a) => a === '--out' || a.startsWith('--out='))
   const outArg = i < 0 ? null : (argv[i].startsWith('--out=') ? argv[i].slice('--out='.length) : argv[i + 1])
-  const r = build(outArg ? { outDir: resolve(outArg) } : {})
+  const plugins = await loadProjectPlugins()
+  const r = build(outArg ? { outDir: resolve(outArg), plugins } : { plugins })
   if (r.error) {
     // 화면 한 장은 이미 만들었다 — CLI 는 실패를 exit 2 로 알린다(라이브러리 경로는 그대로 진행).
     console.error('원천을 읽지 못했습니다(' + r.error + ') — 사유를 적은 화면을 만들었습니다\n' + r.file)

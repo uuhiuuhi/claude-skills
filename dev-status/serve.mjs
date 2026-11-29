@@ -5,7 +5,7 @@ import { existsSync, statSync, createReadStream, readdirSync } from 'node:fs'
 import { join, extname, normalize, relative, sep } from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { build as buildStatic, renderRunner } from './build.mjs'
+import { build as buildStatic, renderRunner, loadProjectPlugins, PLUGINS_FILE } from './build.mjs'
 import { ROOT, OUT_DIR, parseRunner } from './scan.mjs'
 
 // 전용 변수만 읽는다 — 범용 이름의 포트 변수는 앱 서버용으로 흔히 설정돼 있어 폴백으로 쓰면 위험하다.
@@ -42,12 +42,13 @@ let useChild = false
 async function build() {
   const stamp = genFiles().map((n) => {
     try { return n + ':' + String(statSync(new URL('./' + n, import.meta.url)).mtimeMs) } catch { return n + ':0' }
-  }).concat([(() => { try { return 'sources:' + statSync(SOURCES).mtimeMs } catch { return 'sources:0' } })()]).join('|')
+  }).concat([(() => { try { return 'sources:' + statSync(SOURCES).mtimeMs } catch { return 'sources:0' } })()])
+    .concat([(() => { try { return 'plugins:' + statSync(PLUGINS_FILE).mtimeMs } catch { return 'plugins:0' } })()]).join('|')
   if (stamp !== genStamp) {
     if (genStamp) { useChild = true; console.log('생성기·설정 갱신 감지 — 이제부터 새 프로세스로 만듭니다') }
     genStamp = stamp
   }
-  if (!useChild) return buildStatic()
+  if (!useChild) return buildStatic({ plugins: await loadProjectPlugins() })
   const out = execFileSync(process.execPath,
     [fileURLToPath(new URL('./build.mjs', import.meta.url)), '--root', ROOT.slice(0, -1)],
     { cwd: ROOT.slice(0, -1), encoding: 'utf8', timeout: 120_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
