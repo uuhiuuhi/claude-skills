@@ -12,6 +12,8 @@ import { assignWorkers } from './assign.mjs';
 import { requestPlan } from './orchestrate.mjs';
 import { asfCandidates } from './asf-resolve.mjs';
 import { buildCodexCommand } from './runtime/providers/codex.mjs';
+import { buildClaudeCommand } from './runtime/providers/claude.mjs';
+import { claudeEffortFor } from './runtime/model-policy.mjs';
 import { buildDag, validatePlan } from './plan-dag.mjs';
 import { parseSprint } from './story-ledger.mjs';
 import { sequentialPolicyFlags } from './runner-rules.mjs';
@@ -469,4 +471,23 @@ test('claudeCross 배선: 파이프라인 REVIEW STOP · 라우터 · 매니페�
   assert.match(pipe, /verified \? counts\.patch \+ counts\.decision \? 'findings' : 'clean' : 'not-run\(missing read evidence\)'/);
   const planner = readFileSync(new URL('./plan-queue.mjs', import.meta.url), 'utf8');
   assert.match(planner, /cc\.enabled \? \(kind === 'closeout' \? \{ review: cc\.review \} : \{ dev: cc\.dev\[0\], review: cc\.review \}\)/);
+});
+
+test('claudeEffortByRisk (👤 2026-11-29 「어려운 스토리는 노력 높음」): 위험 7 이상 구현만 --effort high · 위험 6·검토·설정 끔은 미포함', () => {
+  const argvFor = (o) => buildClaudeCommand({ model: 'opus', effort: claudeEffortFor(o) }).argv;
+  const hasHigh = (argv) => argv.join(' ').includes('--effort high');
+  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 7 })));
+  assert.ok(hasHigh(argvFor({ role: 'repair', risk: 10 })));
+  assert.ok(!argvFor({ role: 'dev', risk: 6 }).includes('--effort'));
+  assert.ok(!argvFor({ role: 'review', risk: 9 }).includes('--effort'));
+  assert.ok(!argvFor({ role: 'create', risk: 9 }).includes('--effort'));
+  assert.ok(!argvFor({ role: 'dev', risk: 9, policy: false }).includes('--effort'));
+  assert.ok(!argvFor({ role: 'dev', risk: 9, policy: { enabled: false } }).includes('--effort'));
+  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 5, policy: { minRisk: 5 } })));
+  assert.ok(buildClaudeCommand({ effort: 'high' }).display.includes('--effort high'));
+  assert.throws(() => buildClaudeCommand({ effort: 'high & echo x' }), /SPAWN-SAFE|effort/);
+  assert.throws(() => buildClaudeCommand({ effort: 'ultra' }), /SPAWN-SAFE|effort/);
+  const src = readFileSync(new URL('./runtime/auto-story-pipeline.mjs', import.meta.url), 'utf8');
+  assert.match(src, /claudeEffortFor\(\{ role, risk: routedProfile\(story\)\.risk, policy: routingConfig\.modelPolicy\?\.claudeEffortByRisk \}\)/);
+  assert.match(src, /buildClaudeCommand\(\{[^}]*effort: claudeEffort \}\)/);
 });

@@ -8,19 +8,22 @@
 // `CLAUDE_BIN=C:\Program Files\…\claude.cmd` 는 반대로 실행조차 되지 않았다. 이제 **실행파일과 argv 를 분리**해
 // `shell:false` 로 spawn 하고, Windows `.cmd` 심만 spawn-safe 의 전용 cmd.exe 경로로 간다(메타문자는 거부).
 import { spawnSync } from 'node:child_process'
-import { assertSafeModel, assertSafePath, spawnSafe } from './spawn-safe.mjs'
+import { assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
+import { CLAUDE_EFFORTS } from '../model-policy.mjs'
 
 export const CLAUDE_PERM_MODE = 'acceptEdits'
 
 /** 반환 `{ file, argv, display }` — display 는 로그 전용(종전 한 줄 표기 보존). 실행은 file+argv 로만 한다. */
-export function buildClaudeCommand({ bin = 'claude', model = '', permMode = CLAUDE_PERM_MODE, settingsPath = null, stream = false } = {}) {
+export function buildClaudeCommand({ bin = 'claude', model = '', permMode = CLAUDE_PERM_MODE, settingsPath = null, stream = false, effort = '' } = {}) {
+  if (effort && !CLAUDE_EFFORTS.includes(effort)) throw new UnsafeArgumentError('노력(effort)', effort)
   const file = assertSafePath(bin, 'CLAUDE_BIN')
   const argv = ['-p']
   if (model) argv.push('--model', assertSafeModel(model, '모델'))
   argv.push('--permission-mode', assertSafeModel(permMode, 'permission-mode'))
   if (settingsPath) argv.push('--settings', assertSafePath(settingsPath, 'settings 경로'))
+  if (effort) argv.push('--effort', effort)
   if (stream) argv.push('--output-format', 'stream-json', '--verbose')
-  const display = `${file} -p${model ? ` --model ${model}` : ''} --permission-mode ${permMode}${settingsPath ? ` --settings "${settingsPath}"` : ''}`
+  const display = `${file} -p${model ? ` --model ${model}` : ''}${effort ? ` --effort ${effort}` : ''} --permission-mode ${permMode}${settingsPath ? ` --settings "${settingsPath}"` : ''}`
   return { file, argv, display: display + (stream ? ' --output-format stream-json --verbose' : '') }
 }
 
