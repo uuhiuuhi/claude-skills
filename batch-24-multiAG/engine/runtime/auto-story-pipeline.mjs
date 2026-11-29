@@ -88,7 +88,7 @@ import { safeGitPush } from "./push-guard.mjs";
 import { newTestsFromDiff, strengthenCompletion, renderCompletionNotes, reviewPendingOnly, recoveryPendingOnly } from "./completion-rules.mjs";
 import { StageRouter, preferredDevProvider } from './stage-router.mjs';
 import { readUsageSnapshot, reclassifySpend } from './usage-probe.mjs';
-import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross } from './model-policy.mjs';
+import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor } from './model-policy.mjs';
 import { storyRisk, storyDifficulty } from '../assign.mjs';
 import { readEvidenceFor } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -1235,7 +1235,9 @@ function prepareWorker(stage, story, variant) {
     : prompts[stage](story, reviewDiff?.excludedByOwner ?? []);
   // --settings pipeline-settings.json = nested 인스턴스에만 commit/push/파괴 deny 적용
   // (사람의 settings.json은 deny-free → 대화형 커밋 자유). 엔진 no-commit 가드레일 이중 방어.
-  const built = buildClaudeCommand({ bin: claudeBin, model: spec.model, permMode, settingsPath, stream: role === "review" });
+  // 👤 2026-11-29 위험 7 이상 구현(dev·repair)만 --effort high — 기준은 라우터와 같은 routedProfile(storyRisk) 하나.
+  const claudeEffort = claudeEffortFor({ role, risk: routedProfile(story).risk, policy: routingConfig.modelPolicy?.claudeEffortByRisk });
+  const built = buildClaudeCommand({ bin: claudeBin, model: spec.model, permMode, settingsPath, stream: role === "review", effort: claudeEffort });
   let claudeInputs = null;
   if (role === "review") {
     const d = reviewDiff;

@@ -59,6 +59,15 @@
 - `review` 모델이 한도·장애·`exhaustedModels` 로 못 쓰이면 **다른 Claude 모델로 내려가지 않는다** — 「검토 가용 모델 없음」(exit 5 · 리뷰 대기)로 남는다. 환경값 `AUTO_MODEL_LADDER` 가 그 모델을 빼 두었어도 review 역할에 한해서는 쓴다(구현·계획 단계는 사다리 그대로).
 - 같은 잣대: `model-policy.claudePairCross`(선택·배정기·편성기·라우터) · 파이프라인 `REVIEW STOP — same-provider` · `completion-rules.crossReviewResult` · `readiness.crossReviewVerdict`(뒤 둘은 엔진이 매니페스트에 적는 `reviewPolicy.claudeCross` 를 본다). 라우팅(`modelPolicy.enabled`)이 꺼진 옛 경로에는 적용되지 않는다. 되돌리기 = `enabled: false` + `providers.codex.enabled: true`.
 
+### 위험한 구현은 Claude 노력 high (👤 2026-11-29 「어려운 스토리에서는 노력을 높음으로」)
+
+```json
+"modelPolicy": { "claudeEffortByRisk": { "enabled": true, "minRisk": 7 } }
+```
+
+- 설정이 없어도 **기본 켬 · 문턱 7**. 스토리 위험도(`routedProfile` = `storyRisk` · 라우터와 같은 점수)가 문턱 이상이면 Claude **구현(dev·repair)** 호출에만 `claude -p --effort high` 를 붙인다. 검토·계획(create·replan·mockup)·위험 6 이하는 지금처럼 CLI 기본값(사용량 절감 10-17). Codex 는 종전대로 `MODEL_CATALOG.effort` → `model_reasoning_effort`.
+- 끄기 = `"claudeEffortByRisk": false` 또는 `{ "enabled": false }`. 값 검사 = `low|medium|high|xhigh|max` 밖이면 `buildClaudeCommand` 가 거부한다.
+
 ### 리뷰 비용 상한 (👤 2026-09-07 「2 예」)
 
 편성기 `autonomy.maxReviewRoundsPerStory`(기본 2). 스토리 파일에서 **마지막 replan 표식(`### Replan <날짜>` · `### 회수 라운드 <날짜>`) 뒤의** Codex 교차리뷰 헤딩(`### Review Findings — Codex 교차리뷰`)을 센다. 상한에 닿은 스토리에 review 를 편성해야 하면 `replan` 을 먼저 세운다 — 마감 재검수는 `replan → dev → review`(replan 이 연 Task 를 dev 가 반영한 뒤에만 리뷰), 그 외는 `replan` 을 앞에 붙인다. replan 은 표식을 남기므로 그 뒤로 다시 상한만큼 리뷰할 수 있다(무한 replan 방지). 회수(dev 만) 배치는 review 단계가 없어 대상이 아니다. `0` 이면 끈다.

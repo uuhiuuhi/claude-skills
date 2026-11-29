@@ -53,6 +53,19 @@ export const claudePairCross = (policy, devModel, reviewModel) => {
   return p.enabled && Boolean(d) && Boolean(r) && d !== r && r === p.review && p.dev.includes(d);
 };
 
+/** 👤 2026-11-29 「어려운 스토리에서는 노력을 높음으로」 — 위험도(storyRisk · 5범주 경로 판정)가 문턱 이상인 스토리의
+ *  Claude **구현**(dev·repair) 호출에만 `--effort high` 를 붙인다(사용량 절감 10-17 · 검토·계획은 기본값 유지).
+ *  설정 `modelPolicy.claudeEffortByRisk = { enabled, minRisk }` — 기본 켬 · 문턱 7. `false` 또는 `{ enabled: false }` 면 끈다. */
+export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+export function claudeEffortFor({ role, risk, policy } = {}) {
+  if (policy === false) return '';
+  const p = policy && typeof policy === 'object' ? policy : {};
+  if (p.enabled === false) return '';
+  const n = Number(p.minRisk);
+  const minRisk = Number.isFinite(n) ? n : 7;
+  return (role === 'dev' || role === 'repair') && Number(risk ?? 0) >= minRisk ? 'high' : '';
+}
+
 /** 👤 2026-10-21 reviewMinTier 「검토 하한 규칙을 바꿔서 위험도 높은 스토리 검토도 sol로 해줘」(코덱스 사용량 60% 초과).
  *  설정 `modelPolicy.reviewMinTier`(1~3)가 위험도 4 이상 **검토**의 품질 하한이다 — 없으면 3(astra 만 · 종전과 동일).
  *  2 이면 후보 = sol → astra(선호 모델이 먼저 · 막히면 astra). 위험도 4 미만·교차검증·5범주 판정은 불변.
