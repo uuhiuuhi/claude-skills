@@ -114,6 +114,21 @@ export function countReviewRounds(text) {
 /** 종전 이름(호환) — 같은 결과(codex* 필드 포함). */
 export const countCodexReviews = countReviewRounds
 
+/** 사람이 적은 위험 표시 — 「위험 높음(데이터 손실·복구)」·「위험도 높음(…)」(👤 2026-11-29 「위험한 스토리는 노력 높음」).
+ *  경로·낱말 점수가 못 잡는 프로젝트(Supabase 밖)에서 5범주 위험을 명시하는 길. 줄머리·목록·`·`·`#`·문장 끝(`. `) 뒤에서
+ *  시작하고 괄호·`·`·마침표·줄 끝으로 끝나는 것만 읽는다 — 「위험 높음 스토리는 …」·「위험 높음 아님」 같은 설명 문장과 펜스·인용은 표시가 아니다. */
+const DECLARED_HIGH_RISK_RE = /(?:^|[·#]|\.[ \t])[ \t]*(?:[-*][ \t]+)?[*_]{0,2}위험도?[*_]{0,2}[ \t]*[:：]?[ \t]*[*_]{0,2}높음[*_]{0,2}(?=[ \t]*(?:[(（·.]|$))/
+export function declaredHighRisk(text) {
+  let fence = null
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const { state, toggled } = fenceStep(fence, line)
+    fence = state
+    if (toggled || state || /^\s*>/.test(line)) continue
+    if (DECLARED_HIGH_RISK_RE.test(line)) return true
+  }
+  return false
+}
+
 /** sprint-status.yaml → [{key, status, epic}] (스토리 키 행만 — 주석·벌크 무시) */
 export function parseSprint(text) {
   // Concurrent story updates can leave duplicate YAML keys. Treat the last row
@@ -123,7 +138,7 @@ export function parseSprint(text) {
   for (const line of text.split('\n')) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b/.exec(line)
     // 값 줄 주석의 「⏸ 러너 편성 제외」 = 대화형 창 전담(2026-11-12 1-180 실사고) — 편성기가 뺀다(있을 때만 필드를 붙인다)
-    if (m) rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}) })
+    if (m) rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}), ...(line.includes('#') && declaredHighRisk(line.slice(line.indexOf('#'))) ? { highRisk: true } : {}) })
   }
   return [...rows.values()]
 }

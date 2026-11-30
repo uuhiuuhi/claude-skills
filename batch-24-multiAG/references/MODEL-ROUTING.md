@@ -66,6 +66,7 @@
 ```
 
 - 설정이 없어도 **기본 켬 · 문턱 7**. 스토리 위험도(`routedProfile` = `storyRisk` · 라우터와 같은 점수)가 문턱 이상이면 Claude **구현(dev·repair)** 호출에만 `claude -p --effort high` 를 붙인다. 검토·계획(create·replan·mockup)·위험 6 이하는 지금처럼 CLI 기본값(사용량 절감 10-17). Codex 는 종전대로 `MODEL_CATALOG.effort` → `model_reasoning_effort`.
+- **사람이 적은 위험 표시**: 경로·낱말 점수가 못 잡는 5범주 위험은 `sprint-status.yaml` 그 스토리 값 줄 주석(또는 스토리 문서의 한 줄)에 `위험 높음(데이터 손실·복구)` 처럼 적는다 — 위험도 하한 7(`declared-high`)이 되어 노력 high 가 붙는다. `위험도 높음`·`위험도: 높음` 도 같다. `위험 낮음`, 설명 문장(「위험 높음 스토리는 …」), 부정(「위험 높음 아님」), 펜스·인용 안은 표시가 아니다. 상태표와 문서가 어긋나면 높은 쪽을 쓴다.
 - 끄기 = `"claudeEffortByRisk": false` 또는 `{ "enabled": false }`. 값 검사 = `low|medium|high|xhigh|max` 밖이면 `buildClaudeCommand` 가 거부한다.
 
 ### 리뷰 비용 상한 (👤 2026-09-07 「2 예」)

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StageRouter } from './runtime/stage-router.mjs';
@@ -8,14 +10,14 @@ import { codexDevPolicy, claudeCrossPolicy, claudePairCross, failureKind, limitD
 import { crossReviewResult } from './runtime/completion-rules.mjs';
 import { taskReadiness } from './readiness.mjs';
 import { recordModelEvent, readModelHealth } from './runtime/model-health.mjs';
-import { assignWorkers } from './assign.mjs';
+import { assignWorkers, storyRisk } from './assign.mjs';
 import { requestPlan } from './orchestrate.mjs';
 import { asfCandidates } from './asf-resolve.mjs';
 import { buildCodexCommand } from './runtime/providers/codex.mjs';
 import { buildClaudeCommand } from './runtime/providers/claude.mjs';
 import { claudeEffortFor } from './runtime/model-policy.mjs';
 import { buildDag, validatePlan } from './plan-dag.mjs';
-import { parseSprint } from './story-ledger.mjs';
+import { declaredHighRisk, parseSprint } from './story-ledger.mjs';
 import { sequentialPolicyFlags } from './runner-rules.mjs';
 
 const providers = { claude: { enabled: true, max: 3 }, codex: { enabled: true, max: 1, roles: ['dev', 'review'] } };
@@ -490,4 +492,49 @@ test('claudeEffortByRisk (👤 2026-11-29 「어려운 스토리는 노력 높�
   const src = readFileSync(new URL('./runtime/auto-story-pipeline.mjs', import.meta.url), 'utf8');
   assert.match(src, /claudeEffortFor\(\{ role, risk: routedProfile\(story\)\.risk, policy: routingConfig\.modelPolicy\?\.claudeEffortByRisk \}\)/);
   assert.match(src, /buildClaudeCommand\(\{[^}]*effort: claudeEffort \}\)/);
+});
+
+test('declared high risk: 상태표·스토리 문서에 사람이 적은 「위험 높음(…)」만 위험 7 이상이 된다(설명 문장·부정·펜스·인용은 아님)', () => {
+  for (const t of ['위험 높음(데이터 손실·복구)', '- 위험도 높음(외부 발송 · 유료)', '- **위험도: 높음**', '근거 = docs/57 8번. 위험도 높음(복구 범주).', '등재 · 위험 높음 · 16.1 뒤', '위험 높음'])
+    assert.equal(declaredHighRisk(t), true, t);
+  for (const t of ['', '위험 높음 스토리는 노력 high', '위험 높음 아님', '- 위험도 낮음(화면만 · 5범주 해당 없음)', '남은 위험: 콘솔', '> 위험 높음(인용)', '```\n위험 높음(예시)\n```', '이 일은 위험 높음(문장 속)'])
+    assert.equal(declaredHighRisk(t), false, t);
+  // 종전 점수 4(파일 목록 미상·경로 무관)였던 유료 외부 발송(15-2)·데이터 복구(16-2) 꼴이 문턱 7 을 넘는다
+  assert.equal(storyRisk({ files: ['console/static/solo.js'], text: '유료 호출' }).score, 0);
+  const declared = storyRisk({ files: ['tools/ledger-backup.py'], text: '- 위험도 높음(데이터 손실·복구)' });
+  assert.ok(declared.score >= 7 && declared.flags.includes('declared-high'));
+  assert.equal(storyRisk({ files: [], text: '', highRisk: true }).score, 7);
+  // 표시는 올리기만 한다 — 이미 더 높은 점수는 그대로
+  assert.ok(storyRisk({ files: ['a/supabase/migrations/1.sql', '.env', 'src/auth/x.ts'], text: '', highRisk: true }).score > 7);
+  const rows = parseSprint('  15-2-a: review  # 위험 높음(외부 발송·유료) · 15.1 뒤\n  16-1-b: backlog # 사람 조건 없음\n');
+  assert.deepEqual(rows.map((r) => r.highRisk ?? false), [true, false]);
+});
+
+test('declared high risk 배선: 실제 엔진 dry-run — 상태표에 표시된 스토리만 Claude 구현 명령에 --effort high', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'declared-risk-'));
+  try {
+    const art = join(repo, '_bmad-output', 'implementation-artifacts');
+    mkdirSync(art, { recursive: true });
+    mkdirSync(join(repo, '.claude'));
+    writeFileSync(join(repo, '.claude', 'pipeline-settings.json'), JSON.stringify({ permissions: { deny: ['Bash(git commit:*)', 'Bash(git push:*)'] } }));
+    const key = '16-2-사본과-복구';
+    writeFileSync(join(art, `${key}.md`), '# Story 16.2\n\nStatus: ready-for-dev\n\n## Tasks / Subtasks\n\n- [ ] T1\n\n### File List\n\n- `tools/ledger-backup.py`\n');
+    for (const a of [['init', '-q', '-b', 'auto/t'], ['config', 'user.email', 't@x'], ['config', 'user.name', 't'], ['config', 'core.quotepath', 'false']]) spawnSync('git', a, { cwd: repo });
+    const run = (note) => {
+      writeFileSync(join(art, 'sprint-status.yaml'), `development_status:\n  ${key}: ready-for-dev  # 등재${note}\n`);
+      spawnSync('git', ['add', '-A'], { cwd: repo });
+      spawnSync('git', ['commit', '-q', '--allow-empty', '-m', 'x'], { cwd: repo });
+      writeFileSync(join(repo, 'rc.json'), JSON.stringify({ modelPolicy: { enabled: true, version: 1 }, providers: { claude: { enabled: true, max: 1 } } }));
+      const r = spawnSync(process.execPath, [fileURLToPath(new URL('./runtime/auto-story-pipeline.mjs', import.meta.url)), '--stories', key, '--stages', 'dev',
+        '--dev-model', 'opus', '--providers', 'claude', '--routing-config', join(repo, 'rc.json'), '--model-state-dir', join(repo, 'state'), '--dry-run'],
+      { cwd: repo, encoding: 'utf8', timeout: 60_000, env: { ...process.env, HOME: repo, USERPROFILE: repo, NTFY_TOPIC: '' } });
+      return `${r.stdout}${r.stderr}`;
+    };
+    const high = run(' · 위험 높음(데이터 손실·복구) · 16.1 뒤');
+    assert.match(high, /stage=dev model=\S+ risk=7/);
+    assert.match(high, /\(dry-run\) .* --effort high /);
+    const plain = run(' · 사람 조건 없음');
+    assert.match(plain, /\(dry-run\) /);
+    assert.doesNotMatch(plain, /--effort/);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
 });
