@@ -140,7 +140,7 @@ while :; do
   tech_gate() {
     [ -n "$TECH" ] || return 0
     local tk; tk=$(akey "" "$TECH")
-    if [ -n "$TECHOK" ] && [ "$(get techCheckedKey 2>/dev/null)" = "$tk" ]; then [ -n "$TGDONE" ] || say "판정기가 읽지 못한 문장 — 깃러너 창 확인 기록으로 진행($TECHOK)"
+    if [ -n "$TECHOK" ] && [[ $tk =~ ^[0-9a-f]{12}$ ]] && [ "$(get techCheckedKey 2>/dev/null)" = "$tk" ]; then [ -n "$TGDONE" ] || say "판정기가 읽지 못한 문장 — 깃러너 창 확인 기록으로 진행($TECHOK)"
     elif [ -n "$DBOK" ] && [ -z "$TECHEF" ]; then [ -n "$TGDONE" ] || say "판정기가 읽지 못한 DB 문장 — 옛 승인 칸으로 진행($DBOK)"
     else hold "판정기가 읽지 못한 문장 — 깃러너 창이 직접 확인(👤 질문 아님 · 확인 뒤 techChecked + techCheckedKey=$tk):$TECH 판정 $REL/additive-check.txt" "additive=$ACRC" "techKey=$tk"; fi
     TGDONE=1
@@ -148,10 +148,16 @@ while :; do
   # 비교 기준 — 재시도(main 에 이미 있음)면 main..H 가 비어 새 함수·새 비밀값·이름표 판정이 헛돈다 → 요청 기준(base)..요청 커밋
   EFA=$OM; EFB=$H
   if [ "$MODE" = already ]; then BS0=$(get base 2>/dev/null); git cat-file -e "$BS0^{commit}" 2>/dev/null && { EFA=$BS0; EFB=$C; }; fi
-  EF=$(echo "$CH" | grep '^supabase/functions/' | cut -d/ -f3 | sort -u | grep -v '^_shared$' | tr '\n' ' ')
-  echo "$CH" | grep -q '^supabase/functions/_shared/' && EF="$EF(공용 _shared 바뀜)"
+  EF=$(echo "$CH" | grep '^supabase/functions/' | cut -d/ -f3 | sort -u | grep -vx '_shared' | tr '\n' ' ')
+  # 공용 _shared(👤 2026-11-30 「통과 조건 만들기」): 서버 기능 폴더에서 바뀐 것이 「새 공용 파일」뿐이고 부르는 기능 0 이면
+  #   깃러너 창 확인 기록(techChecked·열쇠)으로만 통과 — 기존 공용 파일 수정·이동·삭제, 다른 서버 기능과 함께 바뀐 것은 계속 멈춤(이동은 양쪽 경로를 본다)
+  FR=$(git diff --name-only --no-renames "$([ "$MODE" = already ] && echo "$BS0" || echo "$OM")" "$([ "$MODE" = already ] && echo "$C" || echo "$H")" -- supabase/functions) || hold "서버 기능 변경 목록 읽기 실패 — 깃러너 창 확인"
+  if grep -qi '^"\{0,1\}supabase/functions/_shared/' <<< "$FR"; then
+    SHF=$(node "$LIB" shared-new "$EFA" "$EFB" "$H" 2>&1) || hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $SHF" "ef=$EF"
+    TECH="$TECH 공용 새 파일 $SHF 부르는 기능 0 ·"; TECHEF=1
+  fi
   if [ -n "${EF// /}" ]; then
-    echo "$EF" | grep -q '_shared' && hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $EF" "ef=$EF"
+    grep -qi '_shared' <<< "$EF" && hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $EF" "ef=$EF"
     [ "$MODE" = already ] && [ "$EFA" = "$OM" ] && [ -z "$EFOLD" ] && hold "재시도(main 에 이미 있음)인데 요청 기준(base)이 없어 서버 기능 판정 불가 — 깃러너 창 확인: $EF" "ef=$EF"
     if [ -n "$EFOLD" ]; then EFOK=$EFOLD; say "Edge Function 변경 — 옛 승인 칸으로 진행($EFOLD): $EF"
     else

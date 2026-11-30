@@ -2,7 +2,7 @@
 // 🔴 거짓 통과가 거짓 멈춤보다 위험하다: 애매하면 전부 「멈춤(이유 있음)」 쪽이어야 한다. DB·네트워크 0.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dbPlan, envDiff, labelOnlyReason, parseConstraintDef, rowsOf, sqlStatements, topicOf, uniquePlan, unsafeExpr, widenMismatch, widenSql } from './gitrunner-lib.mjs'
+import { dbPlan, envDiff, labelOnlyReason, parseConstraintDef, rowsOf, sharedNewReason, sqlStatements, topicOf, uniquePlan, unsafeExpr, widenMismatch, widenSql } from './gitrunner-lib.mjs'
 
 test('운영 읽기 결과 — 앞 경고 줄을 건너뛰고 배열·rows 둘 다 읽는다', () => {
   assert.deepEqual(rowsOf('Warning: deprecated\nTarget: project x\n[\n  {"def": "a"}\n]\n'), [{ def: 'a' }])
@@ -148,4 +148,29 @@ test('A3 색인 식 — 하위 질의·허용 밖 함수는 운영 질의를 만
   const r = uniquePlan('create unique index uq on t (a)\n  where deleted_at is null\n  and archived_at is null;')
   assert.equal(r.items[0].sql.includes('\n'), false)
   assert.match(r.items[0].sql, /\(deleted_at is null and archived_at is null\)/)
+})
+
+test('공용 _shared — 새 파일 + 부르는 곳 0 만 통과 · 그 밖은 전부 이유', () => {
+  const P = 'supabase/functions/_shared/m365Graph.ts'
+  const A = [{ status: 'A', path: P }], SELF = { path: P, text: 'export const m365Graph = 1' }
+  const fnFile = (text) => ({ path: 'supabase/functions/x/index.ts', text })
+  assert.equal(sharedNewReason(A, [SELF, fnFile("import { a } from '../_shared/other.ts'\nawait import('npm:x')")]), null)
+  assert.match(sharedNewReason([{ status: 'M', path: P }], [SELF]), /새 파일이 아님/)
+  assert.match(sharedNewReason([{ status: 'D', path: P }], [SELF]), /새 파일이 아님/)
+  assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/functions/_shared/cors.ts' }], [SELF]), /새 파일이 아님/)
+  assert.match(sharedNewReason(A, [SELF, fnFile("import { a } from '../_shared/M365graph.ts'")]), /부르는 곳/)
+  assert.match(sharedNewReason(A, [SELF, { path: 'supabase/functions/deno.json', text: '{"imports":{"g":"./_shared/m365Graph.ts"}}' }]), /부르는 곳/)
+  assert.match(sharedNewReason(A, [SELF, fnFile('await import(`../_shared/${n}.ts`)')]), /판독 불가/)
+  assert.match(sharedNewReason(A, [SELF, fnFile("await import('../_shared/' + n)")]), /판독 불가/)
+  assert.match(sharedNewReason(A, []), /읽지 못함/)
+  assert.match(sharedNewReason(A, [SELF, fnFile("const c = /[/*]/\nawait import('../_shared/' + n)")]), /판독 불가/)
+  assert.equal(sharedNewReason(A, [SELF, fnFile("  // ── 동작 ③: import(Story 1.119)\n * claim·import(1.119)")]), null)
+  assert.match(sharedNewReason(A, [SELF, fnFile('import /* x */ (path)')]), /판독 불가/)
+  assert.match(sharedNewReason(A, [SELF, fnFile('const n = 2\n * (await import(`../_shared/${key}.ts`)).f')]), /판독 불가/)
+  assert.match(sharedNewReason(A, [SELF, { path: 'supabase/config.toml', text: 'import_map = "./m.json"' }]), /판독 불가/)
+  assert.match(sharedNewReason([{ status: 'A', path: 'supabase/functions/_shared/a.json' }], []), /이름 모양/)
+  assert.match(sharedNewReason([], []), /찾지 못함/)
+  assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/functions/x/index.ts' }], [SELF]), /함께 바뀜/)
+  assert.match(sharedNewReason([...A, { status: 'D', path: 'supabase/functions/x/index.ts' }], [SELF]), /함께 바뀜/)
+  assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/config.toml' }], [SELF]), /함께 바뀜/)
 })

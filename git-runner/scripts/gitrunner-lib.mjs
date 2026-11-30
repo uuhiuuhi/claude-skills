@@ -369,6 +369,32 @@ export function uniquePlan(sqlText) {
   return { items: out }
 }
 
+// 공용 _shared 새 파일(👤 2026-11-30 「통과 조건 만들기」) — 전부 「새 파일」이고 이름을 부르는 다른 곳이 0 일 때만 null(그 밖 = 이유)
+// entries = [{ status, path }](서버 기능 폴더 + 불러오기 설정 전체 · 이름 변경 탐지 끔) · texts = [{ path, text }](합친 판 supabase/functions 전체 + 설정 파일)
+export function sharedNewReason(entries, texts) {
+  const shared = entries.filter((e) => /^supabase\/functions\/_shared\//i.test(e.path))
+  if (!shared.length) return '공용 파일 변경을 찾지 못함'
+  const other = entries.find((e) => !/^supabase\/functions\/_shared\//i.test(e.path))
+  if (other) return `서버 기능·불러오기 설정이 함께 바뀜(${other.path})`
+  for (const { status, path } of shared) {
+    if (status !== 'A') return `새 파일이 아님(${status} ${path})`
+    if (!/^supabase\/functions\/_shared\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.ts$/.test(path)) return `이름 모양을 읽지 못함(${path})`
+    const stem = basename(path, '.ts').toLowerCase()
+    const self = texts.some((t) => t.path === path)
+    if (!self) return `합친 판에서 파일을 읽지 못함(${path})`
+    const by = texts.find((t) => t.path !== path && (t.text.toLowerCase().includes(stem)))
+    if (by) return `부르는 곳이 있음(${by.path} 에 ${stem})`
+  }
+  // 주석을 지우지 않고 원문에서 찾는다. 뒤가 글자 하나뿐이거나(경로가 아닌) 번호 표기 「import(Story 1.119)」일 때만 뺀다
+  const dynamic = (text) => [...text.matchAll(/\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\(/g)].some((m) =>
+    !/^\s*(?:(['"])[^'"`\\\n]*\1\s*[,)]|(?:Story )?\d+\.\d+\))/.test(text.slice(m.index + m[0].length)))
+  const dyn = texts.find((t) => /^supabase\/functions\//.test(t.path) && dynamic(t.text))
+  const map = texts.find((t) => /\bimport_?map\b/i.test(t.text) && /(config\.toml|deno\.jsonc?)$/.test(t.path))
+  if (map) return `따로 지정한 불러오기 표가 있어 판독 불가(${map.path})`
+  if (dyn) return `이름을 글자로 적지 않은 불러오기가 있어 판독 불가(${dyn.path})`
+  return null
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href
 
 // db-plan <판정.json> → 「widen\t파일\t표\t제약」 「ask\t주제\t파일」 「tech\t파일\t종류」 줄
@@ -398,6 +424,27 @@ if (isMain && cmd === 'label-only') {
   } catch (e) { why = `git 실패(${String(e.message).split('\n')[0]})` }
   if (why) { console.log(why); process.exit(1) }
   process.exit(0)
+}
+// shared-new <앞 판> <뒤 판> [<부르는 곳을 찾을 판 = 실제 올릴 판>] (작업 폴더에서) → 공용 _shared 변경이 「새 파일 + 부르는 곳 0」뿐이면 파일 목록 + exit 0 · 아니면 이유 · exit 1
+if (isMain && cmd === 'shared-new') {
+  const [a, b, h = args[1]] = args
+  const git = (xs) => execFileSync('git', ['-c', 'core.quotePath=false', ...xs], { encoding: 'utf8', maxBuffer: 64 << 20 })
+  const inScope = (p) => /supabase\/functions\//i.test(p) || /^(supabase\/config\.toml|.*import[_-]?map[^/]*|(.*\/)?deno\.jsonc?)$/i.test(p)
+  let why, names = []
+  try {
+    const entries = git(['diff', '--name-status', '--no-renames', a, b]).split('\n').filter(Boolean).map((l) => { const [status, path] = l.split('\t'); return { status, path } }).filter((e) => inScope(e.path))
+    const files = git(['ls-tree', '-r', '--name-only', h]).split('\n').filter(inScope)
+    why = sharedNewReason(entries, files.map((path) => ({ path, text: git(['show', `${h}:${path}`]) })))
+    names = entries.map((e) => e.path)
+    // 함수 폴더 밖을 거쳐 부르는 길 — 시험 실행 파일(*.test.ts)·문서·검사 목록을 뺀 추적 파일 전체(확장자 무관)에서 이름을 찾는다
+    for (const p of why ? [] : names) {
+      let hit = ''
+      try { hit = git(['grep', '-liF', '-e', basename(p, '.ts'), h, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', `:(exclude)${p}`]).trim() } catch (e) { if (e.status !== 1) throw e }
+      if (hit) { why = `부르는 곳이 있음(${hit.split('\n')[0].slice(h.length + 1)} 에 ${basename(p, '.ts')})`; break }
+    }
+  } catch (e) { why = `git 실패(${String(e.message).split('\n')[0]})` }
+  if (why) { console.log(why); process.exit(1) }
+  console.log(names.join(' ')); process.exit(0)
 }
 // env-diff <앞 판> <뒤 판> <함수 이름> (작업 폴더에서) → 새 비밀값 이름 줄 · 판독 불가면 「?<이유>」 줄
 if (isMain && cmd === 'env-diff') {
