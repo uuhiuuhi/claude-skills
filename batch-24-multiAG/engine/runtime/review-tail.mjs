@@ -10,15 +10,14 @@
 // 대상: applyReviewTail = 파일의 **이번 라운드 블록**(before 를 주면 before 에 없던 리뷰 헤딩 중 마지막 — 삽입 위치가 파일 끝이 아닐 수 있다 · 2차 M3 ·
 //       없으면 마지막 리뷰 헤딩)부터 같거나 얕은 깊이의 다음 ATX 헤딩(앞 공백 0~3 · 탭 구분 허용 · 2차 M5) 전 ·
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
-import { NO_DEFER_RE } from './providers/codex.mjs'
+import { GUARD_TAG_RE, NO_DEFER_RE, hasGuardTag } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
 import { FOREIGN_MARK_RE, FOREIGN_MARK_SRC, markPaths } from './review-scope.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
 // ── 5범주 틈 좁히기(👤 2026-09-07 「나」) — 단어 목록(NO_DEFER_RE)만으로는 리뷰어가 에둘러 쓰면 medium 이 이월될 수 있다. 두 겹을 더한다.
-// ① 리뷰어 표식: 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지.
-const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
+// ① 리뷰어 표식(GUARD_TAG_RE): 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지.
 // ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지. 엔진 기본(프로젝트 공통 어휘) + autonomy.noDeferPaths(프로젝트 정규식 문자열 배열).
 //    경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게).
 export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
@@ -215,6 +214,31 @@ export function reclaimForeignFindings(findings, { isOwn = () => false, ownerOf 
     return { ...f, title: stripMarks(f.title) || '(제목 없음)', detail: stripMarks(f.detail) + reclaimNote(why, marks), evidence: f.evidence ? stripMarks(f.evidence) : f.evidence }
   })
   return { findings: out, reclaimed }
+}
+
+// ── 기존 문제로 닫힌 5범주 되돌리기(👤 2026-12-01 「같이 막기」 · 바로원 16-1 「잘린 보관함 사본」) ─ 리뷰어가 「전부터 있던 문제」·취향으로 분류해
+// `- [x] [Review][Defer]` 로 바로 닫은 지적에 [5범주] 표식이 있으면 열린 high Patch 로 되돌린다(Codex 길은 renderReviewFindings 가 같은 일을 한다).
+// 낱말·경로는 보지 않는다 — 「배포」「금액」이 든 Defer 가 실기록 226건이라 전부 열면 리뷰가 끝나지 않는다.
+const CLOSED_DEFER_RE = /^([ \t]*- )\[x\] ([*_]{0,2})\[Review\]\[(?:Defer|Optional)\]([*_]{0,2})[ \t]*(?:\[(?:critical|high|medium|med|low)\])?[ \t]*(.*)$/i
+/** @param {{before?:string}} o before = 리뷰 워커 실행 전 원문 — 그때 이미 있던 줄은 다시 열지 않는다. */
+export function promoteGuardedDefers(md, { before = '' } = {}) {
+  const text = String(md ?? '')
+  const nl = text.includes('\r\n') ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/)
+  const seen = new Set(String(before ?? '').split(/\r?\n/))
+  const promoted = []
+  let fence = null
+  for (let i = 0; i < lines.length; i++) {
+    const f = fenceStep(fence, lines[i]); fence = f.state
+    if (f.toggled || fence) continue
+    const m = CLOSED_DEFER_RE.exec(lines[i])
+    if (!m || seen.has(lines[i])) continue
+    if (!hasGuardTag([lines[i], ...collectContinuation(lines, i, lines.length)].join('\n'))) continue
+    const body = m[4].replace(/[ \t]*⏭️[ \t]*/gu, ' ').trim()
+    lines[i] = m[1] + '[ ] ' + m[2] + '[Review][Patch]' + m[3] + '[high] ' + body + ' (이월 금지 5범주 — 엔진 승격)'
+    promoted.push(oneLine(body))
+  }
+  return { text: promoted.length ? lines.join(nl) : text, promoted }
 }
 
 /** run-summary 한 줄(공용) */

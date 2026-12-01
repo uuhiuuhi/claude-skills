@@ -273,6 +273,19 @@ describe('[codex] 리뷰 결과 렌더 — 원장 형식 계약(story-ledger 파
     assert.ok(z.block.split('\n').filter((l) => l.includes('(이월 금지 5범주 — 엔진 승격)')).length === 2)
     assert.ok(/보안|권한|개인정보|손실|결제|청구|발송|배포/.test(NO_DEFER_RE.source))
   })
+  it('[5범주] 표식이 붙은 지적은 낱말 목록에 없어도 · 「전부터 있던 문제」(preExisting)여도 patch 로 승격한다(👤 2026-12-01 「같이 막기」)', () => {
+    const f = (o) => ({ lens: 'blind', severity: 'high', kind: 'defer', title: 't', file: 'docs/58.md', line: 276, detail: 'd', evidence: '', preExisting: true, ...o })
+    const z = renderReviewFindings({ date: 'd', result: { findings: [
+      f({ title: '[5범주] 마지막 파일이 잘린 보관함 사본도 철거 대조를 통과할 수 있습니다' }),
+      f({ kind: 'patch', severity: 'low', title: '[guard] 같은 이벤트 번호에 남의 티켓 번호를 돌려준다' }),
+      f({ kind: 'optional', preExisting: false, title: '제목', detail: '[5범주] 사본이 잘린다' }),
+      f({ title: '표식 없는 기존 문제', severity: 'high' }),
+      f({ title: '문구', detail: '앞 차수가 [5범주]로 냈다(원문 [5범주] 참고)' }),
+    ] } })
+    assert.deepEqual([z.counts.patch, z.counts.promoted, z.counts.defer, z.counts.high, z.newStatus], [3, 3, 2, 2, 'in-progress'])
+    assert.equal(z.deferred.length, 2)
+    assert.match(z.block, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 마지막 파일이 잘린/m)
+  })
   it('story-ledger 파서가 그대로 센다 — 열린 Patch 1 · Decision 1 · Tasks 절 안이면 미완 일감 2', () => {
     assert.equal(openFindings(r.block, 'Patch'), 1)
     assert.equal(openFindings(r.block, 'Decision'), 1)

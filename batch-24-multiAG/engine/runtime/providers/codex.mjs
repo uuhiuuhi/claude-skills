@@ -655,7 +655,7 @@ export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [
     '## 판정 규율',
     '- 심각도를 매기기 전에 **해당 위치의 코드를 실제로 열어** 호출처·가드·검증을 확인한다. diff 조각만 보고 평가하지 않는다.',
     '- **정확성이나 명시된 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만** kind=patch(고칠 것) 또는 decision(사람이 정해야 함)으로 낸다. 취향·스타일·과잉 방어는 kind=optional 로 분리한다.',
-    '- 이번 diff 가 만든 회귀가 **아닌** 기존 문제는 kind=defer + preExisting=true 로 분리한다(이 스토리의 findings 가 아니다).',
+    '- 이번 diff 가 만든 회귀가 **아닌** 기존 문제는 kind=defer + preExisting=true 로 분리한다(이 스토리의 findings 가 아니다). 단 이월 금지 5범주는 기존 문제라도 patch 로 낸다 — 닫지 않는다.',
     '- 테스트가 결함 위에 서 있는 패턴(결함을 재현하지 못하는 테스트 · 같은 인스턴스만 rerender · 항상 통과하는 단언)을 특히 의심하라.',
     '- 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 문제는 심각도와 무관하게 patch 또는 decision 으로 낸다(이월 금지 5범주 — defer/optional 로 내면 엔진이 patch 로 승격한다). · 👤 2026-09-07: severity=high 로 매기고 title 앞에 [5범주] 를 붙여라 — 엔진의 꼬리 이월 정책이 이 표식·파일 경로·범주 어휘로 유지 여부를 정하니 에둘러 쓰지 마라).',
     '- 발견 0건이면 verdict=clean 이고 findings 는 빈 배열이다 — 억지로 만들지 마라. 확실하지 않으면 severity=low + kind=optional.',
@@ -741,6 +741,9 @@ export function codexRepairPrompt({ story, storyFile, qaCmd = 'npm run qa', atte
 // 이월 금지 5범주(보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치)는 심각도·kind 와
 // 무관하게 patch 로 승격한다 — 리뷰어가 defer/optional 로 내도 엔진이 되돌린다(👤 2026-09-01 P0-④).
 export const NO_DEFER_RE = /(보안|권한|인가|인증|RLS|policy|정책 우회|세션|토큰|비밀번호|개인정보|마스킹|연락처|주민|데이터 손실|유실|삭제 복구|복구 불가|백업|결제|청구|금액|과금|외부 발송|발송|배포|deploy|마이그레이션 롤백|security|privacy|PII|data loss|billing|payment)/i
+// (👤 2026-12-01 「같이 막기」 · 바로원 16-1) 낱말 목록에 안 걸려도 리뷰어가 직접 붙인 [5범주] 표식이면 5범주다. 설명 속 언급(괄호 · 백틱 · 「[5범주]로」)은 표식이 아니다.
+export const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
+export const hasGuardTag = (s) => new RegExp(GUARD_TAG_RE.source + '(?![\\p{L}\\p{N}])', 'iu').test(String(s ?? '').replace(/`[^`]*`/g, ' ').replace(/\([^()]*\)/g, ' '))
 const oneLine = (s) => String(s ?? '').replace(/\s*\r?\n\s*/g, ' ').replace(/\s{2,}/g, ' ').trim()
 const loc = (f) => (f.file ? ` [${oneLine(f.file)}${f.line > 0 ? ':' + f.line : ''}]` : '')
 
@@ -749,7 +752,7 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   const norm = (f) => {
     let kind = f.preExisting && f.kind !== 'decision' ? 'defer' : f.kind
     let promoted = false
-    if ((kind === 'defer' || kind === 'optional') && NO_DEFER_RE.test(`${f.title} ${f.detail}`)) { kind = 'patch'; promoted = true }
+    if ((kind === 'defer' || kind === 'optional') && (NO_DEFER_RE.test(`${f.title} ${f.detail}`) || hasGuardTag(`${f.title} ${f.detail}`))) { kind = 'patch'; promoted = true }
     return { ...f, kind, promoted }
   }
   const fs = all.map(norm)

@@ -1,7 +1,7 @@
 // 리뷰 꼬리 정책(review-tail.mjs) — 👤 2026-09-07 「리뷰 횟수 최적화」
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { applyReviewTail, applyReviewTailBlock, pathTokens, reclaimForeignFindings, reclaimForeignMarks, routeForeignFindings } from './review-tail.mjs'
+import { applyReviewTail, applyReviewTailBlock, pathTokens, promoteGuardedDefers, reclaimForeignFindings, reclaimForeignMarks, routeForeignFindings } from './review-tail.mjs'
 import { foreignScopeBrief, markPaths, ownPathTest } from './review-scope.mjs'
 import { countOpenFindings } from './story-writes.mjs'
 import { renderReviewFindings } from './providers/codex.mjs'
@@ -322,5 +322,49 @@ describe('[자기 몫 되찾기] reclaimForeignMarks — 자기 File List 경로
   })
   it('지시문: 이 스토리 File List 파일은 차이 밖이라도 이 스토리 몫이라고 알린다(Claude · Codex 공용)', () => {
     for (const codex of [false, true]) assert.match(foreignScopeBrief([], { codex }), /이 스토리 File List 에 있는 파일은 [^.]*차이 밖이라도 이 스토리 몫/)
+  })
+})
+
+// 👤 2026-12-01 「같이 막기」 — 「전부터 있던 문제」로 분류해 바로 닫은 5범주 지적(바로원 16-1 「마지막 파일이 잘린 보관함 사본」)
+describe('promoteGuardedDefers — 기존 문제로 닫힌 5범주 지적을 열린 Patch 로 되돌린다(Claude 길)', () => {
+  it('실사고 재현: [5범주] Defer 가 열린 high Patch 로 세어진다 · 원장 파서도 같다 · 꼬리 정책이 넘기지 않는다', () => {
+    const r = promoteGuardedDefers('### Review Findings — 3차\n- [x] [Review][Defer] [5범주] 잘린 보관함 사본도 대조를 통과한다 [docs/58.md:276] — ⏭️ deferred, pre-existing — 상세')
+    assert.equal(r.promoted.length, 1)
+    assert.equal(countOpenFindings(r.text, 'Patch'), 1)
+    assert.equal(openFindings(r.text, 'Patch'), 1)
+    assert.match(r.text, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 잘린 보관함 사본도 대조를 통과한다 \[docs\/58\.md:276\]/m)
+    assert.match(r.text, /엔진 승격/)
+    assert.doesNotMatch(r.text, /⏭️/, '열린 줄에 닫힘 기호를 남기지 않는다')
+    assert.equal(applyReviewTail(r.text, { round: 3, date: 'd' }).deferred.length, 0)
+  })
+  it('경계: 줄 끝 표식 · 굵게 · 심각도 표기 · Optional · 이어지는 줄의 표식 · CRLF', () => {
+    const src = ['- [x] [Review][Defer] 줄 끝 — ⏭️ deferred, pre-existing [5범주]', '- [x] **[Review][Defer]** [guard] 굵게 — ⏭️ deferred, pre-existing',
+      '- [x] [Review][Defer][medium] [5범주] 심각도', '- [x] [Review][Optional] [5범주] 취향으로 냄 — ⏭️ optional(x)', '- [x] [Review][Defer] 두 줄 — ⏭️ deferred', '  범주 [5범주]', ''].join('\r\n')
+    const r = promoteGuardedDefers(src)
+    assert.equal(r.promoted.length, 5)
+    assert.equal(countOpenFindings(r.text, 'Patch'), 5)
+    assert.match(r.text, /\[Review\]\[Patch\]\[high\] \[5범주\] 심각도/)
+    assert.equal(r.text.split('\r\n').length, src.split('\r\n').length)
+  })
+  it('표식 없는 기존 문제 · 낱말만 있는 것 · 설명 속 언급(괄호 · 백틱 · 조사) · 닫힌 Patch · 펜스는 건드리지 않는다', () => {
+    const src = ['- [x] [Review][Defer] 정렬 [a.ts:1] — ⏭️ deferred, pre-existing', '- [x] [Review][Defer] 배포 문구 오타 — ⏭️ deferred, pre-existing',
+      '- [x] [Review][Defer] 표식 파일 — ⏭️ deferred, pre-existing(14-1 1차에 high [5범주]로 기록됨)', '- [x] [Review][Defer] `[5범주]` 문구 — ⏭️ x', '- [x] [Review][Defer] 앞 차수가 [5범주]로 냈다 — ⏭️ x',
+      '- [x] ~~[Review][Patch][high] [5범주] 닫힘~~ — ✅ 해소', '```', '- [x] [Review][Defer] [5범주] 펜스', '```'].join('\n')
+    assert.deepEqual(promoteGuardedDefers(src), { text: src, promoted: [] })
+  })
+  it('앞 라운드에 이미 있던 줄은 다시 열지 않는다 · 새로 생긴 줄만 연다 · 두 번 돌려도 같다', () => {
+    const old = '- [x] [Review][Defer] [5범주] 지난 것 — ⏭️ deferred, pre-existing'
+    const r = promoteGuardedDefers(old + '\n- [x] [Review][Defer] [5범주] 새 것 — ⏭️ deferred', { before: old + '\n' })
+    assert.equal(r.promoted.length, 1)
+    assert.ok(r.text.startsWith(old + '\n'))
+    assert.deepEqual(promoteGuardedDefers(r.text, { before: old }), { text: r.text, promoted: [] })
+  })
+  it('다른 스토리 소관 표식이 있으면 되돌린 뒤 종전 규칙을 탄다 — 남의 파일은 소유 스토리로 이관 · 자기 파일은 열린 채', () => {
+    const p = promoteGuardedDefers(['a.py', 'b.py'].map((f) => '- [x] [Review][Defer] [다른 스토리 소관: ' + f + '] [5범주] 제목 — ⏭️ deferred, pre-existing').join('\n'))
+    const ownerOf = (x) => (x === 'b.py' ? '9-9-other' : '')
+    const r = reclaimForeignMarks(p.text, { isOwn: (x) => x === 'a.py', ownerOf })
+    const route = routeForeignFindings(r.text, { date: 'd', ownerOf })
+    assert.deepEqual(route.closed.map((c) => [c.owner, c.guarded]), [['9-9-other', true]])
+    assert.equal(countOpenFindings(route.text, 'Patch'), 1)
   })
 })

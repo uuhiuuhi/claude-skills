@@ -146,6 +146,9 @@ if (m) {
   } else if (process.env.E2E_CLAUDE_OWN_MARK) {
     // (2026-12-01 16-1) 자기 File List 파일인데 차이 밖이라고 표식을 붙이고 Status 를 done 으로 둔 경우
     writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — 1차 (claude 스텁)\n\n- [ ] [Review][Patch][high] [다른 스토리 소관: ' + process.env.E2E_CLAUDE_OWN_MARK + '] [5범주] 자료 손실 [src/a.ts:1] — 상세\n- [ ] [Review][Patch][medium] [다른 스토리 소관: src/b.ts] 이웃 화면 정렬 [src/b.ts:1] — 이 스토리 변경이 아니다\n')
+  } else if (process.env.E2E_CLAUDE_GUARD_DEFER === '1') {
+    // (2026-12-01 16-1) 5범주 지적을 「전부터 있던 문제」로 닫고 Status 를 done 으로 둔 경우
+    writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — 1차 (claude 스텁)\n\n- [x] [Review][Defer] [5범주] 잘린 사본 통과 [src/a.ts:1] — ⏭️ deferred, pre-existing\n')
   } else
   writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — claude 스텁\n\n- ✅ Clean review — 발견 0건\n')
   if (process.env.E2E_CLAUDE_TRACE === '1') {
@@ -261,6 +264,8 @@ const foreign = process.env.E2E_CODEX_FOREIGN === '1'
   ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: src/b.ts] 이웃 화면 정렬이 흔들린다', file: 'src/b.ts', line: 1, detail: '이 스토리 변경이 아니다', evidence: '-', preExisting: false }]
   : process.env.E2E_CODEX_OWN_MARK
   ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: ' + process.env.E2E_CODEX_OWN_MARK + '] [5범주] 자료 손실', file: 'src/a.ts', line: 1, detail: '차이 밖 파일', evidence: '-', preExisting: false }]
+  : process.env.E2E_CODEX_GUARD_DEFER === '1'
+  ? [{ lens: 'blind', severity: 'high', kind: 'defer', title: '[5범주] 잘린 사본 통과', file: 'src/a.ts', line: 1, detail: '전부터 있던 문제', evidence: '-', preExisting: true }]
   : []
 const json = { summary: '스텁 리뷰', verdict: decision.length + foreign.length ? 'findings' : 'clean', acVerdicts: [{ ac: 'AC-1', status: 'pass', evidence: 'stub' }], findings: [...decision, ...foreign] }
 ev({ type: 'thread.started', thread_id: 't1' })
@@ -578,6 +583,19 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
       assert.ok(!/다른 스토리 소관 이관 뒤 열린 findings 0 ⇒ done/.test(r.log('run-summary.log')))
       assert.equal(r.manifest('2-1-a')?.review?.counts?.high, 1)
       assert.ok(!readFileSync(join(fx.art, 'deferred-work.md'), 'utf8').includes('자료 손실'))
+    })
+  }
+  // 👤 2026-12-01 「같이 막기」 — 「전부터 있던 문제」로 분류해 바로 닫힌 5범주 지적
+  for (const [who, opt] of [['CODEX', { args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_GUARD_DEFER: '1' } }],
+    ['CLAUDE', { args: ['--stages', 'review', '--dev-model', 'codex:dev-m'], env: { E2E_CLAUDE_TRACE: '1', E2E_CLAUDE_GUARD_DEFER: '1' } }]]) {
+    it(`${who} 경로 — 기존 문제로 닫은 [5범주] 지적은 열린 high Patch 로 남고 done 이 되지 않는다`, () => {
+      const fx = setup()
+      const r = runEngine(fx, opt)
+      const md = readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
+      assert.match(md, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 잘린 사본 통과/m, r.out.slice(-2000))
+      assert.match(md, /^Status: in-progress/m)
+      assert.match(readFileSync(join(fx.art, 'sprint-status.yaml'), 'utf8'), /^ {2}2-1-a: in-progress/m)
+      assert.equal(r.manifest('2-1-a')?.review?.counts?.high, 1)
     })
   }
 })
