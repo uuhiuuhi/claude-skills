@@ -155,9 +155,9 @@ test('공용 _shared — 새 파일 + 부르는 곳 0 만 통과 · 그 밖은 �
   const A = [{ status: 'A', path: P }], SELF = { path: P, text: 'export const m365Graph = 1' }
   const fnFile = (text) => ({ path: 'supabase/functions/x/index.ts', text })
   assert.equal(sharedNewReason(A, [SELF, fnFile("import { a } from '../_shared/other.ts'\nawait import('npm:x')")]), null)
-  assert.match(sharedNewReason([{ status: 'M', path: P }], [SELF]), /새 파일이 아님/)
-  assert.match(sharedNewReason([{ status: 'D', path: P }], [SELF]), /새 파일이 아님/)
-  assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/functions/_shared/cors.ts' }], [SELF]), /새 파일이 아님/)
+  assert.match(sharedNewReason([{ status: 'M', path: P }], [SELF]), /(판에서 파일을 읽지 못함|새 파일·내용 수정이 아님)/)
+  assert.match(sharedNewReason([{ status: 'D', path: P }], [SELF]), /(판에서 파일을 읽지 못함|새 파일·내용 수정이 아님)/)
+  assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/functions/_shared/cors.ts' }], [SELF]), /(판에서 파일을 읽지 못함|새 파일·내용 수정이 아님)/)
   assert.match(sharedNewReason(A, [SELF, fnFile("import { a } from '../_shared/M365graph.ts'")]), /부르는 곳/)
   assert.match(sharedNewReason(A, [SELF, { path: 'supabase/functions/deno.json', text: '{"imports":{"g":"./_shared/m365Graph.ts"}}' }]), /부르는 곳/)
   assert.match(sharedNewReason(A, [SELF, fnFile('await import(`../_shared/${n}.ts`)')]), /판독 불가/)
@@ -173,4 +173,34 @@ test('공용 _shared — 새 파일 + 부르는 곳 0 만 통과 · 그 밖은 �
   assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/functions/x/index.ts' }], [SELF]), /함께 바뀜/)
   assert.match(sharedNewReason([...A, { status: 'D', path: 'supabase/functions/x/index.ts' }], [SELF]), /함께 바뀜/)
   assert.match(sharedNewReason([...A, { status: 'M', path: 'supabase/config.toml' }], [SELF]), /함께 바뀜/)
+})
+test('공용 _shared 수정 — 운영에서 부르는 곳 0 · 부르게 될 곳이 이번 새 기능뿐일 때만 통과', () => {
+  const P = 'supabase/functions/_shared/m365Graph.ts', N = 'supabase/functions/new-fn/index.ts', C = 'supabase/config.toml'
+  const E = [{ status: 'M', path: P }, { status: 'A', path: N }, { status: 'M', path: C }]
+  const c0 = '[functions.old]\nverify_jwt = true\n\n[auth]\nx = 1\n'
+  const c1 = '[functions.old]\nverify_jwt = true\n\n# m365Graph 설명\n[functions.new-fn]\nenabled = true\nverify_jwt = false\n\n[auth]\nx = 1\n'
+  const old = { path: 'supabase/functions/old/index.ts', text: 'export {}' }
+  const B = [{ path: P, text: 'v1' }, old, { path: C, text: c0 }]
+  const T = [{ path: P, text: 'v2' }, old, { path: N, text: "import { a } from '../_shared/m365Graph.ts'" }, { path: C, text: c1 }]
+  const setT = (path, text) => T.map((t) => (t.path === path ? { path, text } : t))
+  const setB = (path, text) => B.map((t) => (t.path === path ? { path, text } : t))
+  assert.equal(sharedNewReason(E, T, B), null)
+  assert.match(sharedNewReason(E, T, setB(old.path, "import '../_shared/m365Graph.ts'")), /운영에서 이미/)
+  assert.match(sharedNewReason(E, setT(old.path, "import '../_shared/m365Graph.ts'"), B), /부르는 곳/)
+  assert.match(sharedNewReason([...E, { status: 'M', path: old.path }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/old/extra.ts' }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/new-fn/deno.json' }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([{ status: 'D', path: P }, E[1], E[2]], T, B), /새 파일·내용 수정이 아님/)
+  assert.match(sharedNewReason(E, T, [...B, { path: 'supabase/functions/new-fn/old.ts', text: '' }]), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c1.replace('verify_jwt = true', 'verify_jwt = false')), B), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c1.replace('enabled = true', 'import_map = "./x.json"')), B), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c1 + 'y = 2\n'), B), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c1.replace('enabled = true', 'enabled = true\nenabled = false')), B), /함께 바뀜/)
+  assert.match(sharedNewReason([E[0], { status: 'A', path: 'supabase/functions/new-fn/helper.ts' }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c1 + '[functions.other]\nverify_jwt = false\n'), B), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, c0), [...B.slice(0, 2), { path: C, text: c0 + '[auth]\n' }]), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(old.path, "import { x } from '../../../tests/h/f.test.ts'"), B), /시험 파일·/)
+  assert.match(sharedNewReason(E, setT(C, c1 + '[functions."new-fn"]\n'), setB(C, c0 + '[functions."new-fn"]\n')), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(C, '[functions]\nnew-fn = { enabled = true }\n' + c1), setB(C, '[functions]\nnew-fn = { enabled = true }\n' + c0)), /함께 바뀜/)
+  assert.match(sharedNewReason(E, setT(N, 'await import(`../_shared/${n}.ts`)'), B), /판독 불가/)
 })

@@ -369,20 +369,65 @@ export function uniquePlan(sqlText) {
   return { items: out }
 }
 
-// 공용 _shared 새 파일(👤 2026-11-30 「통과 조건 만들기」) — 전부 「새 파일」이고 이름을 부르는 다른 곳이 0 일 때만 null(그 밖 = 이유)
-// entries = [{ status, path }](서버 기능 폴더 + 불러오기 설정 전체 · 이름 변경 탐지 끔) · texts = [{ path, text }](합친 판 supabase/functions 전체 + 설정 파일)
-export function sharedNewReason(entries, texts) {
-  const shared = entries.filter((e) => /^supabase\/functions\/_shared\//i.test(e.path))
+// 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」) — 운영(앞 판)에서 부르는 곳 0 이고
+//   합친 판에서 부르는 곳이 「이번에 같이 들어가는 새 서버 기능」뿐일 때만 null(그 밖 = 이유). 이동·삭제, 이미 있던 기능·불러오기 설정 변경은 멈춤
+// entries = [{ status, path }](서버 기능 폴더 + 불러오기 설정 전체 · 이름 변경 탐지 끔) · before·texts = [{ path, text }](앞 판·합친 판의 서버 기능 폴더 + 설정 파일)
+const SHARED_RE = /^supabase\/functions\/_shared\//i
+export function newFunctions(entries, before) {
+  const dir = (p) => /^supabase\/functions\/([a-z0-9][a-z0-9-]*)\/./.exec(p)?.[1]
+  const had = new Set(before.map((t) => /^supabase\/functions\/([^/]+)\//i.exec(t.path)?.[1]?.toLowerCase()))
+  return [...new Set(entries.map((e) => dir(e.path)).filter((d) => d && !had.has(d) && entries.some((e) => e.status === 'A' && e.path === `supabase/functions/${d}/index.ts`)))]
+}
+// config.toml 을 구역별로(주석·빈 줄 뺌) — 같은 구역이 두 번이거나 여러 줄 글자가 있으면 null(판독 불가)
+export function tomlSections(text) {
+  if (/'''|"""/.test(text)) return null
+  const out = new Map([['', []]])
+  let cur = ''
+  for (const raw of text.split(/\r?\n/)) {
+    const l = raw.trim()
+    if (!l || l.startsWith('#')) continue
+    if (l.startsWith('[') && /^\[/.test(raw)) {
+      if (out.has(l)) return null
+      cur = l; out.set(cur, [])
+    } else out.get(cur).push(l)
+  }
+  return out
+}
+export function configAddsOnly(a, b, fns) {
+  const A = tomlSections(a), B = tomlSections(b)
+  if (!A || !B) return false
+  const names = new Set(fns.map((f) => `[functions.${f}]`))
+  if ([...A.keys(), ...B.keys()].some((k) => k.replace(/\s/g, '').startsWith('[functions]')) || [...A.get(''), ...B.get('')].some((l) => /^.?functions/.test(l))) return false // 한 줄 표로 적은 함수 설정일 수 있음
+  if ([...A.keys()].some((k) => names.has(k.replace(/["'\s]/g, '')))) return false // 따옴표로 적은 같은 구역
+  for (const [k, v] of A) if (!B.has(k) || B.get(k).join('\n') !== v.join('\n')) return false
+  for (const [k, v] of B) if (!A.has(k) && !(names.has(k) && new Set(v.map((l) => l.split('=')[0].trim())).size === v.length && v.every((l) => /^(enabled|verify_jwt)\s*=\s*(true|false)$/.test(l)))) return false
+  return true
+}
+export function sharedNewReason(entries, texts, before = []) {
+  const shared = entries.filter((e) => SHARED_RE.test(e.path))
   if (!shared.length) return '공용 파일 변경을 찾지 못함'
-  const other = entries.find((e) => !/^supabase\/functions\/_shared\//i.test(e.path))
-  if (other) return `서버 기능·불러오기 설정이 함께 바뀜(${other.path})`
+  const fns = newFunctions(entries, before)
+  const inNew = (p) => fns.some((f) => p.startsWith(`supabase/functions/${f}/`))
+  const CFG = 'supabase/config.toml'
+  const textOf = (list, p) => list.find((t) => t.path === p)?.text
+  for (const e of entries.filter((x) => !SHARED_RE.test(x.path))) {
+    const ok = e.path === CFG
+      ? e.status === 'M' && configAddsOnly(textOf(before, CFG) ?? "'''", textOf(texts, CFG) ?? "'''", fns)
+      : e.status === 'A' && inNew(e.path) && !/(^|\/)(deno\.jsonc?|[^/]*import[_-]?map[^/]*)$/i.test(e.path)
+    if (!ok) return `이미 있던 서버 기능·불러오기 설정이 함께 바뀜(${e.path})`
+  }
+  const own = new Set(shared.map((e) => e.path))
+  // 새 기능 설정만 더한 config.toml 은 위에서 확인했다 — 주석에 적힌 이름은 부르는 곳이 아니다
+  const body = (t) => (t.path === CFG ? t.text.split(/\r?\n/).filter((l) => !/^\s*#/.test(l)).join('\n') : t.text).toLowerCase()
   for (const { status, path } of shared) {
-    if (status !== 'A') return `새 파일이 아님(${status} ${path})`
+    if (status !== 'A' && status !== 'M') return `새 파일·내용 수정이 아님(${status} ${path})`
     if (!/^supabase\/functions\/_shared\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.ts$/.test(path)) return `이름 모양을 읽지 못함(${path})`
     const stem = basename(path, '.ts').toLowerCase()
-    const self = texts.some((t) => t.path === path)
-    if (!self) return `합친 판에서 파일을 읽지 못함(${path})`
-    const by = texts.find((t) => t.path !== path && (t.text.toLowerCase().includes(stem)))
+    if (!texts.some((t) => t.path === path)) return `합친 판에서 파일을 읽지 못함(${path})`
+    if (status === 'M' && !before.some((t) => t.path === path)) return `앞 판에서 파일을 읽지 못함(${path})`
+    const by0 = before.find((t) => !own.has(t.path) && body(t).includes(stem))
+    if (by0) return `운영에서 이미 부르는 곳이 있음(${by0.path} 에 ${stem})`
+    const by = texts.find((t) => !own.has(t.path) && !inNew(t.path) && body(t).includes(stem))
     if (by) return `부르는 곳이 있음(${by.path} 에 ${stem})`
   }
   // 주석을 지우지 않고 원문에서 찾는다. 뒤가 글자 하나뿐이거나(경로가 아닌) 번호 표기 「import(Story 1.119)」일 때만 뺀다
@@ -391,6 +436,10 @@ export function sharedNewReason(entries, texts) {
   const dyn = texts.find((t) => /^supabase\/functions\//.test(t.path) && dynamic(t.text))
   const map = texts.find((t) => /\bimport_?map\b/i.test(t.text) && /(config\.toml|deno\.jsonc?)$/.test(t.path))
   if (map) return `따로 지정한 불러오기 표가 있어 판독 불가(${map.path})`
+  const glob = texts.find((t) => /import\.meta\.glob/.test(t.text))
+  if (glob) return `묶음 불러오기가 있어 판독 불가(${glob.path})`
+  const viaTest = texts.find((t) => /^supabase\/functions\//.test(t.path) && /['"][^'"\n]*((?:\.\.\/){3}|\/tests\/|\.test\.tsx?['"])/.test(t.text))
+  if (viaTest) return `시험 파일·서버 기능 폴더 밖 파일을 불러오는 서버 기능이 있어 판독 불가(${viaTest.path})`
   if (dyn) return `이름을 글자로 적지 않은 불러오기가 있어 판독 불가(${dyn.path})`
   return null
 }
@@ -425,7 +474,7 @@ if (isMain && cmd === 'label-only') {
   if (why) { console.log(why); process.exit(1) }
   process.exit(0)
 }
-// shared-new <앞 판> <뒤 판> [<부르는 곳을 찾을 판 = 실제 올릴 판>] (작업 폴더에서) → 공용 _shared 변경이 「새 파일 + 부르는 곳 0」뿐이면 파일 목록 + exit 0 · 아니면 이유 · exit 1
+// shared-new <앞 판> <뒤 판> [<부르는 곳을 찾을 판 = 실제 올릴 판>] (작업 폴더에서) → 공용 _shared 변경을 「운영에서 부르는 곳 0 · 부르게 될 곳은 이번 새 기능뿐」이면 파일(+ 새 기능) 목록 + exit 0 · 아니면 이유 · exit 1
 if (isMain && cmd === 'shared-new') {
   const [a, b, h = args[1]] = args
   const git = (xs) => execFileSync('git', ['-c', 'core.quotePath=false', ...xs], { encoding: 'utf8', maxBuffer: 64 << 20 })
@@ -434,14 +483,32 @@ if (isMain && cmd === 'shared-new') {
   try {
     const entries = git(['diff', '--name-status', '--no-renames', a, b]).split('\n').filter(Boolean).map((l) => { const [status, path] = l.split('\t'); return { status, path } }).filter((e) => inScope(e.path))
     const files = git(['ls-tree', '-r', '--name-only', h]).split('\n').filter(inScope)
-    why = sharedNewReason(entries, files.map((path) => ({ path, text: git(['show', `${h}:${path}`]) })))
-    names = entries.map((e) => e.path)
+    const load = (v, list) => list.map((path) => ({ path, text: git(['show', `${v}:${path}`]) }))
+    const before = load(a, git(['ls-tree', '-r', '--name-only', a]).split('\n').filter(inScope))
+    why = sharedNewReason(entries, load(h, files), before)
+    const fns = newFunctions(entries, before)
+    names = entries.map((e) => e.path).filter((p) => SHARED_RE.test(p))
     // 함수 폴더 밖을 거쳐 부르는 길 — 시험 실행 파일(*.test.ts)·문서·검사 목록을 뺀 추적 파일 전체(확장자 무관)에서 이름을 찾는다
-    for (const p of why ? [] : names) {
+    const skip = [...names.map((p) => `:(exclude)${p}`), ':(exclude)supabase/config.toml']
+    for (const [v, extra, label] of [[a, [], '운영에서 이미 부르는 곳이 있음'], [h, fns.map((f) => `:(exclude)supabase/functions/${f}`), '부르는 곳이 있음']])
+      for (const p of why ? [] : names) {
+        let hit = ''
+        try { hit = git(['grep', '-liF', '-e', basename(p, '.ts'), v, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', ...skip, ...extra]).trim() } catch (e) { if (e.status !== 1) throw e }
+        if (hit) { why = `${label}(${hit.split('\n')[0].slice(v.length + 1)} 에 ${basename(p, '.ts')})`; break }
+      }
+    // 함수 폴더 밖의 파일이 새 기능 폴더를 거쳐 부르는 길
+    for (const f of why ? [] : fns) {
       let hit = ''
-      try { hit = git(['grep', '-liF', '-e', basename(p, '.ts'), h, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', `:(exclude)${p}`]).trim() } catch (e) { if (e.status !== 1) throw e }
-      if (hit) { why = `부르는 곳이 있음(${hit.split('\n')[0].slice(h.length + 1)} 에 ${basename(p, '.ts')})`; break }
+      try { hit = git(['grep', '-liF', '-e', `${f}/`, h, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', ...skip, ...fns.map((x) => `:(exclude)supabase/functions/${x}`)]).trim() } catch (e) { if (e.status !== 1) throw e }
+      if (hit) why = `새 기능 폴더를 부르는 다른 파일이 있음(${hit.split('\n')[0].slice(h.length + 1)} 에 ${f}/)`
     }
+    // 화면·공용 코드가 서버 기능 폴더를 묶음 불러오기(import.meta.glob)로 읽는 길 — 줄이 나뉘어도 같은 파일에 둘 다 있으면 멈춤
+    for (const v of why ? [] : [a, h]) {
+      let hit = ''
+      try { hit = git(['grep', '-lF', '--all-match', '-e', 'import.meta.glob', '-e', 'supabase/functions', v, '--', ':(exclude,glob)tests/**', ':(exclude)_bmad-output', ':(exclude)*.md']).trim() } catch (e) { if (e.status !== 1) throw e }
+      if (hit) { why = `묶음 불러오기가 있어 판독 불가(${hit.split('\n')[0].slice(v.length + 1)})`; break }
+    }
+    if (!why && fns.length) names.push('새 기능', ...fns)
   } catch (e) { why = `git 실패(${String(e.message).split('\n')[0]})` }
   if (why) { console.log(why); process.exit(1) }
   console.log(names.join(' ')); process.exit(0)

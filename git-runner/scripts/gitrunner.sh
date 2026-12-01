@@ -117,13 +117,13 @@ while :; do
     fi
   fi
   H=$(git rev-parse HEAD); say "합치기 $MODE · main ${OM:0:9} → ${H:0:9}"
-  CH=$(git diff --name-only "$OM" "$H")
+  CH=$(git diff --name-only "$OM" "$H") || hold "바뀐 파일 목록 읽기 실패"
   [ -n "$CH" ] || [ "$MODE" = already ] || hold "바뀐 파일 0"
   # 11-18: 재시도(main 에 이미 있음)면 OM..H 가 비어 EF 배포를 건너뛰었다 — 요청 기준(base)부터 바뀐 파일을 센다
   if [ "$MODE" = already ]; then
     BS0=$(get base 2>/dev/null); { echo "$BS0" | grep -qxE '[0-9a-f]{40}' && git cat-file -e "$BS0^{commit}" 2>/dev/null && git merge-base --is-ancestor "$BS0" "$C"; } \
       || hold "재시도(main 에 이미 있음)인데 요청 기준(base)이 없거나 요청 커밋의 조상이 아님 — 바뀐 범위를 알 수 없어 멈춤(깃러너 창 확인)"
-    CH=$(git diff --name-only "$BS0" "$C")
+    CH=$(git diff --name-only "$BS0" "$C") || hold "바뀐 파일 목록 읽기 실패"
   fi
   # ── ② 판정(C안 · 👤 2026-11-29 「추천으로」): 기술 판정은 자동 검사 · 👤 에게는 업무 영향 질문만
   #   ASK  = 👤 업무 질문 주제(요청서 businessImpact 문장을 깃러너 창이 그대로 묻는다 → businessApproved)
@@ -149,12 +149,27 @@ while :; do
   EFA=$OM; EFB=$H
   if [ "$MODE" = already ]; then BS0=$(get base 2>/dev/null); git cat-file -e "$BS0^{commit}" 2>/dev/null && { EFA=$BS0; EFB=$C; }; fi
   EF=$(echo "$CH" | grep '^supabase/functions/' | cut -d/ -f3 | sort -u | grep -vx '_shared' | tr '\n' ' ')
-  # 공용 _shared(👤 2026-11-30 「통과 조건 만들기」): 서버 기능 폴더에서 바뀐 것이 「새 공용 파일」뿐이고 부르는 기능 0 이면
-  #   깃러너 창 확인 기록(techChecked·열쇠)으로만 통과 — 기존 공용 파일 수정·이동·삭제, 다른 서버 기능과 함께 바뀐 것은 계속 멈춤(이동은 양쪽 경로를 본다)
+  # 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」): 운영에서 부르는 기능 0 이고 부르게 될 곳이 이번에 같이 들어가는 새 서버 기능뿐이면
+  #   깃러너 창 확인 기록(techChecked·열쇠)으로만 통과 — 이동·삭제, 이미 쓰이는 공용 파일, 이미 있던 서버 기능과 함께 바뀐 것은 계속 멈춤(이동은 양쪽 경로를 본다)
   FR=$(git diff --name-only --no-renames "$([ "$MODE" = already ] && echo "$BS0" || echo "$OM")" "$([ "$MODE" = already ] && echo "$C" || echo "$H")" -- supabase/functions) || hold "서버 기능 변경 목록 읽기 실패 — 깃러너 창 확인"
-  if grep -qi '^"\{0,1\}supabase/functions/_shared/' <<< "$FR"; then
+  # 공용 파일로 한 번 판정한 요청의 재시도 — 기준(base)이 첫 판정 때의 main 과 같고, 판정한 판과 배포할 main 판의 서버 기능이 같아야 한다
+  SHREC="$G/shared-pass/$ID-$C"
+  if [ "$MODE" = already ] && { [ -e "$SHREC" ] || [[ ${FR,,} == *supabase/functions/_shared/* ]]; }; then
+    [ "$(cat "$SHREC" 2>/dev/null)" = "$(git rev-parse "$BS0")" ] || hold "재시도인데 공용 파일 첫 판정 기록과 기준(base)이 다름 — 깃러너 창이 직접 처리(기록: $(cat "$SHREC" 2>/dev/null))" "ef=$EF"
+    git diff --quiet "$C" "$H" -- supabase/functions supabase/config.toml || hold "재시도인데 공용 파일 요청 뒤 main 의 서버 기능이 또 바뀜 — 깃러너 창이 직접 처리" "ef=$EF"
+  fi
+  if [[ ${FR,,} == *supabase/functions/_shared/* ]]; then
+    # 옛 승인 칸(efApproved)으로는 통과하지 않는다
+    EFOLD=""
     SHF=$(node "$LIB" shared-new "$EFA" "$EFB" "$H" 2>&1) || hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $SHF" "ef=$EF"
-    TECH="$TECH 공용 새 파일 $SHF 부르는 기능 0 ·"; TECHEF=1
+    TECH="$TECH 공용 파일 $SHF · 운영에서 부르는 기능 0 ·"; TECHEF=1
+    case $SHF in *"새 기능"*) for f in ${SHF##*새 기능}; do case " $EF " in *" $f "*) ;; *) hold "새 서버 기능 목록이 맞지 않음($f) — 깃러너 창 확인" "ef=$EF";; esac; done;; esac
+    # 공용 파일이 새로 읽는 비밀값도 업무 확인 주제에 넣는다
+    ED=$(node "$LIB" env-diff "$EFA" "$EFB" _shared 2>&1) || hold "공용 파일 비밀값 판정 실패 — 깃러너 창 확인" "ef=$EF"
+    NS=$(echo "$ED" | grep -v '^?' | tr '\n' ' '); NU=$(echo "$ED" | grep '^?' | cut -c2-)
+    [ -z "${NS// /}" ] || EFASK="$EFASK 새 비밀값 쓰기(공용 파일: $NS) ·"
+    [ -z "$NU" ] || TECH="$TECH 공용 파일 비밀값 읽기 판독 불가: $NU ·"
+    [ "$MODE" = already ] || { mkdir -p "$G/shared-pass" && echo "$OM" > "$SHREC"; } || hold "공용 파일 판정 기록 실패"
   fi
   if [ -n "${EF// /}" ]; then
     grep -qi '_shared' <<< "$EF" && hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $EF" "ef=$EF"
