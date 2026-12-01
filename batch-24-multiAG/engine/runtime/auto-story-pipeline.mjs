@@ -95,8 +95,8 @@ import { deepRedact } from './providers/redact.mjs';
 import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds } from '../story-ledger.mjs';
-import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
+import { applyReviewTail, applyReviewTailBlock, reclaimForeignFindings, reclaimForeignMarks, routeForeignFindings, summarizeReclaimed } from './review-tail.mjs';
+import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, ownPathTest, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
@@ -1049,6 +1049,12 @@ const INBOX_TEMPLATE = () => [
   "",
 ].join("\n");
 
+/** 「다른 스토리 소관」 표식 판정 재료 — 이 스토리 경로인가(File List · 스토리 파일) · 다른 활성 스토리 소유인가(review-tail.reclaimForeign*) */
+const reclaimOpts = (story, storyFile, md, ri) => ({
+  isOwn: ownPathTest(md, { keys: [story, basename(storyFile, ".md")], files: [rel(storyFile)] }),
+  ownerOf: (p) => ownerOfPath(ri?.owners ?? [], p), noDeferPaths,
+});
+
 /** Codex 리뷰 JSON → 스토리 파일·sprint-status·deferred-work 기재(bmad-code-review step-04 와 같은 자리·전이). */
 const reviewResults = {}; // story → 매니페스트용 요약
 function applyCodexReview(story, res, w) {
@@ -1066,7 +1072,10 @@ function applyCodexReview(story, res, w) {
   if (!storyFile) return { ok: false, why: "스토리 파일 없음" };
   const storyKey = basename(storyFile, ".md");
   const md = readFileSync(storyFile, "utf8");
-  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: json });
+  // (2026-12-01 16-1·16-2) 자기 File List 경로 · 소유 미상(high/5범주)의 [다른 스토리 소관] 표식은 **렌더 전에** 떼어 이 스토리 몫으로 세게 한다
+  const own = reclaimForeignFindings(json.findings, reclaimOpts(story, storyFile, md, ri));
+  if (own.reclaimed.length) note(`[${story}][CODEX][REVIEW] ${summarizeReclaimed(own.reclaimed)}`);
+  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: { ...json, findings: own.findings } });
   // (👤 2026-09-07 리뷰 꼬리 정책) N차 이상이면 high 가 아닌 열린 Patch 를 ⏭️ Defer 로 닫는다(이월 금지 5범주 제외 · review-tail.mjs).
   // **삽입 전 렌더 블록**에 적용한다 — insertReviewFindings 는 Tasks 절 끝에 넣으므로 파일 순서상 마지막 리뷰가 아닐 수 있다(Codex 교차리뷰 1차 M3).
   // (2026-10-02) [다른 스토리 소관: …] 표식 지적은 이 스토리 몫이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 deferred-work 에 이관한다
@@ -1391,6 +1400,14 @@ function runClaude(stage, story, variant = null) {
     // 쓰기 순서 = 이월 원장 → 스토리(원장 기록이 실패하면 줄은 열린 채 남는다 — 그래도 표식 줄은 계수에서 빠진다).
     let foreignClosed = 0;
     if (sfTail && postOk) {
+      // (2026-12-01 16-1·16-2) 이관보다 먼저 — 자기 File List 경로 · 소유 미상(high/5범주) 표식은 떼어 이 스토리의 열린 지적으로 되돌리고, 리뷰어가 둔 done/review 를 내린다
+      const own = reclaimForeignMarks(mdTail, reclaimOpts(story, sfTail, mdTail, w.reviewInputs));
+      if (own.reclaimed.length) {
+        mdTail = setStoryStatus(own.text, 'in-progress').text;
+        writeFileSync(sfTail, mdTail);
+        if (existsSync(sprintStatusFile)) { const s = setSprintStatus(readFileSync(sprintStatusFile, 'utf8'), basename(sfTail, '.md'), 'in-progress', today()); if (s.changed) writeFileSync(sprintStatusFile, s.text); }
+        note(`[${story}][CLAUDE][REVIEW] ${summarizeReclaimed(own.reclaimed)}`);
+      }
       const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p) });
       if (foreign.closed.length) {
         try {

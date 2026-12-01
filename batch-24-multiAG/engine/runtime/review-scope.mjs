@@ -11,6 +11,8 @@
 /** 범위 밖 지적 표식 — 리뷰어가 줄에 붙이고, 계수기(countOpenFindings · story-ledger.openFindings)는 이 표식 줄을 열린 지적으로 세지 않는다. */
 export const FOREIGN_MARK = '[다른 스토리 소관:'
 export const FOREIGN_MARK_RE = /\[다른 스토리 소관:/
+/** 표식 한 개(경로 안의 `[id]`·`[[path]]` 허용) — 닫는 괄호가 없으면 앞머리만 잡는다(문구 = undefined). 쓰는 쪽이 새 정규식을 만든다(lastIndex 공유 금지). */
+export const FOREIGN_MARK_SRC = '\\[다른 스토리 소관:(?:[ \\t]*((?:[^\\[\\]\\n]|\\[(?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])*\\])*)\\])?'
 
 const INACTIVE = new Set(['done', 'backlog', 'deferred'])
 const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
@@ -58,6 +60,22 @@ export function entryMatches(entry, file) {
   if (/[*?]/.test(e)) { try { return globToRe(e).test(f) } catch { return false } }
   const dir = e.replace(/\/+$/, '')
   return f === dir || f.startsWith(dir + '/')
+}
+
+/** 표식 문구 → 경로 후보 묶음(`·`·`,` 로 나눈 조각마다 [정리한 전체, 첫 낱말]) — 백틱 · 끝의 설명 괄호 · 줄 번호를 뗀다. */
+export function markPaths(raw) {
+  const clean = (s) => normPath(s.replace(/`/g, '').replace(/([^/\s])\s*\([^)]*\)\s*$/, '$1').replace(/:\d[\d:,~-]*$/, ''))
+  return String(raw ?? '').split(/\s*[·,]\s*/).map((part) => {
+    const whole = clean(part), first = clean(part.trim().split(/\s/)[0])
+    return [...new Set([whole, first])].filter(Boolean)
+  }).filter((c) => c.length)
+}
+
+/** 이 스토리 자신의 경로인가(File List 항목 · 경로의 스토리 키 · 자기 스토리 파일) — computeReviewScope 의 「남긴다」와 같은 잣대. */
+export function ownPathTest(ownText, { keys = [], files = [] } = {}) {
+  const own = parseFileListLoose(ownText) ?? []
+  const mine = files.map(normPath).filter(Boolean)
+  return (p) => mine.includes(normPath(p)) || own.some((e) => entryMatches(e, p)) || keys.some((k) => pathHasStoryKey(p, k))
 }
 
 /** 스토리 키의 번호 부분(`4-21-contract` → ['4','21']) — 없으면 null. */
@@ -205,6 +223,6 @@ export const summarizeExcluded = (excluded) => `리뷰 범위 밖 ${excluded.len
  */
 export function foreignScopeBrief(excluded = [], { codex = false } = {}) {
   const where = codex ? '그 finding 의 title 맨 앞에' : '그 줄에'
-  const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 그 줄은 이 스토리의 Patch 로 세지 않고 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다 · 이월 금지 5범주도 기록은 그대로 남는다).`
+  const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 그 줄은 이 스토리의 Patch 로 세지 않고 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다 · 이월 금지 5범주도 기록은 그대로 남는다). 단 **이 스토리 File List 에 있는 파일은 변경 파일 목록·차이 밖이라도 이 스토리 몫이다** — 표식을 붙이지 마라(엔진이 떼고 이 스토리의 열린 지적으로 센다). <경로> 에는 저장소 파일 경로만 적는다(스토리 키 금지).`
   return excluded.length ? `${head} 다른 활성 스토리 소유로 제외된 파일 목록: ${listExcluded(excluded)}` : head
 }

@@ -12,7 +12,7 @@
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { NO_DEFER_RE } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE } from './review-scope.mjs'
+import { FOREIGN_MARK_RE, FOREIGN_MARK_SRC, markPaths } from './review-scope.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
@@ -157,7 +157,69 @@ export function applyReviewTailBlock(block, { round, fromRound = 3, date = '', s
 // 리뷰어가 변경 파일 목록 밖 파일의 문제에 `[다른 스토리 소관: <경로>]` 를 붙이면 그 줄은 이 스토리의 열린 Patch 가 아니다.
 // 엔진이 `- [x] ~~원문~~ — ⏭️ 다른 스토리 소관: <경로>(이관 · 소유 <키> · 날짜)` 로 닫고(원장 가드 닫힘 기호 ⏭️) deferred-work 로 넘긴다 —
 // 지적은 사라지지 않는다. 이월 금지 5범주·high 도 같은 길로 **소유 스토리 몫으로** 이관하되 guarded 표시를 남긴다.
-const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
+// ── 자기 몫 되찾기(2026-12-01 바로원 16-1·16-2·16-3 실사고) ─ 코드가 앞선 STOP 보존 커밋으로 저장돼 차이가 문서뿐이면 리뷰어가 자기 File List
+// 파일에도 표식을 붙인다 → 높음·5범주 지적이 「소유 미상」·엉뚱한 스토리로 닫혔다. **다른 처리보다 먼저** 표식을 떼어 이 스토리의 열린 지적으로 되돌린다:
+//   own     = 표식 경로 중 하나라도 이 스토리 것(다른 스토리와 같이 가진 파일 포함 · 심각도 무관)
+//   unowned = 어느 활성 스토리도 갖지 않은 경로(저장소 경로가 아닌 스토리 키·자리표시 포함)가 있고 지적이 high/5범주
+// 나머지(진짜 다른 스토리 파일 · 소유 미상 medium/low)는 종전대로 routeForeignFindings 가 이관한다.
+const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*\[다른 스토리 소관:.*)$/
+const foreignMarks = (text) => [...String(text).matchAll(new RegExp(FOREIGN_MARK_SRC, 'g'))].map((m) => (m[1] ?? '').trim())
+const ownersOf = (raw, ownerOf) => markPaths(raw).map((cands) => {
+  for (const c of cands) { let o = ''; try { o = String(ownerOf(c) ?? '') } catch { o = '' } if (o) return o }
+  return ''
+})
+const isGuarded = (head, full, pathRes) => /\[(?:high|critical)\]/i.test(head) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full) || pathGuarded(full, pathRes)
+/** 표식을 떼고 남길 이유 — 'own' · 'unowned' · ''(이관 대상) */
+function reclaimWhy(marks, { isOwn, ownerOf, guarded }) {
+  const mine = (p) => { try { return Boolean(isOwn(p)) } catch { return false } }
+  if (marks.some((raw) => markPaths(raw).some((cands) => cands.some(mine)))) return 'own'
+  if (!guarded) return ''
+  return marks.some((raw) => { const o = ownersOf(raw, ownerOf); return !o.length || o.includes('') }) ? 'unowned' : ''
+}
+const stripMarks = (s) => String(s ?? '').replace(new RegExp('[ \\t]*' + FOREIGN_MARK_SRC + '[ \\t]*', 'g'), ' ').trim()
+const reclaimNote = (why, marks) => ' (엔진: 이관 표식 뗌 — ' + (why === 'own' ? '이 스토리 파일: ' : '소유 스토리 없음: ') + (marks.filter(Boolean).join(', ') || '경로 없음') + ')'
+
+/** 스토리 원문의 열린 지적 줄에서 자기 몫·소유 미상(high/5범주) 표식을 뗀다(Claude 길 · 줄 수·개행 보존). */
+export function reclaimForeignMarks(md, { isOwn = () => false, ownerOf = () => '', noDeferPaths = [] } = {}) {
+  const text = String(md ?? '')
+  const nl = text.includes('\r\n') ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/)
+  const pathRes = buildNoDeferPathRes(noDeferPaths)
+  const reclaimed = []
+  let fence = null
+  for (let i = 0; i < lines.length; i++) {
+    const f = fenceStep(fence, lines[i]); fence = f.state
+    if (f.toggled || fence) continue
+    const m = FOREIGN_OPEN_RE.exec(lines[i])
+    if (!m) continue
+    const marks = foreignMarks(lines[i])
+    const why = reclaimWhy(marks, { isOwn, ownerOf, guarded: isGuarded(lines[i], [lines[i], ...collectContinuation(lines, i, lines.length)].join('\n'), pathRes) })
+    if (!why) continue
+    lines[i] = m[1] + '[ ] ' + stripMarks(m[2]) + reclaimNote(why, marks)
+    reclaimed.push({ why, paths: marks })
+  }
+  return { text: reclaimed.length ? lines.join(nl) : text, reclaimed }
+}
+
+/** Codex 리뷰 JSON 의 findings 에 같은 규칙을 **렌더 전에** 적용한다(high·상태·인박스 결정이 제목 표식으로 판정되므로). 입력은 바꾸지 않는다. */
+export function reclaimForeignFindings(findings, { isOwn = () => false, ownerOf = () => '', noDeferPaths = [] } = {}) {
+  const pathRes = buildNoDeferPathRes(noDeferPaths)
+  const reclaimed = []
+  const out = (Array.isArray(findings) ? findings : []).map((f) => {
+    const full = [f.title, f.detail, f.evidence].map((s) => String(s ?? '')).join('\n')
+    const marks = foreignMarks(full)
+    if (!marks.length) return f
+    const why = reclaimWhy(marks, { isOwn, ownerOf, guarded: isGuarded('[' + f.severity + ']', full + '\n' + String(f.file ?? ''), pathRes) })
+    if (!why) return f
+    reclaimed.push({ why, paths: marks })
+    return { ...f, title: stripMarks(f.title) || '(제목 없음)', detail: stripMarks(f.detail) + reclaimNote(why, marks), evidence: f.evidence ? stripMarks(f.evidence) : f.evidence }
+  })
+  return { findings: out, reclaimed }
+}
+
+/** run-summary 한 줄(공용) */
+export const summarizeReclaimed = (reclaimed) => `「다른 스토리 소관」 표식 뗌 ${reclaimed.length}건 — 이 스토리 몫으로 남긴다(${reclaimed.map((r) => `${r.paths.filter(Boolean).join(', ') || '경로 없음'}: ${r.why === 'own' ? '이 스토리 파일' : 'high/5범주인데 소유 스토리 없음'}`).join(' · ')})`
+
 /**
  * @param {string} md 스토리 원문 또는 렌더 블록
  * @param {{date?:string, ownerOf?:(path:string)=>string}} o ownerOf = 경로 → 소유 스토리 키('' = 미상)
@@ -176,10 +238,8 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {})
     if (!m) continue
     const cont = collectContinuation(lines, i, lines.length)
     const full = [lines[i], ...cont].join('\n')
-    const path = m[3].trim()
-    let owner
-    try { owner = String(ownerOf(path) ?? '') } catch { owner = '' }
-    owner = owner || '소유 미상'
+    const path = foreignMarks(lines[i])[0] ?? ''
+    const owner = [...new Set(ownersOf(path, ownerOf).filter(Boolean))].join(', ') || '소유 미상'
     const guarded = /\[(?:high|critical)\]/i.test(lines[i]) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)
     const body = m[2].replace(/\s+$/, '')
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ 다른 스토리 소관: ' + path + '(이관 · 소유 ' + owner + (date ? ' · ' + date : '') + ')'

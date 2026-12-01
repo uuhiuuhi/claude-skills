@@ -143,6 +143,9 @@ if (m) {
     // (2026-10-02) 리뷰어가 범위 밖 파일 지적을 [다른 스토리 소관] 표식으로 분리하고, 그것 때문에 in-progress 로 둔 경우
     writeFileSync(join(process.env.E2E_STATE, 'claude-review-prompt.txt'), prompt)
     writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: in-progress') + '\n### Review Findings — 1차 (claude 스텁)\n\n- [ ] [Review][Patch][medium] [다른 스토리 소관: src/b.ts] 이웃 화면 정렬 [src/b.ts:1] — 이 스토리 변경이 아니다\n')
+  } else if (process.env.E2E_CLAUDE_OWN_MARK) {
+    // (2026-12-01 16-1) 자기 File List 파일인데 차이 밖이라고 표식을 붙이고 Status 를 done 으로 둔 경우
+    writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — 1차 (claude 스텁)\n\n- [ ] [Review][Patch][high] [다른 스토리 소관: ' + process.env.E2E_CLAUDE_OWN_MARK + '] [5범주] 자료 손실 [src/a.ts:1] — 상세\n- [ ] [Review][Patch][medium] [다른 스토리 소관: src/b.ts] 이웃 화면 정렬 [src/b.ts:1] — 이 스토리 변경이 아니다\n')
   } else
   writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — claude 스텁\n\n- ✅ Clean review — 발견 0건\n')
   if (process.env.E2E_CLAUDE_TRACE === '1') {
@@ -256,6 +259,8 @@ const decision = process.env.E2E_CODEX_DECISION === '1'
 // (2026-10-02) 변경 파일 목록 밖 파일의 지적 — title 앞 [다른 스토리 소관: …] 표식(엔진이 소유 스토리로 이관)
 const foreign = process.env.E2E_CODEX_FOREIGN === '1'
   ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: src/b.ts] 이웃 화면 정렬이 흔들린다', file: 'src/b.ts', line: 1, detail: '이 스토리 변경이 아니다', evidence: '-', preExisting: false }]
+  : process.env.E2E_CODEX_OWN_MARK
+  ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: ' + process.env.E2E_CODEX_OWN_MARK + '] [5범주] 자료 손실', file: 'src/a.ts', line: 1, detail: '차이 밖 파일', evidence: '-', preExisting: false }]
   : []
 const json = { summary: '스텁 리뷰', verdict: decision.length + foreign.length ? 'findings' : 'clean', acVerdicts: [{ ac: 'AC-1', status: 'pass', evidence: 'stub' }], findings: [...decision, ...foreign] }
 ev({ type: 'thread.started', thread_id: 't1' })
@@ -545,6 +550,36 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     assert.match(readFileSync(join(fx.art, 'deferred-work.md'), 'utf8'), /^## Deferred from: bmad-code-review of 2-1-a \(\d{4}-\d{2}-\d{2}\) — 다른 스토리 소관\(소유 = 2-2-b\)$/m)
     assert.match(r.log('run-summary.log'), /다른 스토리 소관 이관 뒤 열린 findings 0 ⇒ done/)
   })
+  // 2026-12-01 바로원 16-1·16-2 — 코드가 앞선 보존 커밋으로 저장돼 차이가 문서뿐인 라운드에서 자기 파일 지적이 「소유 미상」으로 닫혔다
+  for (const [mark, why] of [['src/a.ts', '이 스토리 파일'], ['16-5', '소유 스토리 없음']]) {
+    it(`codex 경로 — 표식이 ${mark}(${why}) 인 high 지적은 열린 채 이 스토리 high 로 세어진다`, () => {
+      const fx = setup()
+      writeFileSync(join(fx.art, '2-1-a.md'), readFileSync(join(fx.art, '2-1-a.md'), 'utf8') + '\n문서만 바뀐 라운드\n') // 차이 = 문서뿐
+      const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_OWN_MARK: mark } })
+      assert.ok(!r.prompt.slice(r.prompt.indexOf('- 변경 파일:'), r.prompt.indexOf('## 방법')).includes('src/a.ts'), '차이 밖이어야 한다')
+      assert.match(r.prompt, /차이 밖이라도 이 스토리 몫/)
+      const md = readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
+      assert.match(md, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 자료 손실/m)
+      assert.match(md, /^Status: in-progress/m)
+      assert.match(r.log('run-summary.log'), /\[2-1-a\]\[CODEX\]\[REVIEW\] 기재 완료 — decision 0 · patch 1\(high 1\) .*→ status=in-progress/)
+      assert.match(r.log('run-summary.log'), new RegExp('표식 뗌 1건.*' + why))
+      assert.equal(r.manifest('2-1-a')?.review?.counts?.high, 1)
+      assert.ok(!existsSync(join(fx.art, 'deferred-work.md')) || !readFileSync(join(fx.art, 'deferred-work.md'), 'utf8').includes('자료 손실'))
+    })
+    it(`claude 경로 — 표식이 ${mark}(${why}) 인 high 지적은 열린 채 남고 리뷰어가 둔 done 을 in-progress 로 되돌린다 · 이웃 파일은 종전대로 이관`, () => {
+      const fx = setup()
+      const r = runEngine(fx, { args: ['--stages', 'review', '--dev-model', 'codex:dev-m'], env: { E2E_CLAUDE_TRACE: '1', E2E_CLAUDE_OWN_MARK: mark } })
+      const md = readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
+      assert.match(md, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 자료 손실/m, r.out.slice(-2000))
+      assert.match(md, /^Status: in-progress/m)
+      assert.match(readFileSync(join(fx.art, 'sprint-status.yaml'), 'utf8'), /^ {2}2-1-a: in-progress/m)
+      assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[medium\] \[다른 스토리 소관: src\/b\.ts\].*소유 2-2-b/m)
+      assert.match(r.log('run-summary.log'), new RegExp('표식 뗌 1건.*' + why))
+      assert.ok(!/다른 스토리 소관 이관 뒤 열린 findings 0 ⇒ done/.test(r.log('run-summary.log')))
+      assert.equal(r.manifest('2-1-a')?.review?.counts?.high, 1)
+      assert.ok(!readFileSync(join(fx.art, 'deferred-work.md'), 'utf8').includes('자료 손실'))
+    })
+  }
 })
 
 // ── 로그 마스킹(정책 2) ──────────────────────────────────────────────────────────────────

@@ -1,7 +1,11 @@
 // 리뷰 꼬리 정책(review-tail.mjs) — 👤 2026-09-07 「리뷰 횟수 최적화」
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { applyReviewTail, applyReviewTailBlock, pathTokens } from './review-tail.mjs'
+import { applyReviewTail, applyReviewTailBlock, pathTokens, reclaimForeignFindings, reclaimForeignMarks, routeForeignFindings } from './review-tail.mjs'
+import { foreignScopeBrief, markPaths, ownPathTest } from './review-scope.mjs'
+import { countOpenFindings } from './story-writes.mjs'
+import { renderReviewFindings } from './providers/codex.mjs'
+import { openFindings } from '../story-ledger.mjs'
 
 const md = (block, nl = '\n') => [
   '# 스토리', 'Status: review', '', '## Tasks / Subtasks', '- [x] **Task 1** 끝', '', '### Review Findings', '',
@@ -206,5 +210,117 @@ describe('pathTokens — Codex 2차 회수(M1 선형 스캔 · M2 산문 멤버�
   it('구분자 없는 4만 자 입력도 선형 시간(100ms 미만)에 끝나고 토큰 0', () => {
     const t0 = Date.now(); const r = pathTokens('a'.repeat(40000)); const ms = Date.now() - t0
     assert.deepEqual(r, []); assert.ok(ms < 100, 'took ' + ms + 'ms')
+  })
+})
+
+// ── 2026-12-01 바로원 16-1 · 16-2 · 16-3 실사고 — 자기 파일 · 소유 미상 high 지적이 「다른 스토리 소관」으로 닫혔다 ──────────────
+describe('[자기 몫 되찾기] reclaimForeignMarks — 자기 File List 경로의 표식은 떼고 열린 Patch 로 남긴다', () => {
+  const OWN_KEY = '16-2-원장-열쇠-사본과-복구-연습'
+  const OWN_MD = ['# Story 16.2', '', 'Status: review', '', '### File List', '', '- `tools/ledger-backup.py` (신규)', '- `docs/58-collector-pc-setup.md`', '', '## Dev Notes', ''].join('\n')
+  const isOwn = ownPathTest(OWN_MD, { keys: [OWN_KEY], files: ['_bmad-output/implementation-artifacts/' + OWN_KEY + '.md'] })
+  // docs/58 은 다른 활성 스토리 File List 에도 있다(실사고 16-1 과 같은 꼴)
+  const ownerOf = (p) => ({ 'docs/58-collector-pc-setup.md': '16-1-x', 'console/server.py': '14-1-y', 'console/app.js': '14-2-z' })[p] ?? ''
+  const opts = { isOwn, ownerOf }
+  const reclaim = (line) => reclaimForeignMarks(line, opts)
+  const through = (line) => { const r = reclaim(line); return { ...r, route: routeForeignFindings(r.text, { date: '2026-12-01', ownerOf }) } }
+
+  it('실사고 재현: 자기 File List 파일(소유 미상) high 5범주 → 닫히지 않고 열린 high Patch 로 세어진다', () => {
+    const r = through('- [ ] [Review][Patch][high] [다른 스토리 소관: tools/ledger-backup.py] [5범주] 새 원장 기록이 없어져도 열쇠 묶음을 지운다 [tools/ledger-backup.py:280] — 상세')
+    assert.equal(r.route.closed.length, 0)
+    assert.equal(countOpenFindings(r.route.text, 'Patch'), 1)
+    assert.equal(openFindings(r.route.text, 'Patch'), 1)
+    assert.match(r.route.text, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 새 원장 기록이/)
+    assert.match(r.route.text, /이 스토리 파일: tools\/ledger-backup\.py/)
+    assert.deepEqual(r.reclaimed.map((x) => [x.why, x.paths]), [['own', ['tools/ledger-backup.py']]])
+    const t = applyReviewTail('## Review Findings — 4차\n' + r.route.text, { round: 4, date: 'd' })
+    assert.equal(t.deferred.length, 0, '꼬리 정책도 high 를 넘기지 않는다')
+  })
+  it('자기 File List 이면서 다른 활성 스토리도 가진 파일 → 이 스토리 몫(medium 도) · 줄 번호 · 백틱 · 여러 경로 · 자기 스토리 파일도 같다', () => {
+    for (const mark of ['docs/58-collector-pc-setup.md', './docs/58-collector-pc-setup.md:133', '`tools/ledger-backup.py`', 'console/server.py · tools/ledger-backup.py', 'tools\\ledger-backup.py:10-20(정리 가지)',
+      'tools/ledger-backup.py 정리 단계', '_bmad-output/implementation-artifacts/' + OWN_KEY + '.md', 'tests/test_16_2_ledger_backup.py']) {
+      const r = through('- [ ] [Review][Patch][medium] [다른 스토리 소관: ' + mark + '] 제목 — 상세')
+      assert.equal(r.route.closed.length, 0, mark)
+      assert.equal(countOpenFindings(r.route.text, 'Patch'), 1, mark)
+    }
+  })
+  it('경계: 표식이 심각도 앞 · 굵게 · 줄 끝 · Decision · CRLF 여도 심각도와 형식이 살아남는다', () => {
+    const src = ['## Review Findings — 4차',
+      '- [ ] [Review][Patch][다른 스토리 소관: tools/ledger-backup.py][high] 앞',
+      '- [ ] **[Review][Patch]** [다른 스토리 소관: tools/ledger-backup.py] [high] 굵게',
+      '- [ ] [Review][Decision] 끝 [다른 스토리 소관: tools/ledger-backup.py]', ''].join('\r\n')
+    const r = through(src)
+    assert.equal(r.reclaimed.length, 3)
+    assert.equal(countOpenFindings(r.route.text, 'Patch'), 2)
+    assert.equal(countOpenFindings(r.route.text, 'Decision'), 1)
+    assert.deepEqual(applyReviewTail(r.route.text, { round: 4, date: 'd' }).kept.map((k) => k.why), ['high', 'high'])
+    assert.equal(r.route.text.split('\r\n').length, src.split('\r\n').length)
+  })
+  it('소유 미상(스토리 키 · 자리표시 · 소유자 없는 파일 · 안 닫힌 표식) high/5범주 → 열린 채 남고 세어진다', () => {
+    for (const mark of ['[다른 스토리 소관: 16-5]', '[다른 스토리 소관: <스토리 키>]', '[다른 스토리 소관: tests/_env.py]', '[다른 스토리 소관: console/server.py · tests/_env.py]', '[다른 스토리 소관: tests/_env.py 닫지 않음']) {
+      for (const line of ['- [ ] [Review][Patch][high] ' + mark + ' 제목', '- [ ] [Review][Patch][medium] ' + mark + ' [5범주] 제목', '- [ ] [Review][Patch][medium] ' + mark + ' 개인정보가 보인다']) {
+        const r = through(line)
+        assert.equal(r.route.closed.length, 0, line)
+        assert.equal(countOpenFindings(r.route.text, 'Patch'), 1, line)
+        assert.equal(r.reclaimed[0].why, 'unowned', line)
+      }
+    }
+    // 이어지는 줄에만 5범주 어휘가 있어도 지적 전문으로 판정한다
+    const two = through('- [ ] [Review][Patch][medium] [다른 스토리 소관: 16-5] 저장이 늦다\n  그 결과 백업이 유실된다')
+    assert.equal(countOpenFindings(two.route.text, 'Patch'), 1)
+    // 민감 경로(5범주 경로)는 문구와 무관하게 열린 채 · 프로젝트가 더한 경로도 같다
+    assert.equal(reclaim('- [ ] [Review][Patch][medium] [다른 스토리 소관: supabase/migrations/1.sql] 순서').reclaimed.length, 1)
+    assert.equal(reclaimForeignMarks('- [ ] [Review][Patch][medium] [다른 스토리 소관: src/ledger.py] 순서', { ...opts, noDeferPaths: ['^src/ledger'] }).reclaimed.length, 1)
+  })
+  it('진짜 다른 스토리 파일이면 종전대로 이관 · 소유 미상이라도 high/5범주가 아니면 종전대로 이관', () => {
+    const high = through('- [ ] [Review][Patch][high] [다른 스토리 소관: console/server.py] [5범주] 이웃 결함 [console/server.py:3] — 상세')
+    assert.equal(high.reclaimed.length, 0)
+    assert.deepEqual(high.route.closed.map((c) => [c.path, c.owner, c.guarded]), [['console/server.py', '14-1-y', true]])
+    const two = through('- [ ] [Review][Patch][high] [다른 스토리 소관: console/server.py:620(가지) · console/app.js] 이웃 결함')
+    assert.deepEqual(two.route.closed.map((c) => c.owner), ['14-1-y, 14-2-z'])
+    const low = through('- [ ] [Review][Patch][low] [다른 스토리 소관: tests/_env.py] 이름')
+    assert.deepEqual(low.route.closed.map((c) => c.owner), ['소유 미상'])
+  })
+  it('닫힌 줄 · 펜스 안 · Review 표식 없는 할 일 줄 · 표식 없는 줄은 건드리지 않는다 · 두 번 돌려도 같다', () => {
+    const src = ['- [x] ~~[Review][Patch][high] [다른 스토리 소관: tools/ledger-backup.py] 닫힘~~ — ⏭️ x', '```', '- [ ] [Review][Patch][high] [다른 스토리 소관: tools/ledger-backup.py] 펜스', '```', '- [ ] T1 [다른 스토리 소관: tools/ledger-backup.py] 문구', '- [ ] [Review][Patch][high] 표식 없음'].join('\n')
+    assert.deepEqual(reclaim(src), { text: src, reclaimed: [] })
+    const once = reclaim('- [ ] [Review][Patch][high] [다른 스토리 소관: 16-5] 제목').text
+    assert.deepEqual(reclaim(once), { text: once, reclaimed: [] })
+  })
+  it('ownerOf · isOwn 이 던지면 소유 미상으로 본다(닫지 않는 쪽)', () => {
+    const boom = () => { throw new Error('x') }
+    assert.equal(reclaimForeignMarks('- [ ] [Review][Patch][high] [다른 스토리 소관: src/a.ts] 제목', { isOwn: boom, ownerOf: boom }).reclaimed[0].why, 'unowned')
+  })
+
+  it('Codex 길: finding 의 표식을 렌더 전에 떼어 high · 상태 · 인박스 결정에 세어진다(제목 · 본문 인용 모두)', () => {
+    const f = (o) => ({ lens: 'blind', severity: 'high', kind: 'patch', title: 't', file: 'tools/ledger-backup.py', line: 1, detail: 'd', evidence: '', preExisting: false, ...o })
+    const findings = [
+      f({ title: '[다른 스토리 소관: tools/ledger-backup.py] [5범주] 자기 결함' }),
+      f({ title: '이관 표식에 키를 넣으면 닫힌다', detail: '지침대로 `[다른 스토리 소관: <스토리 키>]` 를 넣으면 소유 미상이 된다' }),
+      f({ kind: 'decision', title: '[다른 스토리 소관: tools/ledger-backup.py] 자기 결정' }),
+      f({ title: '[다른 스토리 소관: console/server.py] 이웃 결함' }),
+      f({ severity: 'low', title: '[다른 스토리 소관: tests/_env.py] 이름' }),
+    ]
+    const r = reclaimForeignFindings(findings, opts)
+    assert.deepEqual(r.reclaimed.map((x) => x.why), ['own', 'unowned', 'own'])
+    assert.equal(findings[0].title, '[다른 스토리 소관: tools/ledger-backup.py] [5범주] 자기 결함', '입력은 바꾸지 않는다')
+    const out = renderReviewFindings({ date: 'd', result: { findings: r.findings } })
+    assert.deepEqual([out.counts.patch, out.counts.high, out.counts.decision, out.newStatus], [2, 2, 1, 'in-progress'])
+    assert.equal(out.decisions.length, 1)
+    const routed = routeForeignFindings(out.block, { date: 'd', ownerOf })
+    assert.deepEqual(routed.closed.map((c) => c.owner), ['14-1-y', '소유 미상'])
+    assert.equal(countOpenFindings(routed.text, 'Patch'), 2)
+    assert.equal(countOpenFindings(routed.text, 'Decision'), 1)
+    assert.match(routed.text, /^- \[ \] \[Review\]\[Patch\]\[high\] \[5범주\] 자기 결함/m)
+  })
+  it('ownPathTest · markPaths — File List 가 없어도 자기 스토리 파일은 자기 몫 · 이웃은 아니다 · 빈 문구', () => {
+    const none = ownPathTest('# s\n', { keys: ['2-1-a'], files: ['_bmad-output/implementation-artifacts/2-1-a.md'] })
+    assert.equal(none('_bmad-output/implementation-artifacts/2-1-a.md'), true)
+    assert.equal(none('src/a.ts'), false)
+    assert.equal(none('_bmad-output/implementation-artifacts/2-11-b.md'), false)
+    assert.deepEqual(markPaths(''), [])
+    assert.deepEqual(markPaths('a/b.ts:3, `c/d.ts`').map((x) => x[0]), ['a/b.ts', 'c/d.ts'])
+  })
+  it('지시문: 이 스토리 File List 파일은 차이 밖이라도 이 스토리 몫이라고 알린다(Claude · Codex 공용)', () => {
+    for (const codex of [false, true]) assert.match(foreignScopeBrief([], { codex }), /이 스토리 File List 에 있는 파일은 [^.]*차이 밖이라도 이 스토리 몫/)
   })
 })
