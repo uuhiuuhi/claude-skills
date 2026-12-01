@@ -95,13 +95,15 @@ import { deepRedact } from './providers/redact.mjs';
 import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds } from '../story-ledger.mjs';
-import { applyReviewTail, applyReviewTailBlock, reclaimForeignFindings, reclaimForeignMarks, routeForeignFindings, summarizeReclaimed } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, ownPathTest, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
+import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
+import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
 import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind } from './quality-gates.mjs';
 import { readRecord, writeFileAtomic } from './schema-migration.mjs';
+import { reclaimForeignFindings, reclaimForeignMarks, summarizeReclaimed } from './review-tail.mjs'; // 2026-12-01 자기 몫 되찾기
+import { ownPathTest } from './review-scope.mjs';
 import { acquireQaMutex } from './qa-mutex.mjs';
 const SKILL_DIR = dirname(fileURLToPath(import.meta.url));
 const CODEX_REVIEW_SCHEMA = join(SKILL_DIR, "providers", "codex-review.schema.json");
