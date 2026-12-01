@@ -187,8 +187,6 @@ test('공용 _shared 수정 — 운영에서 부르는 곳 0 · 부르게 될 �
   assert.equal(sharedNewReason(E, T, B), null)
   assert.match(sharedNewReason(E, T, setB(old.path, "import '../_shared/m365Graph.ts'")), /운영에서 이미/)
   assert.match(sharedNewReason(E, setT(old.path, "import '../_shared/m365Graph.ts'"), B), /부르는 곳/)
-  assert.match(sharedNewReason([...E, { status: 'M', path: old.path }], T, B), /함께 바뀜/)
-  assert.match(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/old/extra.ts' }], T, B), /함께 바뀜/)
   assert.match(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/new-fn/deno.json' }], T, B), /함께 바뀜/)
   assert.match(sharedNewReason([{ status: 'D', path: P }, E[1], E[2]], T, B), /새 파일·내용 수정이 아님/)
   assert.match(sharedNewReason(E, T, [...B, { path: 'supabase/functions/new-fn/old.ts', text: '' }]), /함께 바뀜/)
@@ -203,4 +201,29 @@ test('공용 _shared 수정 — 운영에서 부르는 곳 0 · 부르게 될 �
   assert.match(sharedNewReason(E, setT(C, c1 + '[functions."new-fn"]\n'), setB(C, c0 + '[functions."new-fn"]\n')), /함께 바뀜/)
   assert.match(sharedNewReason(E, setT(C, '[functions]\nnew-fn = { enabled = true }\n' + c1), setB(C, '[functions]\nnew-fn = { enabled = true }\n' + c0)), /함께 바뀜/)
   assert.match(sharedNewReason(E, setT(N, 'await import(`../_shared/${n}.ts`)'), B), /판독 불가/)
+})
+test('공용 _shared 수정 — 이미 있던 기능이라도 같이 다시 배포되면 통과 · 그 밖은 멈춤(👤 2026-12-02)', () => {
+  const P = 'supabase/functions/_shared/m365Graph.ts', I = 'supabase/functions/sync/index.ts', Y = 'supabase/functions/sync/policy.ts'
+  const imp = "import { a } from '../_shared/m365Graph.ts'"
+  const E = [{ status: 'M', path: P }, { status: 'M', path: I }]
+  const old = { path: 'supabase/functions/old/index.ts', text: 'export {}' }
+  const B = [{ path: P, text: 'v1' }, { path: I, text: imp }, { path: Y, text: imp }, old]
+  const T = [{ path: P, text: 'v2' }, { path: I, text: imp + '\n' }, { path: Y, text: imp }, old]
+  const put = (L, path, text) => L.map((t) => (t.path === path ? { path, text } : t))
+  assert.equal(sharedNewReason(E, T, B), null)
+  assert.equal(sharedNewReason([E[0], { status: 'M', path: Y }], T, B), null)
+  assert.equal(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/sync/teams.ts' }], T, B), null)
+  assert.match(sharedNewReason([E[0]], T, B), /운영에서 이미/) // 부르는 기능이 같이 배포되지 않음
+  assert.match(sharedNewReason(E, put(T, old.path, imp), put(B, old.path, imp)), /운영에서 이미/)
+  assert.match(sharedNewReason(E, put(T, old.path, imp), B), /부르는 곳이 있음/)
+  assert.match(sharedNewReason(E, T, [...B, { path: 'supabase/functions/_shared/mid.ts', text: "import './m365Graph.ts'" }]), /운영에서 이미/)
+  assert.match(sharedNewReason([...E, { status: 'D', path: Y }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([E[0], { status: 'D', path: I }], T.filter((t) => t.path !== I), B), /함께 바뀜/)
+  assert.match(sharedNewReason([...E, { status: 'M', path: 'supabase/functions/sync/deno.json' }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([...E, { status: 'M', path: 'supabase/config.toml' }], T, B), /함께 바뀜/)
+  assert.match(sharedNewReason([...E, { status: 'M', path: old.path }], T, B), /판이 섞임/)
+  assert.match(sharedNewReason([...E, { status: 'A', path: 'supabase/functions/pre/index.ts' }], [...T, { path: 'supabase/functions/pre/index.ts', text: imp }], B), /판이 섞임/)
+  assert.match(sharedNewReason(E, T, B, ['sync']), /발송 담당/)
+  assert.match(sharedNewReason([...E, { status: 'M', path: old.path }], T, B, ['old']), /발송 담당/)
+  assert.match(sharedNewReason([{ status: 'D', path: P }, E[1]], T, B), /새 파일·내용 수정이 아님/)
 })

@@ -369,14 +369,20 @@ export function uniquePlan(sqlText) {
   return { items: out }
 }
 
-// 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」) — 운영(앞 판)에서 부르는 곳 0 이고
-//   합친 판에서 부르는 곳이 「이번에 같이 들어가는 새 서버 기능」뿐일 때만 null(그 밖 = 이유). 이동·삭제, 이미 있던 기능·불러오기 설정 변경은 멈춤
+// 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」 · 12-02 「같이 다시 배포되는 기능뿐이면」) — 앞 판·합친 판에서 부르는 곳이
+//   「이번에 같이 배포되는 서버 기능(새 기능 + 이번에 코드가 바뀐 기능)」뿐일 때만 null(그 밖 = 이유). 이동·삭제, 발송 담당 기능·불러오기 설정 변경은 멈춤
 // entries = [{ status, path }](서버 기능 폴더 + 불러오기 설정 전체 · 이름 변경 탐지 끔) · before·texts = [{ path, text }](앞 판·합친 판의 서버 기능 폴더 + 설정 파일)
 const SHARED_RE = /^supabase\/functions\/_shared\//i
 export function newFunctions(entries, before) {
   const dir = (p) => /^supabase\/functions\/([a-z0-9][a-z0-9-]*)\/./.exec(p)?.[1]
   const had = new Set(before.map((t) => /^supabase\/functions\/([^/]+)\//i.exec(t.path)?.[1]?.toLowerCase()))
   return [...new Set(entries.map((e) => dir(e.path)).filter((d) => d && !had.has(d) && entries.some((e) => e.status === 'A' && e.path === `supabase/functions/${d}/index.ts`)))]
+}
+// 이미 있던 서버 기능 중 이번에 코드가 바뀌어(새로·수정만) 같이 다시 배포되는 것 — 앞 판·합친 판 모두 index.ts 가 있어야 한다
+export function redeployed(entries, before, texts) {
+  const has = (list, f) => list.some((t) => t.path === `supabase/functions/${f}/index.ts`)
+  const dirs = [...new Set(entries.filter((e) => e.status === 'A' || e.status === 'M').map((e) => /^supabase\/functions\/([a-z0-9][a-z0-9-]*)\/./.exec(e.path)?.[1]).filter(Boolean))]
+  return dirs.filter((f) => has(before, f) && has(texts, f))
 }
 // config.toml 을 구역별로(주석·빈 줄 뺌) — 같은 구역이 두 번이거나 여러 줄 글자가 있으면 null(판독 불가)
 export function tomlSections(text) {
@@ -403,17 +409,22 @@ export function configAddsOnly(a, b, fns) {
   for (const [k, v] of B) if (!A.has(k) && !(names.has(k) && new Set(v.map((l) => l.split('=')[0].trim())).size === v.length && v.every((l) => /^(enabled|verify_jwt)\s*=\s*(true|false)$/.test(l)))) return false
   return true
 }
-export function sharedNewReason(entries, texts, before = []) {
+export function sharedNewReason(entries, texts, before = [], blocked = []) {
   const shared = entries.filter((e) => SHARED_RE.test(e.path))
   if (!shared.length) return '공용 파일 변경을 찾지 못함'
   const fns = newFunctions(entries, before)
+  const again = redeployed(entries, before, texts)
+  const send = [...fns, ...again].find((f) => blocked.includes(f))
+  if (send) return `발송 담당 서버 기능이 함께 바뀜(${send})`
+  if (again.length && again.length + fns.length > 1) return `이미 있던 서버 기능과 다른 기능이 함께 바뀜 — 중간 실패 때 판이 섞임(${[...again, ...fns].join(' ')})`
   const inNew = (p) => fns.some((f) => p.startsWith(`supabase/functions/${f}/`))
+  const inAgain = (p) => again.some((f) => p.startsWith(`supabase/functions/${f}/`))
   const CFG = 'supabase/config.toml'
   const textOf = (list, p) => list.find((t) => t.path === p)?.text
   for (const e of entries.filter((x) => !SHARED_RE.test(x.path))) {
     const ok = e.path === CFG
       ? e.status === 'M' && configAddsOnly(textOf(before, CFG) ?? "'''", textOf(texts, CFG) ?? "'''", fns)
-      : e.status === 'A' && inNew(e.path) && !/(^|\/)(deno\.jsonc?|[^/]*import[_-]?map[^/]*)$/i.test(e.path)
+      : ((e.status === 'A' && (inNew(e.path) || inAgain(e.path))) || (e.status === 'M' && inAgain(e.path))) && !/(^|\/)(deno\.jsonc?|[^/]*import[_-]?map[^/]*)$/i.test(e.path)
     if (!ok) return `이미 있던 서버 기능·불러오기 설정이 함께 바뀜(${e.path})`
   }
   const own = new Set(shared.map((e) => e.path))
@@ -425,9 +436,9 @@ export function sharedNewReason(entries, texts, before = []) {
     const stem = basename(path, '.ts').toLowerCase()
     if (!texts.some((t) => t.path === path)) return `합친 판에서 파일을 읽지 못함(${path})`
     if (status === 'M' && !before.some((t) => t.path === path)) return `앞 판에서 파일을 읽지 못함(${path})`
-    const by0 = before.find((t) => !own.has(t.path) && body(t).includes(stem))
+    const by0 = before.find((t) => !own.has(t.path) && !inAgain(t.path) && body(t).includes(stem))
     if (by0) return `운영에서 이미 부르는 곳이 있음(${by0.path} 에 ${stem})`
-    const by = texts.find((t) => !own.has(t.path) && !inNew(t.path) && body(t).includes(stem))
+    const by = texts.find((t) => !own.has(t.path) && !inNew(t.path) && !inAgain(t.path) && body(t).includes(stem))
     if (by) return `부르는 곳이 있음(${by.path} 에 ${stem})`
   }
   // 주석을 지우지 않고 원문에서 찾는다. 뒤가 글자 하나뿐이거나(경로가 아닌) 번호 표기 「import(Story 1.119)」일 때만 뺀다
@@ -474,9 +485,9 @@ if (isMain && cmd === 'label-only') {
   if (why) { console.log(why); process.exit(1) }
   process.exit(0)
 }
-// shared-new <앞 판> <뒤 판> [<부르는 곳을 찾을 판 = 실제 올릴 판>] (작업 폴더에서) → 공용 _shared 변경을 「운영에서 부르는 곳 0 · 부르게 될 곳은 이번 새 기능뿐」이면 파일(+ 새 기능) 목록 + exit 0 · 아니면 이유 · exit 1
+// shared-new <앞 판> <뒤 판> <부르는 곳을 찾을 판 = 실제 올릴 판> [<발송 담당 기능> …] (작업 폴더에서) → 공용 _shared 를 부르는 곳이 「이번에 같이 배포되는 기능뿐」이면 파일(+ 다시 배포 · 새 기능) 목록 + exit 0 · 아니면 이유 · exit 1
 if (isMain && cmd === 'shared-new') {
-  const [a, b, h = args[1]] = args
+  const [a, b, h = args[1], ...blocked] = args
   const git = (xs) => execFileSync('git', ['-c', 'core.quotePath=false', ...xs], { encoding: 'utf8', maxBuffer: 64 << 20 })
   const inScope = (p) => /supabase\/functions\//i.test(p) || /^(supabase\/config\.toml|.*import[_-]?map[^/]*|(.*\/)?deno\.jsonc?)$/i.test(p)
   let why, names = []
@@ -485,22 +496,24 @@ if (isMain && cmd === 'shared-new') {
     const files = git(['ls-tree', '-r', '--name-only', h]).split('\n').filter(inScope)
     const load = (v, list) => list.map((path) => ({ path, text: git(['show', `${v}:${path}`]) }))
     const before = load(a, git(['ls-tree', '-r', '--name-only', a]).split('\n').filter(inScope))
-    why = sharedNewReason(entries, load(h, files), before)
-    const fns = newFunctions(entries, before)
+    const texts = load(h, files)
+    why = sharedNewReason(entries, texts, before, blocked)
+    const fresh = newFunctions(entries, before), again = redeployed(entries, before, texts), fns = [...again, ...fresh]
+    const outside = (xs) => xs.map((f) => `:(exclude)supabase/functions/${f}`)
     names = entries.map((e) => e.path).filter((p) => SHARED_RE.test(p))
     // 함수 폴더 밖을 거쳐 부르는 길 — 시험 실행 파일(*.test.ts)·문서·검사 목록을 뺀 추적 파일 전체(확장자 무관)에서 이름을 찾는다
     const skip = [...names.map((p) => `:(exclude)${p}`), ':(exclude)supabase/config.toml']
-    for (const [v, extra, label] of [[a, [], '운영에서 이미 부르는 곳이 있음'], [h, fns.map((f) => `:(exclude)supabase/functions/${f}`), '부르는 곳이 있음']])
+    for (const [v, extra, label] of [[a, outside(again), '운영에서 이미 부르는 곳이 있음'], [h, outside(fns), '부르는 곳이 있음']])
       for (const p of why ? [] : names) {
         let hit = ''
         try { hit = git(['grep', '-liF', '-e', basename(p, '.ts'), v, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', ...skip, ...extra]).trim() } catch (e) { if (e.status !== 1) throw e }
         if (hit) { why = `${label}(${hit.split('\n')[0].slice(v.length + 1)} 에 ${basename(p, '.ts')})`; break }
       }
-    // 함수 폴더 밖의 파일이 새 기능 폴더를 거쳐 부르는 길
-    for (const f of why ? [] : fns) {
+    // 함수 폴더 밖의 파일이 같이 배포되는 기능 폴더를 거쳐 부르는 길
+    for (const [v, f] of why ? [] : [...again.map((f) => [a, f]), ...fns.map((f) => [h, f])]) {
       let hit = ''
-      try { hit = git(['grep', '-liF', '-e', `${f}/`, h, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', ...skip, ...fns.map((x) => `:(exclude)supabase/functions/${x}`)]).trim() } catch (e) { if (e.status !== 1) throw e }
-      if (hit) why = `새 기능 폴더를 부르는 다른 파일이 있음(${hit.split('\n')[0].slice(h.length + 1)} 에 ${f}/)`
+      try { hit = git(['grep', '-liF', '-e', `${f}/`, v, '--', ':(exclude)*.md', ':(exclude,glob)tests/**/*.test.ts', ':(exclude,glob)tests/**/*.test.tsx', ':(exclude)_bmad-output', ':(exclude)tools/auto/quality.config.json', ...skip, ...outside(fns)]).trim() } catch (e) { if (e.status !== 1) throw e }
+      if (hit) why = `같이 배포되는 기능 폴더를 부르는 다른 파일이 있음(${hit.split('\n')[0].slice(v.length + 1)} 에 ${f}/)`
     }
     // 화면·공용 코드가 서버 기능 폴더를 묶음 불러오기(import.meta.glob)로 읽는 길 — 줄이 나뉘어도 같은 파일에 둘 다 있으면 멈춤
     for (const v of why ? [] : [a, h]) {
@@ -508,7 +521,8 @@ if (isMain && cmd === 'shared-new') {
       try { hit = git(['grep', '-lF', '--all-match', '-e', 'import.meta.glob', '-e', 'supabase/functions', v, '--', ':(exclude,glob)tests/**', ':(exclude)_bmad-output', ':(exclude)*.md']).trim() } catch (e) { if (e.status !== 1) throw e }
       if (hit) { why = `묶음 불러오기가 있어 판독 불가(${hit.split('\n')[0].slice(v.length + 1)})`; break }
     }
-    if (!why && fns.length) names.push('새 기능', ...fns)
+    if (!why && again.length) names.push('다시 배포', ...again)
+    if (!why && fresh.length) names.push('새 기능', ...fresh)
   } catch (e) { why = `git 실패(${String(e.message).split('\n')[0]})` }
   if (why) { console.log(why); process.exit(1) }
   console.log(names.join(' ')); process.exit(0)

@@ -149,8 +149,8 @@ while :; do
   EFA=$OM; EFB=$H
   if [ "$MODE" = already ]; then BS0=$(get base 2>/dev/null); git cat-file -e "$BS0^{commit}" 2>/dev/null && { EFA=$BS0; EFB=$C; }; fi
   EF=$(echo "$CH" | grep '^supabase/functions/' | cut -d/ -f3 | sort -u | grep -vx '_shared' | tr '\n' ' ')
-  # 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」): 운영에서 부르는 기능 0 이고 부르게 될 곳이 이번에 같이 들어가는 새 서버 기능뿐이면
-  #   깃러너 창 확인 기록(techChecked·열쇠)으로만 통과 — 이동·삭제, 이미 쓰이는 공용 파일, 이미 있던 서버 기능과 함께 바뀐 것은 계속 멈춤(이동은 양쪽 경로를 본다)
+  # 공용 _shared(👤 2026-11-30 「통과 조건 만들기」 · 12-01 「통과 조건 넓히기」 · 12-02 「같이 다시 배포되는 기능뿐이면」): 부르는 곳이 이번에 같이 배포되는 서버 기능(새 기능 + 코드가 바뀐 기능)뿐이면
+  #   깃러너 창 확인 기록(techChecked·열쇠)으로만 통과 — 이동·삭제, 같이 배포되지 않는 기능이 쓰는 공용 파일, 발송 담당 기능과 함께 바뀐 것은 계속 멈춤(이동은 양쪽 경로를 본다)
   FR=$(git diff --name-only --no-renames "$([ "$MODE" = already ] && echo "$BS0" || echo "$OM")" "$([ "$MODE" = already ] && echo "$C" || echo "$H")" -- supabase/functions) || hold "서버 기능 변경 목록 읽기 실패 — 깃러너 창 확인"
   # 공용 파일로 한 번 판정한 요청의 재시도 — 기준(base)이 첫 판정 때의 main 과 같고, 판정한 판과 배포할 main 판의 서버 기능이 같아야 한다
   SHREC="$G/shared-pass/$ID-$C"
@@ -161,9 +161,11 @@ while :; do
   if [[ ${FR,,} == *supabase/functions/_shared/* ]]; then
     # 옛 승인 칸(efApproved)으로는 통과하지 않는다
     EFOLD=""
-    SHF=$(node "$LIB" shared-new "$EFA" "$EFB" "$H" 2>&1) || hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $SHF" "ef=$EF"
-    TECH="$TECH 공용 파일 $SHF · 운영에서 부르는 기능 0 ·"; TECHEF=1
-    case $SHF in *"새 기능"*) for f in ${SHF##*새 기능}; do case " $EF " in *" $f "*) ;; *) hold "새 서버 기능 목록이 맞지 않음($f) — 깃러너 창 확인" "ef=$EF";; esac; done;; esac
+    XR=$(get crossReview 2>/dev/null); { [ -n "$XR" ] && [ "$XR" != false ]; } || hold "공용 파일 변경인데 교차 검토 기록(crossReview) 없음 — 요청 창이 채워 다시 넣을 것" "ef=$EF"
+    SHF=$(node "$LIB" shared-new "$EFA" "$EFB" "$H" $SEND_EF 2>&1) || hold "Edge Function 공용 _shared 바뀜 — 깃러너 창이 직접 처리: $SHF" "ef=$EF"
+    TECH="$TECH 공용 파일 $SHF · 그 밖에 부르는 기능 0 ·"; TECHEF=1
+    SHN=${SHF#*다시 배포}; [ "$SHN" != "$SHF" ] || SHN=${SHF#*새 기능}; [ "$SHN" != "$SHF" ] || SHN=""
+    for f in ${SHN/새 기능/}; do case " $EF " in *" $f "*) ;; *) hold "같이 배포할 서버 기능 목록이 맞지 않음($f) — 깃러너 창 확인" "ef=$EF";; esac; done
     # 공용 파일이 새로 읽는 비밀값도 업무 확인 주제에 넣는다
     ED=$(node "$LIB" env-diff "$EFA" "$EFB" _shared 2>&1) || hold "공용 파일 비밀값 판정 실패 — 깃러너 창 확인" "ef=$EF"
     NS=$(echo "$ED" | grep -v '^?' | tr '\n' ' '); NU=$(echo "$ED" | grep '^?' | cut -c2-)
