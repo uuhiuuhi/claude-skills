@@ -22,6 +22,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { failureKind } from './model-policy.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 // CRLF 내성 — Windows autocrlf 체크아웃이면 LF 기준 '\n}\n' 탐색이 빗나가 classifyFailure 를 못 떼어낸다
@@ -80,6 +81,22 @@ console.log('── ④ LIMIT_RE 오염 방지 ──')
 const limitRe = grab('LIMIT_RE')
 check('LIMIT_RE 에 spend 가 다시 들어가지 않았다', !/spend/i.test(limitRe),
   'spend 를 LIMIT_RE 에 넣으면 SPEND_RE 가 먼저 걸러도 의도가 흐려진다 — 2026-08-28 과 같은 실수')
+
+// 2026-12-07 실사고 — Claude CLI 로그인 기한 만료. 러너는 라우팅 경로(model-policy failureKind)를 타는데 거기엔
+// 'authentication' 만 있고 'authenticate' 가 없어 other → 스토리마다 STOP·🆘 가 쌓였다. 두 분류기 모두 auth 여야 한다.
+console.log('── ⑤ 로그인 기한 만료(2026-12-07) — 두 분류기 모두 auth ──')
+const 만료stdout = 'Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs'
+const 만료stderr = 'Warning: this sign-in may have ended between 2026-12-04 and 2026-12-07. If requests are refused, run claude auth login, or use claude setup-token for unattended jobs.'
+const 합침 = (out, err) => `${out}\n${err}` // runClaude 의 combined 와 같은 모양
+for (const [이름, text] of [['stdout 만', 합침(만료stdout, '')], ['stderr 만', 합침('', 만료stderr)], ['둘 다', 합침(만료stdout, 만료stderr)]]) {
+  check(`만료 ${이름} → auth (classifyFailure · 비라우팅)`, classify(text) === 'auth', `받은 값 = ${classify(text)}`)
+  check(`만료 ${이름} → auth (failureKind · 라우팅 = 러너 실경로)`, failureKind(text) === 'auth', `받은 값 = ${failureKind(text)} · other 면 스토리마다 STOP·🆘`)
+}
+check('「time limit」 단독(도구 시간 초과)은 auth 가 아니다', classify('Bash command exceeded time limit') === 'other' && failureKind('Bash command exceeded time limit') !== 'auth',
+  '로그인 만료 문구만 인증이어야 한다 — 일반 시간 초과가 인증 대기로 새면 안 된다')
+check('사용량 한도는 여전히 limit(만료 문구 추가가 가로채지 않는다)', classify(모델한도문구) === 'limit' && failureKind(모델한도문구) === 'limit', '한도 사다리 회귀')
+check('월 지출 한도는 여전히 spend', failureKind(실제문구) === 'spend', 'spend 회귀')
+check('무관한 실패는 여전히 other', failureKind('TypeError: x is not a function') === 'other', 'other 갈래 붕괴')
 
 console.log(fail === 0 ? '\n전건 통과' : `\n실패 ${fail}건`)
 process.exit(fail === 0 ? 0 : 1)

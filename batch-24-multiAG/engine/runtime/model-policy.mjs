@@ -138,7 +138,9 @@ export function selectModel({ role = 'dev', risk = 0, difficulty = 5, preferred 
 
 export function failureKind(text = '') {
   const value = String(text);
-  if (/401|unauthori[sz]ed|authentication|token.{0,12}expired|not logged in/i.test(value)) return 'auth';
+  // 2026-12-07 실사고: 로그인 기한 만료 문구 「Failed to authenticate: this login reached its time limit …」가
+  // 'authentication' 에 안 걸려 other → 스토리마다 STOP·🆘. 'authenticate' 와 만료 안내 문구를 인증으로 본다(한도 판정보다 먼저).
+  if (/401|unauthori[sz]ed|authenticat(e|ion)|token.{0,12}expired|not logged in|login reached its time limit|sign-?in may have ended|claude auth login|claude setup-token/i.test(value)) return 'auth';
   if (/spend(ing)?.?limit/i.test(value)) return 'spend';
   if (/usage.?limit|rate.?limit|\b429\b|quota exceeded|limit (reached|exceeded|will reset)|reached your [^.\n]{0,40}limit|switch to another model|too many requests/i.test(value)) return 'limit';
   if (/model.{0,60}(not found|not available|unsupported)|unsupported.{0,30}model/i.test(value)) return 'unavailable';

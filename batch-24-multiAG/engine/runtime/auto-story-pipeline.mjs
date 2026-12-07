@@ -421,7 +421,8 @@ function mockupKeys(story) {
 }
 
 // ---- (U3) 인증 오류 패턴 ----
-const AUTH_RE = /(\b401\b|unauthorized|failed to authenticate|invalid.{0,3}api.{0,3}key|invalid authentication|authentication.{0,3}(error|failed)|token.{0,30}expired|oauth.{0,20}(error|expired))/i;
+// 2026-12-07 실사고: 로그인 기한 만료(「this login reached its time limit」 · 「sign-in may have ended」 · `claude auth login`/`claude setup-token` 안내)도 인증이다 — 「time limit」 이지만 사용량 한도가 아니다.
+const AUTH_RE = /(\b401\b|unauthorized|failed to authenticate|invalid.{0,3}api.{0,3}key|invalid authentication|authentication.{0,3}(error|failed)|token.{0,30}expired|oauth.{0,20}(error|expired)|login reached its time limit|sign-?in may have ended|claude auth login|claude setup-token)/i;
 // ---- (U8) 사용량 한도 패턴 — 인증(재로그인 필요)과 구분: 한도는 리셋 대기만으로 복구 ----
 // "monthly spend limit"(월 지출 한도 — 2026-08-28 실측: 이 문구가 기존 패턴에 안 걸려 STOP 으로
 // 오분류돼 차단기에 카운트됐다) 포함. 월 한도는 대기로 안 풀린다 — 모델 전환이 답(큐 모델 장부).
