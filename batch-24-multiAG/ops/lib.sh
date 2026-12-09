@@ -16,4 +16,4 @@ case "$STATE" in [A-Za-z]:*) STATE="$(cygpath -u "$STATE")";; esac
 TASK="${AUTO_RUNNER_TASK:-$(_cfg watchdog.runnerTask)}"; TASK="${TASK:-$PROJECT-auto-slots}"
 LOCK="$STATE/runner.lock"; SLOTS="$STATE/slots.log"; GAPLOG="$STATE/gap-apply.log"; PIN="$STATE/runtime-pin.json"
 OPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROUND_DONE_MARK="완주 — 남은 일이 있는지 다시 편성한다"   # run-night 이 라운드 사이에 찍는 줄(워커 0 인 순간)
+ROUND_DONE_MARK="남은 일이 있는지 다시 편성한다"   # run-night 이 라운드 사이에 찍는 줄(워커 0 인 순간) — 「완주 — …」·「스토리 단위 STOP(…) — …」 둘 다(2026-12-09 BarosBid: STOP 경계를 놓쳐 90분 대기)

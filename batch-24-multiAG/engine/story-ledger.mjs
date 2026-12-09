@@ -205,3 +205,17 @@ export function mockupEntries(section, key, verdicts, gate = MOCKUP_GATE_DEFAULT
     .map(([file, v]) => ({ file, verdict: String(v?.verdict ?? 'pending') }))
   return { applies: true, entries }
 }
+
+/**
+ * 회수 dev 뒤 상태 승격 판정(2026-12-09 BarosBid 2.1 실사고) — 교차 검수 지적을 고치는 회수 dev 가 끝나 qa 가 통과했는데
+ * sprint-status 가 `in-progress` 로 남으면, 편성기(judgeAuto)가 「미완 기계 Task 0 · 열린 Patch 0 · 사람 게이트 줄 있음 · review 아님」을
+ * 「사람 게이트만 남음」으로 읽고 빼 버린다(사람이 sprint-status 를 review 로 직접 바꿔 풀었다). 남은 기계 일이 재검수뿐이면 `review` 로 올린다.
+ * 사람 게이트 Task 줄(👤)은 막지 않는다 — 그 줄은 재검수와 별개로 남는 사람 몫이고, 바로 그 줄이 있어서 사고가 났다.
+ * @returns {'review'|null} 바꿀 상태(그대로 두면 null)
+ */
+export function recoveryReviewPromotion(storyText, status) {
+  if (status !== 'in-progress') return null
+  const s = readStorySignals(String(storyText ?? ''))
+  if (s.blockedOnHuman || s.openPatches > 0 || s.openDecision || s.unfinishedTasks > 0) return null
+  return 'review'
+}
