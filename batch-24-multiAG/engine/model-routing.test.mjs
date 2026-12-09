@@ -13,7 +13,8 @@ import { requestPlan } from './orchestrate.mjs';
 import { asfCandidates } from './asf-resolve.mjs';
 import { buildCodexCommand } from './runtime/providers/codex.mjs';
 import { buildClaudeCommand } from './runtime/providers/claude.mjs';
-import { claudeEffortFor } from './runtime/model-policy.mjs';
+import { claudeEffortFor, effortEvidence } from './runtime/model-policy.mjs';
+import { storyRisk } from './assign.mjs';
 import { buildDag, validatePlan } from './plan-dag.mjs';
 import { parseSprint } from './story-ledger.mjs';
 import { sequentialPolicyFlags } from './runner-rules.mjs';
@@ -476,18 +477,50 @@ test('claudeCross 배선: 파이프라인 REVIEW STOP · 라우터 · 매니페�
 test('claudeEffortByRisk (👤 2026-11-29 「어려운 스토리는 노력 높음」): 위험 7 이상 구현만 --effort high · 위험 6·검토·설정 끔은 미포함', () => {
   const argvFor = (o) => buildClaudeCommand({ model: 'opus', effort: claudeEffortFor(o) }).argv;
   const hasHigh = (argv) => argv.join(' ').includes('--effort high');
-  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 7 })));
-  assert.ok(hasHigh(argvFor({ role: 'repair', risk: 10 })));
+  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 7, pathEvidence: true })));
+  assert.ok(hasHigh(argvFor({ role: 'repair', risk: 10, pathEvidence: true })));
   assert.ok(!argvFor({ role: 'dev', risk: 6 }).includes('--effort'));
   assert.ok(!argvFor({ role: 'review', risk: 9 }).includes('--effort'));
   assert.ok(!argvFor({ role: 'create', risk: 9 }).includes('--effort'));
   assert.ok(!argvFor({ role: 'dev', risk: 9, policy: false }).includes('--effort'));
   assert.ok(!argvFor({ role: 'dev', risk: 9, policy: { enabled: false } }).includes('--effort'));
-  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 5, policy: { minRisk: 5 } })));
+  assert.ok(hasHigh(argvFor({ role: 'dev', risk: 5, pathEvidence: true, policy: { minRisk: 5 } })));
   assert.ok(buildClaudeCommand({ effort: 'high' }).display.includes('--effort high'));
   assert.throws(() => buildClaudeCommand({ effort: 'high & echo x' }), /SPAWN-SAFE|effort/);
   assert.throws(() => buildClaudeCommand({ effort: 'ultra' }), /SPAWN-SAFE|effort/);
   const src = readFileSync(new URL('./runtime/auto-story-pipeline.mjs', import.meta.url), 'utf8');
-  assert.match(src, /claudeEffortFor\(\{ role, risk: routedProfile\(story\)\.risk, policy: routingConfig\.modelPolicy\?\.claudeEffortByRisk \}\)/);
+  assert.match(src, /claudeEffortFor\(\{ role, risk: effortProfile\.risk, \.\.\.effortProfile\.effort, policy: routingConfig\.modelPolicy\?\.claudeEffortByRisk \}\)/);
+  assert.match(src, /effort: effortEvidence\(\{ flags: risk\.flags, files, text, noDeferPaths \}\)/);
   assert.match(src, /buildClaudeCommand\(\{[^}]*effort: claudeEffort \}\)/);
+});
+
+test('claudeEffortByRisk 경로 근거 (👤 2026-12-10 「절감안 모두 적용」): 본문 낱말만 10점 → 기본 노력 · 경로 근거 + 7점 → high · [5범주] → high', () => {
+  // ① 낱말만으로 10점 — 스토리 틀 상투 문장(권한·auth·배포·RLS·보안)이 점수를 채워도 노력은 빈 값
+  const wordsText = '보안 권한 RLS auth 배포 개인정보 결제 token 을 확인한다';
+  const wordsFiles = ['src/features/bid/BidList.tsx', 'tests/bid/list.test.ts'];
+  const words = storyRisk({ text: wordsText, files: wordsFiles });
+  assert.equal(words.score, 10);
+  const wEv = effortEvidence({ flags: words.flags, files: wordsFiles, text: wordsText });
+  assert.deepEqual(wEv, { pathEvidence: false, fiveCategory: false });
+  assert.equal(claudeEffortFor({ role: 'dev', risk: words.score, ...wEv }), '');
+  assert.equal(claudeEffortFor({ role: 'repair', risk: 10 }), '');
+  // ② 경로 근거 + 7점 → high (민감 경로 flags)
+  const migFiles = ['supabase/migrations/20271210000000_x.sql', 'supabase/functions/notify/index.ts'];
+  const mig = storyRisk({ text: '권한 정리', files: migFiles });
+  assert.ok(mig.score >= 7, `score ${mig.score}`);
+  const mEv = effortEvidence({ flags: mig.flags, files: migFiles, text: '권한 정리' });
+  assert.equal(mEv.pathEvidence, true);
+  assert.equal(claudeEffortFor({ role: 'dev', risk: mig.score, ...mEv }), 'high');
+  assert.equal(claudeEffortFor({ role: 'dev', risk: 6, ...mEv }), '', '경로 근거가 있어도 문턱 미만이면 기본');
+  assert.equal(claudeEffortFor({ role: 'review', risk: 10, ...mEv }), '', '검토는 늘 기본');
+  // ②-b File List 가 프로젝트 noDeferPaths 에 걸려도 경로 근거(BarosOne 예)
+  const consoleFiles = ['console/portal_auth.py'];
+  assert.equal(effortEvidence({ files: consoleFiles, noDeferPaths: ['console/(portal_auth|portal|store)\.py'] }).pathEvidence, true);
+  assert.equal(effortEvidence({ files: ['console/views.py'], noDeferPaths: ['console/(portal_auth|portal|store)\.py', '(['] }).pathEvidence, false, '잘못된 정규식은 무시');
+  // ③ [5범주] 표식 → 위험 점수·경로와 무관하게 high (구현 역할만 · 설정 끄면 없음)
+  const fEv = effortEvidence({ text: '- [ ] [Review][Patch][high] 외부 발송 게이트 누락 [5범주]' });
+  assert.equal(fEv.fiveCategory, true);
+  assert.equal(claudeEffortFor({ role: 'dev', risk: 2, ...fEv }), 'high');
+  assert.equal(claudeEffortFor({ role: 'review', risk: 2, ...fEv }), '');
+  assert.equal(claudeEffortFor({ role: 'dev', risk: 9, ...fEv, policy: false }), '');
 });

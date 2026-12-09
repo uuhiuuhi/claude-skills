@@ -88,7 +88,7 @@ import { safeGitPush } from "./push-guard.mjs";
 import { newTestsFromDiff, strengthenCompletion, renderCompletionNotes, reviewPendingOnly, recoveryPendingOnly } from "./completion-rules.mjs";
 import { StageRouter, preferredDevProvider } from './stage-router.mjs';
 import { readUsageSnapshot, reclassifySpend } from './usage-probe.mjs';
-import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor } from './model-policy.mjs';
+import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor, effortEvidence } from './model-policy.mjs';
 import { storyRisk, storyDifficulty } from '../assign.mjs';
 import { readEvidenceFor } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -1237,7 +1237,9 @@ function prepareWorker(stage, story, variant) {
   // --settings pipeline-settings.json = nested 인스턴스에만 commit/push/파괴 deny 적용
   // (사람의 settings.json은 deny-free → 대화형 커밋 자유). 엔진 no-commit 가드레일 이중 방어.
   // 👤 2026-11-29 위험 7 이상 구현(dev·repair)만 --effort high — 기준은 라우터와 같은 routedProfile(storyRisk) 하나.
-  const claudeEffort = claudeEffortFor({ role, risk: routedProfile(story).risk, policy: routingConfig.modelPolicy?.claudeEffortByRisk });
+  // 👤 2026-12-10 단, 경로 근거(민감 경로 flags · noDeferPaths) 또는 [5범주] 표식이 있을 때만 — 본문 낱말만으론 기본 노력.
+  const effortProfile = routedProfile(story);
+  const claudeEffort = claudeEffortFor({ role, risk: effortProfile.risk, ...effortProfile.effort, policy: routingConfig.modelPolicy?.claudeEffortByRisk });
   const built = buildClaudeCommand({ bin: claudeBin, model: spec.model, permMode, settingsPath, stream: role === "review", effort: claudeEffort });
   let claudeInputs = null;
   if (role === "review") {
@@ -1578,8 +1580,11 @@ function routedProfile(story) {
   const text = file ? readFileSync(file, 'utf8') : '';
   const files = parseFileList(text) ?? []; // null = File List 절 없음(새 backlog 스토리) → 미상으로 최대 위험/난도
   const unknown = !text.trim() || !files.length;
-  return { risk: Math.max(unknown ? 4 : 0, storyRisk({ text, files }).score),
-    difficulty: Math.max(unknown ? 8 : 0, storyDifficulty({ text, files }).score) };
+  const risk = storyRisk({ text, files });
+  return { risk: Math.max(unknown ? 4 : 0, risk.score),
+    difficulty: Math.max(unknown ? 8 : 0, storyDifficulty({ text, files }).score),
+    // 👤 2026-12-10 노력 high 근거(경로·[5범주]) — 모델 배정(risk)은 그대로, 노력만 이 근거로 판정한다.
+    effort: effortEvidence({ flags: risk.flags, files, text, noDeferPaths }) };
 }
 function knownDevModel(story) {
   const worker = state.workers?.[key(story, 'dev')];

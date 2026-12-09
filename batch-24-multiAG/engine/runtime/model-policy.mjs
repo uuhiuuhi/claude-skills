@@ -57,13 +57,29 @@ export const claudePairCross = (policy, devModel, reviewModel) => {
  *  Claude **구현**(dev·repair) 호출에만 `--effort high` 를 붙인다(사용량 절감 10-17 · 검토·계획은 기본값 유지).
  *  설정 `modelPolicy.claudeEffortByRisk = { enabled, minRisk }` — 기본 켬 · 문턱 7. `false` 또는 `{ enabled: false }` 면 끈다. */
 export const CLAUDE_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
-export function claudeEffortFor({ role, risk, policy } = {}) {
+/*  👤 2026-12-10 「절감안 모두 적용」 — 본문 낱말(권한·auth·배포·RLS·보안)만으로 10점이 된 스토리까지 high 로 돌아
+ *  건당 사용량이 두 배를 넘었다(12월 BarosBid 80건 중 75건 · BarosOne 15건 중 13건). 이제 high 는 근거가 있을 때만:
+ *  ① 위험 ≥ 문턱 **이면서** 경로 근거(pathEvidence — storyRisk 민감 경로 flags 또는 File List 가 autonomy.noDeferPaths 에 걸림)
+ *  ② 스토리가 `[5범주]` 표식을 지님(fiveCategory). 낱말로 오른 점수는 모델 배정에는 종전대로 쓰고 노력만 기본값. */
+export const EFFORT_PATH_FLAGS = Object.freeze(['migration', 'auth-path', 'env-file', 'edge-function']);
+export function claudeEffortFor({ role, risk, policy, pathEvidence = false, fiveCategory = false } = {}) {
   if (policy === false) return '';
   const p = policy && typeof policy === 'object' ? policy : {};
   if (p.enabled === false) return '';
+  if (role !== 'dev' && role !== 'repair') return '';
+  if (fiveCategory === true) return 'high';
   const n = Number(p.minRisk);
   const minRisk = Number.isFinite(n) ? n : 7;
-  return (role === 'dev' || role === 'repair') && Number(risk ?? 0) >= minRisk ? 'high' : '';
+  return pathEvidence === true && Number(risk ?? 0) >= minRisk ? 'high' : '';
+}
+/** 노력 근거 — storyRisk flags · File List · 스토리 본문 · 프로젝트 noDeferPaths(정규식 문자열)로 { pathEvidence, fiveCategory } 를 낸다. */
+export function effortEvidence({ flags = [], files = [], text = '', noDeferPaths = [] } = {}) {
+  const res = [];
+  for (const s of Array.isArray(noDeferPaths) ? noDeferPaths : []) { try { res.push(new RegExp(String(s), 'i')); } catch { /* 잘못된 정규식은 무시 */ } }
+  const paths = (Array.isArray(files) ? files : []).map((f) => String(f ?? '').trim().replace(/\\/g, '/')).filter(Boolean);
+  const pathEvidence = (Array.isArray(flags) ? flags : []).some((f) => EFFORT_PATH_FLAGS.includes(f))
+    || paths.some((f) => res.some((re) => re.test(f)));
+  return { pathEvidence, fiveCategory: String(text ?? '').includes('[5범주]') };
 }
 
 /** 👤 2026-10-21 reviewMinTier 「검토 하한 규칙을 바꿔서 위험도 높은 스토리 검토도 sol로 해줘」(코덱스 사용량 60% 초과).
