@@ -94,7 +94,7 @@ import { readEvidenceFor } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
 import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
-import { countReviewRounds } from '../story-ledger.mjs';
+import { countReviewRounds, recoveryReviewPromotion } from '../story-ledger.mjs';
 import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
 import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
@@ -1838,6 +1838,21 @@ function setVerifiedStoryStatus(story, status) {
   }
 }
 function holdStory(story) { setVerifiedStoryStatus(story, 'review'); }
+// (2026-12-09 BarosBid 2.1 실사고) 회수 dev + qa 통과 뒤 열린 Patch 0 인데 in-progress 로 남으면 편성기가 「사람 게이트만 남음」으로 뺀다 —
+// 남은 기계 일이 재검수뿐이면 sprint-status·스토리 Status 를 review 로 올린다(판정 = story-ledger.recoveryReviewPromotion · BLOCKED·미완 Task·열린 지적이면 그대로).
+function promoteRecoveryToReview(story) {
+  const sf = findStoryFile(story);
+  const sprint = resolve('_bmad-output/implementation-artifacts/sprint-status.yaml');
+  if (!sf || !existsSync(sprint)) return;
+  const text = readFileSync(sf, 'utf8');
+  const escaped = story.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^(  ${escaped}(?:-[^:\\r\\n]+)?:[ \\t]*)in-progress\\b`, 'm');
+  const yaml = readFileSync(sprint, 'utf8');
+  if (!re.test(yaml) || recoveryReviewPromotion(text, 'in-progress') !== 'review') return;
+  writeFileSync(sprint, yaml.replace(re, (_, p) => `${p}review`));
+  if (/^Status:[ \t]*in-progress\b/m.test(text)) writeFileSync(sf, setStoryStatus(text, 'review').text);
+  note(`↗ [${story}] 회수 dev·qa 통과 · 열린 Patch 0 — in-progress → review(재검수 대기 · 편성기가 사람 게이트로 빼지 않게)`);
+}
 // 완료 기록 삽입은 story-writes.appendCompletionNotes(줄 단위 헤딩 일치)가 소유한다 — 문자열 replace 는 finding 본문 속
 // 같은 문구에 걸려 줄을 두 동강 냈다(2026-09-06 2-22 실사고).
 const appendVerifiedNotes = (text, notes) => appendCompletionNotes(text, notes);
@@ -2074,6 +2089,7 @@ for (const story of stories) {
     // STOP(exit 1)로 세면 차단기가 낮 창을 잠근다(09-07 실사고 · 3-8 2회 + 2-26 2회). exit 8 「리뷰 대기」로 나가고 러너가 구분한다. done/commit/push 없음은 불변.
     if (final?.quality?.codeFingerprint === codeFingerprint() && reviewPendingOnly(final?.completion?.criteria, { hasReviewStage: stages.includes('review') })) {
       note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이 배치엔 review 단계가 없어 T6(교차 검토)만 미충족 · 다음 편성이 마감 재검수를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
+      promoteRecoveryToReview(story);
       reviewPendingStories.push(story);
       continue;
     }
