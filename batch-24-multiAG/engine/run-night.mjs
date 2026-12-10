@@ -50,6 +50,8 @@ import { assignHistoryPath, assignWorkers, parseHistory, recordAssignResult, ser
 import { parallelHazardsCompat } from './conflicts.mjs'
 import { appendJsonl, metricsHistoryPath, parseCodexUsage, parseEngineLog, renderMetricsTable, summarizeTimeline, writeJsonAtomic } from './metrics.mjs'
 import { makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
+import { runEpicRetro } from './epic-retro.mjs'
+import { buildClaudeCommand, runClaudeWorker } from './runtime/providers/claude.mjs'
 import { buildDag, parseDependsOn } from './plan-dag.mjs'
 import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
@@ -2125,6 +2127,63 @@ const headSha = () => {
   return r.status === 0 ? (r.stdout ?? '').trim() : ''
 }
 
+// 에픽 회고(👤 2026-12-11 「회고는 러너로」) — 편성 0 인 라운드에서만 · 슬롯당 1건 · 고르기·판정은 epic-retro.mjs 몫.
+// 작업자는 회고 문서·sprint-status·결정 인박스만 쓴다. 그 밖을 건드리거나 실패하면 커밋하지 않고 되돌린다.
+// 로그 폴더(auto-pipeline-logs)는 러너 자신의 보고라 판정에서 뺀다 — 종료 때 preserveRunReport 가 따로 커밋한다.
+function retroStatus() {
+  const r = spawnSync('git', ['-c', 'core.quotePath=false', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'utf8' })
+  if (r.status !== 0) return [{ untracked: false, path: '?git-status-failed' }]
+  return (r.stdout ?? '').split('\0').filter(Boolean)
+    .map((e) => ({ untracked: e.startsWith('??'), path: e.slice(3) }))
+    .filter((e) => !e.path.replaceAll('\\', '/').includes('auto-pipeline-logs/'))
+}
+function runRetroStep() {
+  const stateFile = join(STATE_DIR, 'epic-retro.json')
+  let res
+  try {
+    res = runEpicRetro({
+      cfg: CFG, today: today(), dryRun,
+      deps: {
+        readSprint: () => readFileSync(join(ART, 'sprint-status.yaml'), 'utf8'),
+        readState: () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} } },
+        writeState: (st) => { mkdirSync(STATE_DIR, { recursive: true }); writeFileSync(stateFile, JSON.stringify(st, null, 2)) },
+        runWorker: (prompt, rc) => {
+          const cmd = buildClaudeCommand({ bin: process.env.CLAUDE_BIN || 'claude', model: rc.model, settingsPath: PIPELINE_SETTINGS })
+          console.log(`· 에픽 회고 작업자 시작 — ${cmd.display}`)
+          assertOperationalRuntime() // 고정판과 다른 도구로는 작업자를 띄우지 않는다(다른 작업자 spawn 과 같은 가드)
+          return runClaudeWorker({ cmd, prompt, timeoutMs: rc.timeoutMin * 60_000 })
+        },
+        changedFiles: () => retroStatus().map((e) => e.path),
+        discard: () => {
+          const all = retroStatus()
+          const tracked = all.filter((e) => !e.untracked).map((e) => e.path)
+          if (tracked.length) spawnSync('git', ['checkout', '--', ...tracked], { encoding: 'utf8' })
+          for (const e of all.filter((x) => x.untracked)) rmSync(e.path, { force: true })
+        },
+        commit: (files, msg) => {
+          const br = (spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).stdout ?? '').trim()
+          if (!br.startsWith('auto/')) return { ok: false, error: `not-on-runner-branch(${br})` }
+          const add = spawnSync('git', ['add', '--', ...files], { encoding: 'utf8' })
+          if (add.status !== 0) return { ok: false, error: (add.stderr ?? '').trim() }
+          const c = spawnSync('git', ['-c', 'core.editor=true', 'commit', '-q', '-m', msg, '--', ...files], { encoding: 'utf8' })
+          if (c.status !== 0) return { ok: false, error: (c.stderr ?? c.stdout ?? '').trim() }
+          return { ok: true, sha: headSha() }
+        },
+      },
+    })
+  } catch (e) {
+    console.log(`⚠ 에픽 회고 단계 예외 — ${e?.message ?? e} (스토리 작업과 무관 · 다음 슬롯이 다시 판단)`)
+    return
+  }
+  if (!res.ran) { if (res.why !== 'none-due' && res.why !== 'disabled') console.log(`· 에픽 회고 건너뜀 — ${res.why}`); return }
+  if (res.ok) {
+    console.log(`✔ 에픽 ${res.epic} 회고 커밋 ${String(res.sha).slice(0, 12)} — 조치 항목은 러너일감이 일감 후보로 만든다`)
+    notify(`에픽 ${res.epic} 회고 완료`, '러너가 회고 문서·상태표·결정 인박스를 갱신했다')
+  } else {
+    console.log(`⚠ 에픽 ${res.epic} 회고 실패 — ${res.reason}${res.outside ? ` (허용 밖: ${res.outside.join(', ')})` : ''} · 작업자 변경 ${res.discarded ?? 0}건 되돌림`)
+  }
+}
+
 // ⑥ 실행 — 수동은 단일 실행, 슬롯 모드는 큐가 마를 때까지 연속.
 if (!autoPlan) {
   await accountBoundary()
@@ -2145,6 +2204,7 @@ for (let round = 1; ; round++) {
   if (!ds.ok) break // 코드 충돌 — 이 라운드 휴면(다음 슬롯이 재판정 · 같은 지문 2회면 오늘 동기 중단)
   await accountBoundary() // 편성 전 — 편성기·오케스트레이터가 바뀐 계정의 model-health 를 본다
   const sel = await selectQueue()
+  if (!sel) runRetroStep() // 편성 0 = 쉬는 틈 — 에픽 회고 1건(없으면 아무것도 안 함)
   if (!sel) break // 오늘 몫 소진(편성 0) — 다음 정시 슬롯이 새로 판단한다
   const baseSha = headSha() // 라운드 전 HEAD — 끝나고 새 커밋이 만진 스토리를 본다(진전 원장)
   const r = await runQueue(sel.path, sel.meta, round, baseSha)
