@@ -1,0 +1,17 @@
+{
+  "project": "Baroos",
+  "repo": "C:/Projects/jng-os-runner",
+  "humanRepo": "C:/Projects/jng-os",
+  "bmadSkills": ".claude/skills",
+  "sprintStatus": "_bmad-output/implementation-artifacts/sprint-status.yaml",
+  "deferredWork": "_bmad-output/implementation-artifacts/deferred-work.md",
+  "epics": "_bmad-output/planning-artifacts/epics.md",
+  "storiesDir": "_bmad-output/implementation-artifacts",
+  "decisionsInbox": "_bmad-output/implementation-artifacts/DECISIONS-INBOX.md",
+  "humanGates": "~/.baroos-auto/human-gates.json",
+  "requestQueue": "~/.baroos-auto/runner-feed/queue",
+  "carryFile": "~/.baroos-auto/runner-feed/carry.txt",
+  "lastScanFile": "~/.baroos-auto/runner-feed/last-scan.txt",
+  "maxQueued": 8,
+  "codexReview": { "model": "sol", "perBatch": 1, "pathsOnly": true }
+}
