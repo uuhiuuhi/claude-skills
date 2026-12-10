@@ -17,7 +17,7 @@ BMad 스토리를 24시간 자동 편성하면서 Claude와 Codex를 구현·독
 두 방식 모두 사용자가 모델을 고르거나 검사를 직접 돌리지 않는다. 사용자에게 설명할 때 「수동」이라고 부르지 않는다 — 「지휘 실행」이라고 한다.
 사용자 몫은 되돌릴 수 없는 실행(기준 갈래 병합·운영 배포·운영 DB·외부 발송)의 승인뿐이다.
 
-**에픽 회고도 러너 몫이다**(👤 2026-12-11): 편성할 스토리가 0건인 라운드에서 스토리가 전부 done 이고 `epic-N-retrospective` 가 done 이 아닌 에픽 1건을 `/bmad-retrospective` 비대화형으로 돌린다(`engine/epic-retro.mjs` · 기본 opus · 에픽당 하루 1회 · 시도 상한 2). 작업자는 회고 문서·sprint-status·`DECISIONS-INBOX.md` 만 쓰고, 그 밖을 건드리거나 실패하면 커밋하지 않고 되돌린다. 조치 항목을 일감으로 바꾸는 일은 러너일감(`runner-feed`) 몫. 끄기 = `auto.config.json` 의 `"retro": { "enabled": false }`.
+**에픽 회고도 러너 몫이다**(👤 2026-12-11): 편성할 스토리가 0건인 라운드에서 스토리가 전부 done 이고 `epic-N-retrospective` 가 done 이 아닌 에픽 1건을 `/bmad-retrospective` 비대화형으로 돌린다(`engine/epic-retro.mjs` · 기본 opus · 상한 25분 · 자정 근처 건너뜀 · 에픽당 하루 1회 · 시도 상한 2). 작업자는 **임시 워크트리**에서 깃 차단막 아래 돌고, 회고 문서·`DECISIONS-INBOX.md`·sprint-status 의 그 에픽 회고 줄 한 줄만 바꿨을 때만 커밋해 러너 갈래에 fast-forward 한다. 그 밖(삭제·다른 파일·다른 상태 줄·작업자의 git 조작)이면 임시 워크트리째 버린다 — 본 트리는 건드리지 않는다. 조치 항목을 일감으로 바꾸는 일은 러너일감(`runner-feed`) 몫. 끄기 = `auto.config.json` 의 `"retro": { "enabled": false }`.
 
 **용어**: 파일 이름의 `night`(`run-night.mjs` · `night-last-run.md` · `night-queue.json`)는 처음에 밤에만 돌리던 때의 이름이 남은 것이다.
 지금은 24시간 돈다. 설치본 경로·예약작업·런타임 핀이 이 이름에 묶여 있어 파일 이름은 그대로 두고, **사용자에게 하는 설명에서는 「24시간 러너」·「지난 라운드」라고 부른다.**
