@@ -76,3 +76,20 @@ describe('(b) 편성기 — 승격 전후', () => {
     assert.deepEqual(q.batches.find((b) => b.stories.includes('2-1-a'))?.stages, ['review'], JSON.stringify(q._편성.excluded))
   })
 })
+
+describe('(b) promoteRecoveryToReview 보강(2026-12-10 sol 교차 검토)', () => {
+  const src = readFileSync(join(HERE, 'runtime', 'auto-story-pipeline.mjs'), 'utf8')
+  const body = src.slice(src.indexOf('function promoteRecoveryToReview'), src.indexOf('\n}\n', src.indexOf('function promoteRecoveryToReview')))
+  it('전체 키 줄이 있으면 그 줄만 바꾼다 — 이웃 키 2-1-a-extra 보존', () => {
+    const escaped = '2-1-a'
+    const exactRe = new RegExp(`^(  ${escaped}:[ \\t]*)in-progress\\b`, 'm')
+    const prefixRe = new RegExp(`^(  ${escaped}(?:-[^:\\r\\n]+)?:[ \\t]*)in-progress\\b`, 'm')
+    const yaml = 'development_status:\n  2-1-a-extra: in-progress\n  2-1-a: in-progress\n'
+    const re = exactRe.test(yaml) ? exactRe : prefixRe
+    assert.equal(yaml.replace(re, (_, p) => `${p}review`), 'development_status:\n  2-1-a-extra: in-progress\n  2-1-a: review\n')
+    assert.match(body, /exactRe\.test\(yaml\) \? exactRe : prefixRe/)
+  })
+  it('스토리 문서를 먼저 쓰고 sprint-status 를 나중에 쓴다', () => {
+    assert.ok(body.indexOf('writeFileSync(sf') > 0 && body.indexOf('writeFileSync(sf') < body.indexOf('writeFileSync(sprint'))
+  })
+})

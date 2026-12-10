@@ -1846,11 +1846,15 @@ function promoteRecoveryToReview(story) {
   if (!sf || !existsSync(sprint)) return;
   const text = readFileSync(sf, 'utf8');
   const escaped = story.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^(  ${escaped}(?:-[^:\\r\\n]+)?:[ \\t]*)in-progress\\b`, 'm');
+  // 전체 키 줄이 있으면 그 줄만(짧은 키 접두사 매칭이 이웃 키 `2-1-a-extra` 를 바꾸지 않게) · 없으면 기존 짧은 키 관례.
+  const exactRe = new RegExp(`^(  ${escaped}:[ \\t]*)in-progress\\b`, 'm');
+  const prefixRe = new RegExp(`^(  ${escaped}(?:-[^:\\r\\n]+)?:[ \\t]*)in-progress\\b`, 'm');
   const yaml = readFileSync(sprint, 'utf8');
+  const re = exactRe.test(yaml) ? exactRe : prefixRe;
   if (!re.test(yaml) || recoveryReviewPromotion(text, 'in-progress') !== 'review') return;
-  writeFileSync(sprint, yaml.replace(re, (_, p) => `${p}review`));
+  // 스토리 문서 먼저 → sprint-status 나중: 중간 쓰기 실패 때 편성기가 읽는 sprint-status 는 in-progress 그대로(반쪽 승격이 STOP 보존 커밋에 실리지 않게).
   if (/^Status:[ \t]*in-progress\b/m.test(text)) writeFileSync(sf, setStoryStatus(text, 'review').text);
+  writeFileSync(sprint, yaml.replace(re, (_, p) => `${p}review`));
   note(`↗ [${story}] 회수 dev·qa 통과 · 열린 Patch 0 — in-progress → review(재검수 대기 · 편성기가 사람 게이트로 빼지 않게)`);
 }
 // 완료 기록 삽입은 story-writes.appendCompletionNotes(줄 단위 헤딩 일치)가 소유한다 — 문자열 replace 는 finding 본문 속
