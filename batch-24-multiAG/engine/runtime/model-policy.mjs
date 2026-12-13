@@ -152,8 +152,47 @@ export function selectModel({ role = 'dev', risk = 0, difficulty = 5, preferred 
   return null; // Never silently lower the required quality or invent an available model.
 }
 
+// ---- 계정 한도 종료(CLI 가 직접 찍는 한도 줄) — 인증·기타보다 **먼저** 본다 (2026-12-14 · BarosOne 러너 실사고 2건) ----
+// ① 12-11 11:0x 「You've hit your 5-hour limit · resets 12:50pm (Asia/Seoul)」 — 리뷰 워커 기록(stream-json 80만 자) 속
+//    낱말(authentication·401…)이 먼저 걸려 kind=auth. ② 12-13 09:38 같은 줄이 「hit your」 어순이라 한도 패턴에 안 걸려
+//    exit 1(other) → 스토리 STOP·🆘 4건. 처방: CLI 한도 줄(또는 rate_limit_error)이 **기록 끝부분**에 있으면 한도로 본다.
+//    끝부분만 보는 이유: 작업 기록 본문에 한도 이야기가 섞여도 오판하지 않게(한도 줄은 CLI 가 마지막에 찍는다).
+//    「monthly spend limit」 줄은 종전대로 spend(계정 지갑) — 계정 풀(account-pool)의 5시간·주간 창과 같은 「한도」 갈래다.
+export const PLAN_LIMIT_RE = /(?:hit|reached) your [^\n"·]{0,40}?limit|"api_error_type"\s*:\s*"rate_limit_error"|usage limit reached/i;
+const PLAN_LIMIT_TAIL = 6000;
+export function planLimitKind(text = '') {
+  const m = String(text).slice(-PLAN_LIMIT_TAIL).match(PLAN_LIMIT_RE);
+  if (!m) return null;
+  return /spend(ing)?.?limit/i.test(m[0]) ? 'spend' : 'limit';
+}
+/** 한도 줄의 풀림 시각 「resets 10:20am (Asia/Seoul)」·「resets Dec 15, 3pm」 → epoch ms(없거나 못 읽으면 null).
+ *  시간대는 Asia/Seoul(표기 없음 포함)·UTC 만 읽는다 — 그 밖은 null(기본 대기로). 1분 여유를 더한다. */
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+export function limitResetAt(text = '', now = Date.now()) {
+  const m = String(text).slice(-PLAN_LIMIT_TAIL).match(/resets\s+(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([^)]+)\))?/i);
+  if (!m) return null;
+  const tz = (m[6] || 'Asia/Seoul').trim();
+  const offset = /^(Asia\/Seoul|KST)$/i.test(tz) ? 9 : /^(UTC|GMT|Etc\/UTC)$/i.test(tz) ? 0 : null;
+  if (offset === null) return null;
+  const hour = Number(m[3]) % 12 + (m[5].toLowerCase() === 'pm' ? 12 : 0);
+  const minute = Number(m[4] || 0);
+  if (Number(m[3]) > 12 || minute > 59) return null;
+  const local = new Date(now + offset * 3600_000); // 그 시간대의 벽시계를 UTC 필드로
+  const month = m[1] ? MONTHS.indexOf(m[1].toLowerCase()) : local.getUTCMonth();
+  if (month < 0) return null;
+  const day = m[2] ? Number(m[2]) : local.getUTCDate();
+  const at = (y) => Date.UTC(y, month, day, hour, minute) - offset * 3600_000;
+  let t = at(local.getUTCFullYear());
+  if (m[1]) { if (t < now - 3600_000) t = at(local.getUTCFullYear() + 1); }
+  else if (t <= now) t += 24 * 3600_000;
+  if (t - now > 8 * 24 * 3600_000) return null; // 주간 창보다 먼 값은 읽기 오류로 본다
+  return t + 60_000;
+}
+
 export function failureKind(text = '') {
   const value = String(text);
+  const plan = planLimitKind(value);
+  if (plan) return plan;
   // 2026-12-07 실사고: 로그인 기한 만료 문구 「Failed to authenticate: this login reached its time limit …」가
   // 'authentication' 에 안 걸려 other → 스토리마다 STOP·🆘. 'authenticate' 와 만료 안내 문구를 인증으로 본다(한도 판정보다 먼저).
   if (/401|unauthori[sz]ed|authenticat(e|ion)|token.{0,12}expired|not logged in|login reached its time limit|sign-?in may have ended|claude auth login|claude setup-token/i.test(value)) return 'auth';

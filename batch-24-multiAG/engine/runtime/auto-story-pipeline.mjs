@@ -88,7 +88,7 @@ import { safeGitPush } from "./push-guard.mjs";
 import { newTestsFromDiff, strengthenCompletion, renderCompletionNotes, reviewPendingOnly, recoveryPendingOnly } from "./completion-rules.mjs";
 import { StageRouter, preferredDevProvider } from './stage-router.mjs';
 import { readUsageSnapshot, reclassifySpend } from './usage-probe.mjs';
-import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor, effortEvidence } from './model-policy.mjs';
+import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor, effortEvidence, planLimitKind, limitResetAt } from './model-policy.mjs';
 import { storyRisk, storyDifficulty } from '../assign.mjs';
 import { readEvidenceFor } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -453,8 +453,11 @@ const KIND = {
     exit: 5,
   },
 };
-/** 실패 문구 분류 — auth > spend > limit 순. 순서가 규율이다(spend 가 limit 보다 먼저). */
+/** 실패 문구 분류 — (CLI 한도 줄) > auth > spend > limit 순. 순서가 규율이다(spend 가 limit 보다 먼저).
+ *  CLI 한도 줄은 라우팅 경로(failureKind)와 같은 판정(model-policy planLimitKind)을 쓴다 — 2026-12-14 한도가 auth·other 로 새던 결함. */
 function classifyFailure(out) {
+  const plan = planLimitKind(out);
+  if (plan) return plan;
   if (AUTH_RE.test(out)) return "auth";
   if (SPEND_RE.test(out)) return "spend";
   if (LIMIT_RE.test(out)) return "limit";
@@ -1453,7 +1456,9 @@ function runClaude(stage, story, variant = null) {
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
   {
     const kind = routingEnabled ? (timedOut ? 'transient' : failureKind(w.provider === 'codex' ? codexFailureText(res) : combined)) : w.classify(combined, res);
-    if (routingEnabled) lastRoutingFailure = { detail: redactSecrets(w.provider === 'codex' ? codexFailureText(res) : combined).slice(-1500) };
+    // 한도면 CLI 가 알려 준 풀림 시각까지 그 모델을 보류한다(기본 15분마다 헛호출 대신) — 2026-12-14
+    const retryAt = kind === 'limit' ? limitResetAt(combined) : null;
+    if (routingEnabled) lastRoutingFailure = { detail: redactSecrets(w.provider === 'codex' ? codexFailureText(res) : combined).slice(-1500), ...(retryAt ? { retryAt } : {}) };
     // (U3/U7/U8/U8-b) 인증·지출 한도·사용량 한도 — 호출부(runStage)가 대기/중단 판단
     if (kind !== "other") return kind;
   }
@@ -1669,7 +1674,7 @@ function runRoutedStage(stage, story, variant) {
       const mode = limitDowngradeMode({ stage, batchKind, policy: routingConfig.modelPolicy?.limitDowngrade });
       if (mode === 'block') {
         note(`⏸ [${story}] ${stage}: ${selected.model} 사용량 한도 — 강등 금지 정책(${stage}·${batchKind}) · 다른 모델을 고르지 않고 리셋 대기`);
-        writeExitInfo({ code: 5, kind: 'limit', provider: selected.provider, story, stage, why: `한도 — 강등 금지(${stage}·${batchKind})` });
+        writeExitInfo({ code: 5, kind: 'limit', provider: selected.provider, story, stage, why: `한도 — 강등 금지(${stage}·${batchKind})`, ...(lastRoutingFailure.retryAt ? { retryAt: lastRoutingFailure.retryAt } : {}) });
         process.exit(5);
       }
       if (mode === 'relax' && !limitRelief) {

@@ -32,6 +32,8 @@ BMad 스토리를 24시간 자동 편성하면서 Claude와 Codex를 구현·독
 
 계획 오케스트레이터는 Fable을 우선 사용하고 사용량 한도에 닿으면 Opus로 전환한다. 한 모델의 한도·인증·일시 장애 상태는 모든 워커가 공유하며, 같은 모델을 반복 호출하지 않는다. 세부 조건과 완료 근거는 [references/MODEL-ROUTING.md](references/MODEL-ROUTING.md)를 따른다.
 
+**한도 종료는 실패로 세지 않는다(전역 규칙 · 2026-12-14).** 작업자가 계정·모델 사용 한도(5시간·주간·모델별 · CLI 줄 「You've hit/reached your … limit · resets …」 · `rate_limit_error`)로 끝나면 엔진은 기록의 다른 낱말(401·authentication 등)보다 먼저 `limit` 으로 분류하고(`model-policy.mjs` `planLimitKind` — 두 분류기 공용), 풀림 시각까지 그 모델을 보류한다(exit 5 = 날씨 · 실패 횟수·차단기·사람 판단 🆘 에 넣지 않음). 「monthly spend limit」 만 `spend`. 새 한도 문구가 `auth`·`other` 로 새면 `runtime/failure-classify.test.mjs` 에 실측 문구를 먼저 넣고 고친다.
+
 ## 프로젝트 설치
 
 대상 프로젝트 루트에서 실행한다.

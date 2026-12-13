@@ -22,7 +22,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
-import { failureKind } from './model-policy.mjs'
+import { failureKind, planLimitKind, limitResetAt } from './model-policy.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 // CRLF 내성 — Windows autocrlf 체크아웃이면 LF 기준 '\n}\n' 탐색이 빗나가 classifyFailure 를 못 떼어낸다
@@ -43,7 +43,7 @@ const grab = (name) => {
 const fnStart = src.indexOf('function classifyFailure(out) {')
 if (fnStart < 0) { console.error('✖ classifyFailure 가 소스에 없다 — 분류 규율이 사라졌다'); process.exit(1) }
 const fnText = src.slice(fnStart, src.indexOf('\n}\n', fnStart) + 3)
-const classify = new Function(`${grab('AUTH_RE')}${grab('SPEND_RE')}${grab('LIMIT_RE')}${fnText}; return classifyFailure`)()
+const classify = new Function('planLimitKind', `${grab('AUTH_RE')}${grab('SPEND_RE')}${grab('LIMIT_RE')}${fnText}; return classifyFailure`)(planLimitKind)
 
 console.log('── ① 문구 분류 ──')
 const 실제문구 = "You've hit your monthly spend limit · raise it at claude.ai/settings/usage?from=cc_cli_limit_message · your weekly limit resets 2am (Asia/Seoul)"
@@ -97,6 +97,35 @@ check('「time limit」 단독(도구 시간 초과)은 auth 가 아니다', cla
 check('사용량 한도는 여전히 limit(만료 문구 추가가 가로채지 않는다)', classify(모델한도문구) === 'limit' && failureKind(모델한도문구) === 'limit', '한도 사다리 회귀')
 check('월 지출 한도는 여전히 spend', failureKind(실제문구) === 'spend', 'spend 회귀')
 check('무관한 실패는 여전히 other', failureKind('TypeError: x is not a function') === 'other', 'other 갈래 붕괴')
+
+// 2026-12-14 실사고 — BarosOne 러너(B계정 고정)의 5시간 한도. ① 12-11 리뷰 워커 stream-json 기록 속 낱말이 인증 패턴에
+// 먼저 걸려 kind=auth ② 12-13 「hit your」 어순이 한도 패턴에 안 걸려 exit 1(other) → 스토리 STOP·🆘. 한도는 실패가 아니다(exit 5 = 날씨).
+console.log('── ⑥ 계정 한도 종료(2026-12-14) — 두 분류기 모두 limit · 인증은 그대로 auth ──')
+const 오시간 = "You've hit your 5-hour limit · resets 10:20am (Asia/Seoul)"
+const 둘다 = (t) => [classify(t), failureKind(t)]
+const 같음 = (t, k) => 둘다(t).every((v) => v === k)
+check('실측 12-13 문구(stdout 그대로) → limit', 같음(`${오시간}\n\n`, 'limit'), `받은 값 = ${둘다(오시간)} · other 면 스토리 STOP·실패 횟수 증가`)
+const 잡음 = '{"type":"user","content":"authentication failed for 401 unauthorized token expired — 보안 스토리 본문"}\n'.repeat(400)
+const 기록 = `${잡음}{"type":"assistant","api_error_type":"rate_limit_error","plan_limit_line":"${오시간}"}\n{"type":"result","is_error":true,"result":"${오시간}"}\n\n`
+check('stream-json 기록(앞에 인증 낱말 가득) 끝에 한도 줄 → limit (12-11 실사고)', 같음(기록, 'limit'), `받은 값 = ${둘다(기록)} · auth 면 재로그인 대기·프로바이더 전체 차단`)
+for (const 변형 of ["You've reached your weekly limit · resets Dec 15, 3pm (Asia/Seoul)", "You've hit your Opus limit · resets 4am", 'Claude AI usage limit reached|1797122400', '{"api_error_type": "rate_limit_error"}'])
+  check(`한도 문구 변형 → limit: ${변형.slice(0, 40)}`, 같음(변형, 'limit'), `받은 값 = ${둘다(변형)}`)
+check('「hit your monthly spend limit」 줄은 여전히 spend', 같음("You've hit your monthly spend limit · raise it at claude.ai/settings/usage", 'spend'), 'spend 회귀')
+check('진짜 인증 실패(401·키 오류)는 여전히 auth', 같음('API Error: 401 Unauthorized · Invalid API key · Please run /login', 'auth'), `받은 값 = ${둘다('401')}`)
+check('로그인 기한 만료(「reached its time limit」)는 여전히 auth', 같음(만료stdout, 'auth'), '만료가 한도로 새면 재로그인 안내가 사라진다')
+const 앞한도뒤인증 = `${오시간}\n${'x'.repeat(7000)}\nFailed to authenticate: 401 unauthorized`
+check('한도 줄이 기록 끝부분이 아니면(본문 속 인용) 인증 판정을 가로채지 않는다', 같음(앞한도뒤인증, 'auth'), `받은 값 = ${둘다(앞한도뒤인증)}`)
+check('무관한 실패는 여전히 other', 같음('TypeError: boom', 'other'), 'other 회귀')
+
+console.log('── ⑦ 풀림 시각(retryAt) 읽기 ──')
+const 지금 = Date.parse('2026-12-13T00:36:45Z') // 12-13 09:36 KST (실사고 시각)
+check('「resets 10:20am (Asia/Seoul)」 → 같은 날 10:20 KST(+1분)', limitResetAt(오시간, 지금) === Date.parse('2026-12-13T01:21:00Z'), `받은 값 = ${new Date(limitResetAt(오시간, 지금)).toISOString()}`)
+check('이미 지난 시각(2am)은 다음 날', limitResetAt('limit · resets 2am (Asia/Seoul)', 지금) === Date.parse('2026-12-13T17:01:00Z'), '하루 넘김 실패')
+check('날짜 붙은 주간 한도(Dec 15, 3pm)', limitResetAt("reached your weekly limit · resets Dec 15, 3pm (Asia/Seoul)", 지금) === Date.parse('2026-12-15T06:01:00Z'), '날짜 읽기 실패')
+check('12am = 자정', limitResetAt('resets 12am', 지금) === Date.parse('2026-12-13T15:01:00Z'), '자정 계산 실패')
+check('모르는 시간대는 null(기본 대기)', limitResetAt('resets 3pm (America/New_York)', 지금) === null, '추측 금지')
+check('풀림 시각 없음 → null', limitResetAt('usage limit reached', 지금) === null && limitResetAt('', 지금) === null, '빈 값 처리')
+check('엔진 라우팅 경로가 풀림 시각을 공유 모델 상태·exit-info 로 넘긴다', src.includes('limitResetAt(combined)') && /kind: 'limit'[^\n]*retryAt/.test(src), '배선 누락 — 15분마다 헛호출로 돌아간다')
 
 console.log(fail === 0 ? '\n전건 통과' : `\n실패 ${fail}건`)
 process.exit(fail === 0 ? 0 : 1)
