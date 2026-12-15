@@ -55,7 +55,7 @@ import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
 import { spawnSafe } from './runtime/providers/spawn-safe.mjs'
 import { buildDag, parseDependsOn } from './plan-dag.mjs'
-import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
+import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
 const ENGINE = fileURLToPath(resolveAsf('auto-story-pipeline.mjs'))
 // mockup 단계가 든 배치는 목업 폴더(config mockupGate.mockupsDir · 기본 mockups)를 스토리 커밋에 함께 싣는다 —
@@ -2031,7 +2031,7 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     unrun.push(...limitNoWorkKeys(results, (r) => roundCommitFileLists(r.batchBase)))
     if (unrun.length > 0) {
       const { s, save } = loadState()
-      const day = s.days[START_DATE]
+      const day = s.days[ledgerDayKey(autoQueueMeta, START_DATE)] // 편성기가 planned 를 쓴 날 — 자정을 넘긴 프로세스도 같은 칸(12-15 실사고)
       if (day && Array.isArray(day.planned)) {
         const before = day.planned.length
         day.planned = refundUnrun(day.planned, unrun)
@@ -2051,7 +2051,8 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     Object.assign(win, stopRecord(win, worst ? worst.code : (worstAny ? worstAny.code : null), worst?.label ?? worstAny?.label))
     // 진전 원장 — 이 라운드 커밋이 만진 스토리 md 키를 남긴다. 편성기의 「무진전 편성 연속」 상한 재료다
     // (같은 스토리를 몇 번 편성했나가 아니라, 편성하고도 아무것도 못 만졌나를 센다).
-    const day = s.days[START_DATE]
+    // 날짜 칸은 시작일이 아니라 편성 날짜다 — 편성기의 planned 와 같은 칸이어야 무진전 연속이 맞게 리셋된다(12-15 실사고 · ledgerDayKey).
+    const day = (s.days[ledgerDayKey(autoQueueMeta, START_DATE)] ??= { planned: [], stops: 0, consumed: {} })
     if (day) {
       day.progressed ??= []
       for (const k of progressedStoryKeys(roundCommitFileLists(roundBaseShaForLedger))) {

@@ -549,6 +549,15 @@ export function evidenceLogKeep(name, storyKeys) {
  *  횟수」로 재정의하기 위한 재료. 라운드 커밋들이 만진 스토리 md 의 키 목록을 돌려준다.
  *  로그 폴더 안 경로는 명시적으로 제외한다 — 엔진이 자기 로그만 커밋하고 exit 0 을 내는
  *  공회전을 「진전」으로 세면, 사람 게이트에 막힌 스토리가 밤새 재편성된다(실사고 실측). */
+/** 진전 원장·환불이 기록할 **날짜 칸** — 편성기가 `planned` 를 쓴 그 날(`_편성.date`)과 같아야 한다.
+ *  2026-12-15 Baroos 실사고: 러너 프로세스가 12-14 에 떠서 자정을 넘겨 계속 돌자 편성기는 12-15 칸에 `planned` 를,
+ *  러너는 시작일(START_DATE)인 12-14 칸에 `progressed` 를 써 두 원장이 갈라졌다 → 12-15 는 「편성 2회 · 진전 0」으로 보여
+ *  리뷰 대기(exit 8) 10건이 한꺼번에 무진전 상한(자율 한계)에 걸렸다. 편성 날짜를 못 읽으면 종전대로 시작일. */
+export function ledgerDayKey(meta, startDate) {
+  const d = String(meta?.date ?? '')
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : startDate
+}
+
 export function progressedStoryKeys(commitFileLists) {
   const keys = new Set()
   for (const files of commitFileLists ?? []) for (const f of files ?? []) {
