@@ -106,7 +106,10 @@ ledger_commit() {
   # 사람이 미리 스테이징해 둔 것이 장부 커밋에 섞이지 않게 장부 4파일만 경로 지정으로 커밋한다.
   local files=()
   for f in run-summary.log state.json exit-info.json night-last-run.md; do
-    if [ -e "$LEDGER/$f" ] || git ls-files --error-unmatch "$LEDGER/$f" >/dev/null 2>&1; then files+=("$LEDGER/$f"); fi
+    # 추적 안 되는 무시 대상(러너 .gitignore `*.log` 의 run-summary.log 등)은 뺀다 — 넣으면 pathspec 불일치로 커밋 전체가 실패해 추적 중인 장부까지 안 남는다.
+    local p="$LEDGER/$f"
+    if git ls-files --error-unmatch "$p" >/dev/null 2>&1; then files+=("$p")
+    elif [ -e "$p" ] && ! git check-ignore -q "$p"; then files+=("$p"); fi
   done
   [ ${#files[@]} -gt 0 ] || { say "엔진 장부 파일 없음"; return; }
   git add -A -- "${files[@]}" 2>>"$GAPLOG"
