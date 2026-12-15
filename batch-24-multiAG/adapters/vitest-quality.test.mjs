@@ -91,6 +91,18 @@ test('affected selection maps each source through Vitest and deduplicates shared
   await assert.rejects(selectAffected(ctx, root, ['functions/index.ts'], { unsupportedSourcePrefixes: ['functions/'] }), /unsupported/);
 });
 
+test('a changed test module excluded from the unit scope is left to its own stage; an excluded source still has to map', async t => {
+  // 2026-12-16 BarosBid 1-12: tests/postbuild/** is excluded from unit (needs a real build) → «unmapped changed file» ×3.
+  const root = fixture(t);
+  const spec = { project: { name: 'unit' }, moduleId: join(root, 'tests/foo.test.js') };
+  const ctx = { config: { related: undefined }, async getRelevantTestSpecifications() { return this.config.related[0].endsWith('foo.js') ? [spec] : []; } };
+  const config = { unit: { include: ['tests/**/*.test.{ts,tsx}'], exclude: ['tests/postbuild/**'] } };
+  assert.deepEqual(await selectAffected(ctx, root, ['src/foo.js', 'tests/postbuild/authorization-surface.build.test.ts'], config), [spec]);
+  await assert.rejects(selectAffected(ctx, root, ['src/foo.js', 'tests/postbuild/authorization-surface.build.test.ts'], { unit: { include: ['tests/**'] } }), /unmapped changed file: tests\/postbuild/);
+  await assert.rejects(selectAffected(ctx, root, ['tests/postbuild/helper.ts'], config), /unmapped changed file: tests\/postbuild\/helper.ts/);
+  await assert.rejects(selectAffected(ctx, root, ['tests/postbuild/authorization-surface.build.test.ts'], config), /no changed JavaScript source or tests to map/);
+});
+
 test('a non-JavaScript executable (SQL migration) maps to the guard tests that name it, and stays unsupported when none does', async t => {
   // 2026-10-11 24-9: every migration story stopped at «unsupported executable coverage» although a guard test asserted the
   // migration's statements by path — the file was rejected before any test could run.

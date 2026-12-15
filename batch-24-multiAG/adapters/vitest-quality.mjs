@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, mkdirSync, realpathSync, rmSync, statSync, readdirSync } from 'node:fs';
-import { resolve, relative, isAbsolute, dirname, basename, join } from 'node:path';
+import { resolve, relative, isAbsolute, dirname, basename, join, posix } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -501,7 +501,13 @@ export async function referencingSpecs(ctx, file) {
 
 export async function selectAffected(ctx, root, changed, config) {
   const prefixes = config.unsupportedSourcePrefixes ?? [];
-  const relevant = changed.filter(file => CODE.test(file));
+  // A changed test module the project deliberately keeps out of the unit scope (`unit.exclude`, e.g. `tests/postbuild/**` that
+  // needs a real build) is not this scope's evidence — it runs in its own stage (qa `test:postbuild` / integration). Only test
+  // modules are dropped; an excluded *source* still has to map. 2026-12-16 BarosBid 1-12: a story that edited
+  // tests/postbuild/authorization-surface.build.test.ts hit «unmapped changed file» three repairs in a row.
+  const unitExclude = config.unit?.exclude ?? [];
+  const outOfScopeTest = file => TEST.test(file) && unitExclude.some(pattern => posix.matchesGlob(file, pattern));
+  const relevant = changed.filter(file => CODE.test(file) && !outOfScopeTest(file));
   // A non-JavaScript executable (SQL migration, migration script) has no JavaScript coverage: the engine's changedCoverage
   // already leaves it out and its own gates (security/authorization) verify it. Here it selects the project's guard tests
   // that name it — the same mapping the landing path applies (affectedModules → referencingTests). A file no test names
