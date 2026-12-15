@@ -67,7 +67,7 @@ export function statusMap(sprintText) {
 
 /** 러너가 아직 손대지 않은 일감 수(backlog · ready-for-dev · 편성 제외 표시 없는 것). */
 export function queuedCount(sprintText) {
-  return parseSprint(String(sprintText ?? '')).filter((r) => (r.status === 'backlog' || r.status === 'ready-for-dev') && !r.optOut).length
+  return parseSprint(String(sprintText ?? '')).filter((r) => (r.status === 'backlog' || r.status === 'ready-for-dev') && !r.optOut && !r.gates?.human?.length).length
 }
 
 /** 회고 대기: `epic-N: done` 인데 `epic-N-retrospective` 가 done 이 아닌 에픽. */
@@ -100,7 +100,7 @@ export function humanHeldStories(sprintText) {
   const out = []
   for (const l of String(sprintText ?? '').split('\n')) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review)\s+#(.*)$/.exec(l)
-    if (m && /👤|결정 대기|이연|승인 대기|사람 게이트|사람 몫/.test(m[3])) out.push({ key: m[1], why: m[3].replace(/[*`]/g, '').trim().slice(0, 160) })
+    if (m && /👤|결정 대기|이연|승인 대기|사람 게이트|사람 몫|⏸\s*사람\(/.test(m[3])) out.push({ key: m[1], why: m[3].replace(/[*`]/g, '').trim().slice(0, 160) })
   }
   return out
 }
@@ -161,7 +161,7 @@ export function humanTable(human = [], gates = [], pending = []) {
   const fromInbox = pending.map((p) => ({ item: { head: p.why, story: p.key === '(프로젝트 전체)' ? null : shortOf(p.key) }, verdict: { ask: true, category: 'product-intent', why: '결정 창구에 답이 아직 없다' } }))
   human = [...human, ...fromInbox]
   const qs = human.map((h, i) => buildQuestion({ ...HUMAN_SUBJECT(h.item), story: h.item.story, situation: h.item.head }, h.verdict.category ? h.verdict : { ...h.verdict, category: 'product-intent' }, { index: i + 1 }))
-  const gateRows = gates.map((g) => `- 👤 ${g.key ?? g.title ?? '?'} — ${g.why ?? g.reason ?? ''}`)
+  const gateRows = gates.map((g) => `- 👤 ${g.key ?? g.title ?? '?'} — ${g.why ?? g.reason ?? g.text ?? ''}`)
   return { questions: qs, markdown: [...qs.slice(0, 10).map(renderQuestion), ...(gateRows.length ? ['### 러너가 이미 사람 몫으로 멈춘 것', '', ...gateRows, ''] : [])].join('\n') }
 }
 

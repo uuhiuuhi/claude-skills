@@ -33,7 +33,7 @@ import {
 } from './story-ledger.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
-import { buildDag, parseDependsOn, validatePlan } from './plan-dag.mjs'
+import { buildDag, parseDependsOn, shortKey as shortOf, validatePlan } from './plan-dag.mjs'
 // 짝짓기 단계에서 확장 충돌 판정(테스트 환경·마이그레이션·계약·공유 설정)을 **미리** 본다 — 검증기가 나중에 걸면
 // 걸린 스토리가 이번 라운드에서 통째로 빠진다(2026-09-04 실측: 자율 편성 53건 중 3건이 「배치 병렬 불가」로 탈락).
 import { parallelHazardsExtended } from './conflicts.mjs'
@@ -173,14 +173,18 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   const rows = allRows.filter((r) => r.status !== 'done')
   // full: 에픽 순서는 우선순위일 뿐 — 적힌 에픽 뒤에 나머지 에픽을 번호순으로 잇는다(epicScope 'listed' 면 종전처럼 자른다).
   const allEpics = [...new Set(allRows.map((r) => r.epic))].sort((a, b) => a - b)
-  const EPIC_ORDER_EFF = AUTO && autoCfg.epicScope !== 'listed' ? [...EPIC_ORDER, ...allEpics.filter((e) => !EPIC_ORDER.includes(e))] : EPIC_ORDER
+  // epicScope 'listed-next'(2026-12-15): 적힌 에픽만 보다가, 그 에픽에 사람 몫(①이 사람 몫에 막힌 것 포함)만 남으면 다음 에픽으로 넘어간다.
+  const LISTED = autoCfg.epicScope === 'listed' || autoCfg.epicScope === 'listed-next'
+  let EPIC_ORDER_EFF = AUTO && !LISTED ? [...EPIC_ORDER, ...allEpics.filter((e) => !EPIC_ORDER.includes(e))] : EPIC_ORDER
   // full: 선행이 review(코드 실재)면 후속을 허용한다 — done 만 기다리면 3주 표류(2-1) 뒤의 후속이 영영 막힌다.
   const depSatisfiedKeys = AUTO ? allRows.filter((r) => r.status === 'done' || r.status === 'review').map((r) => r.key) : doneKeys
   // 스토리 md 의 선행 표기(「선행: 2.1」 · 「depends-on: 11-3」) — DAG 간선 재료.
   // 줄머리 라벨만 인정한다(본문에 스친 「선행」을 의존으로 읽으면 멀쩡한 스토리가 통째로 빠진다).
   const depsOf = new Map()
   const excluded = []
-  const exclude = (key, why) => excluded.push({ key, why })
+  // cls = 0건 이유 분류(2026-12-15): 1 = ① 선행 대기 · 2 = ② 단계 B 사람 몫 · 3 = ③ 사람 몫 · 'scope' = 에픽 범위 밖 · 'other' = 상한·계획 검증 등
+  //       (cls 를 안 적은 제외는 사람 판단·결정 대기 계열이라 ③ 으로 센다)
+  const exclude = (key, why, cls, extra) => excluded.push({ key, why, ...(cls ? { cls } : {}), ...(extra ?? {}) })
   // 규칙 9 v2: 상한 대상이 「편성 횟수」가 아니라 **「무진전 편성의 연속 횟수」**다.
   // 「평생 N회」는 24h 무정지에서 폭주 상한이 아니라 그 스토리의 사형 선고였다 — 정상적으로
   // 전진하는 스토리(신규→회수→마감 재검수)도 몇 라운드면 소진돼 무인 done 경로가 봉쇄됐다.
@@ -208,13 +212,16 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     '무진전 편성 ' + streakLimit(kind) + '회 연속 소진 — 반복 편성은 사람 판단(규칙 9 v2 · 진전 시 자동 리셋)'
   const CHAIN_WHY = () =>
     '무머지 체인 ' + chainAgeDays + '일 — 신규 착수 보류(사람 머지 후 재개 · 회수·재검수는 계속)'
-  for (const r of rows) if (!EPIC_ORDER_EFF.includes(r.epic)) exclude(r.key, '에픽 ' + r.epic + ' 은 목표 범위 밖(규칙 1 — epicOrder)')
 
   // ── 자율운전(full) 판정 ──
   // 사람 몫으로 남는 것은 ① 스토리가 스스로 남긴 「사람 질문 대기」 표식(BLOCKED-ON-HUMAN) ② 사람 게이트 Task 만 남은 스토리
   // ③ 자율 한계(무진전 + replan 소진) ④ epics 이연 확정 ⑤ 선행 미완(후속을 미루고 선행을 먼저) 뿐이다.
   // 결정·회수 라운드 개방·재투입 금지·무진전은 전부 replan(시니어 재계획) 단계가 흡수한다.
-  const gateOut = (key, type, why) => { exclude(key, why); humanGates.push({ key, type, text: why }); return null }
+  const stageBKeys = new Set(allRows.filter((r) => r.gates?.stageB?.length).map((r) => r.key))
+  const gateOut = (key, type, why, cls) => {
+    const c = cls ?? (type === 'gate' && stageBKeys.has(key) ? 2 : 3) // ② 표식 스토리에 사람 게이트만 남음 = 단계 B 대기
+    exclude(key, why, c); humanGates.push({ key, type, cls: c, text: why }); return null
+  }
   const replansOf = (key) => (unproductiveStreak(key) === 0 ? 0 : Number(state.replans[key] ?? 0))
   const mockupPlan = (section, key) => {
     if (autoCfg.mockups === 'approved-only') { const g = mockupGateOk(section, key, verdicts, gateCfg); return g.ok ? { stage: false } : { block: g.why + '(규칙 6)' } }
@@ -297,8 +304,20 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     return { ...r, kind, files: s.files, stages, force: kind !== 'new', notes, ...(replanHint ? { replanHint } : {}) }
   }
 
+  // 사람 게이트 3분류(2026-12-15): ③ 제외 + human-gates · ① 선행이 끝날 때까지만 제외(사람 불필요) · ② 단계 A 만 편성 + 단계 B human-gates
+  const satisfiedShort = new Set(depSatisfiedKeys.map(shortOf))
   const judge = (r) => {
-    if (r.optOut) return exclude(r.key, 'sprint-status ⏸ 러너 편성 제외 주석 — 대화형 창 전담'), null
+    const g = r.gates
+    if (r.optOut && !g?.human?.length) return gateOut(r.key, 'gate', 'sprint-status ⏸ 러너 편성 제외 주석 — 대화형 창 전담', 3)
+    if (g?.human?.length) return gateOut(r.key, 'gate', '③ 사람 몫 — ' + g.human.join(' · ') + ' (표식은 지휘 창만 푼다)', 3)
+    const waitOn = (g?.deps ?? []).filter((k) => !satisfiedShort.has(k))
+    if (waitOn.length) return exclude(r.key, '① 선행 대기: ' + waitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn }), null
+    const got = judgeCore(r)
+    if (!got || !g?.stageB?.length) return got
+    humanGates.push({ key: r.key, type: 'gate', cls: 2, text: '② 단계 B 사람 몫: ' + g.stageB.join(' · ') })
+    return { ...got, notes: [...(got.notes ?? []), '② 단계 A 만 — 단계 B(' + g.stageB.join(' · ') + ')는 사람 몫'] }
+  }
+  const judgeCore = (r) => {
     const section = epicSection(epicsText, r.key)
     if (/⏸|이연 확정/.test(section)) return exclude(r.key, 'epics 이연 확정 문언(⏸) — 편성 제외(규칙 1)'), null
     const text = readIf(join(ART, r.key + '.md'))
@@ -354,7 +373,17 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   let currentEpic = null
   if (AUTO) {
     // full: 에픽 순서는 우선순위일 뿐 댐이 아니다 — 유효 순서의 모든 에픽을 훑어 후보를 전부 모은다(진행 에픽 개념 없음).
-    for (const epic of EPIC_ORDER_EFF) for (const r of rows.filter((x) => x.epic === epic)) { const got = judge(r); if (got) candidates.push(got) }
+    const scan = (epic) => { for (const r of rows.filter((x) => x.epic === epic)) { const got = judge(r); if (got) candidates.push(got) } }
+    for (const epic of EPIC_ORDER_EFF) scan(epic)
+    if (autoCfg.epicScope === 'listed-next') {
+      const rest = allEpics.filter((e) => !EPIC_ORDER_EFF.includes(e) && rows.some((r) => r.epic === e))
+      while (candidates.length === 0 && rest.length && onlyHumanLeft()) {
+        const e = rest.shift()
+        EPIC_ORDER_EFF = [...EPIC_ORDER_EFF, e]
+        gateNotes.push('에픽 ' + e + ' 로 넘어감 — 앞 에픽은 사람 몫만 남음(epicScope listed-next)')
+        scan(e)
+      }
+    }
   } else {
     for (const epic of EPIC_ORDER) {
       const epicRows = rows.filter((r) => r.epic === epic)
@@ -383,6 +412,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     }
   }
 
+  for (const r of rows) if (!EPIC_ORDER_EFF.includes(r.epic)) exclude(r.key, '에픽 ' + r.epic + ' 은 목표 범위 밖(규칙 1 — epicOrder)', 'scope')
+
   // 규칙 7: 하루 상한
   const capText = Number.isFinite(cap) ? cap + (capBonus > 0 ? '(기본 ' + capBase + ' + 연장 ' + capBonus + ')' : '') : '제한 없음'
   // 규칙 7(P0-b): 재편성(오늘 이미 편성된 스토리)은 **무과금**이라 잘라내지 않는다 —
@@ -395,7 +426,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       capped.push(c)
       if (!isReplan) newUnique++
     } else {
-      exclude(c.key, '하루 상한 ' + capText + ' 도달(오늘 고유 스토리 ' + uniqueUsed + ' — 규칙 7 · 재편성은 무과금 · /extend 로 연장 가능)')
+      exclude(c.key, '하루 상한 ' + capText + ' 도달(오늘 고유 스토리 ' + uniqueUsed + ' — 규칙 7 · 재편성은 무과금 · /extend 로 연장 가능)', 'other')
     }
   }
 
@@ -515,7 +546,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     for (let i = batches.length - 1; i >= 0; i--) {
       const keep = batches[i].filter((c) => !bad.has(c.key))
       if (keep.length === batches[i].length) continue
-      for (const c of batches[i]) if (bad.has(c.key)) exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key))
+      for (const c of batches[i]) if (bad.has(c.key)) exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key), 'other')
       if (keep.length > 0) batches[i] = keep
       else batches.splice(i, 1)
     }
@@ -526,6 +557,10 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     key: c.key,
     why: (KIND_LABEL[c.kind] ?? KIND_LABEL.new)(c) + ((c.notes ?? []).length ? ' · ' + c.notes.join(' · ') : '') + (AUTO ? ' · ' + (c.stages ?? []).join('→') : ''),
   }))
+
+  // 무정지 원칙(2026-12-15): 편성 0건인데 done 아닌 스토리가 남으면 0건 이유를 ①②③ 별 건수로 남긴다 —
+  // 「사람 대기 정지」는 사람 몫(③ · ② 단계 B · 사람 몫에 막힌 ①)만 남았을 때뿐이다.
+  const zero = picked.length === 0 && rows.length > 0 ? zeroReason() : null
 
   const queue = {
     planned: 'auto',
@@ -550,9 +585,37 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     validation,
     // cap = 실효 상한(기본 + /extend 연장) · capBonus = 연장분 · chainAgeDays = 미머지 체인 나이
     // notes = 스토리별이 아닌 편성 전체의 단서(예: 목업 게이트 미구성)
-    _편성: { date: today, mode: AUTO ? 'full' : 'guarded', picked, excluded, humanGates, notes: gateNotes, cap: Number.isFinite(cap) ? cap : null, capBonus, chainAgeDays, alreadyPlannedToday: day.planned.length },
+    _편성: { date: today, mode: AUTO ? 'full' : 'guarded', picked, excluded, humanGates, ...(zero ? { zero } : {}), notes: gateNotes, cap: Number.isFinite(cap) ? cap : null, capBonus, chainAgeDays, alreadyPlannedToday: day.planned.length },
   }
   return { queue, state, statePath, day }
+
+  // ── 0건 이유 도우미(function 선언 = 위에서 먼저 불러도 된다) ──
+  function blockedByHuman(e, seen = new Set()) {
+    if (!e || seen.has(e.key)) return false
+    seen.add(e.key)
+    if (e.cls === 'scope' || e.cls === 'other') return false
+    if (e.cls !== 1) return true
+    const fullOf = new Map(allRows.map((r) => [shortOf(r.key), r.key]))
+    return (e.waitOn ?? []).every((k) => blockedByHuman(excluded.find((x) => x.key === fullOf.get(k)), seen))
+  }
+  function onlyHumanLeft() {
+    return excluded.every((e) => e.cls !== 'other' && e.cls !== 'scope' && (e.cls !== 1 || blockedByHuman(e)))
+  }
+  function zeroReason() {
+    const n = { dep: 0, depHuman: 0, stageB: 0, human: 0, scope: 0, other: 0 }
+    for (const e of excluded) {
+      if (e.cls === 1) blockedByHuman(e) ? n.depHuman++ : n.dep++
+      else if (e.cls === 2) n.stageB++
+      else if (e.cls === 'scope') n.scope++
+      else if (e.cls === 'other') n.other++
+      else n.human++
+    }
+    const humanStop = n.dep === 0 && n.other === 0
+    const line = '편성 0건 이유 — ①선행 ' + (n.dep + n.depHuman) + (n.depHuman ? '(사람 몫에 막힘 ' + n.depHuman + ')' : '') + ' · ②단계B ' + n.stageB + ' · ③사람 ' + n.human +
+      (n.scope ? ' · 에픽 범위 밖 ' + n.scope : '') + (n.other ? ' · 그 밖(상한·계획 검증) ' + n.other : '') +
+      (humanStop ? ' → 사람 대기 정지' + (n.scope ? '(범위 밖 에픽은 epicScope 로 연다)' : '') : ' → 사람 불필요 일이 남음 — 위 사유 확인')
+    return { ...n, humanStop, line }
+  }
 }
 
 // ── CLI ──
@@ -580,6 +643,7 @@ if (isMain) {
   for (const p of queue._편성.picked) console.log('  V ' + p.key + ' — ' + p.why)
   for (const e of queue._편성.excluded) console.log('  X ' + e.key + ' — ' + e.why)
   for (const g of info.humanGates ?? []) console.log('  ? ' + g.key + ' [' + g.type + '] ' + g.text)
+  if (info.zero) console.log('  0 ' + info.zero.line)
   if (!dry && out) {
     writeFileSync(resolve(out), JSON.stringify(queue, null, 2) + '\n', 'utf8')
     if (!argv.includes('--no-ledger')) {

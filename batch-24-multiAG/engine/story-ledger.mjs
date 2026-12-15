@@ -114,6 +114,36 @@ export function countReviewRounds(text) {
 /** 종전 이름(호환) — 같은 결과(codex* 필드 포함). */
 export const countCodexReviews = countReviewRounds
 
+/** 사람 게이트 3분류 표식(sprint-status 값 줄 주석 · 2026-12-15 BarosBid 편성 0건 실사고) —
+ *  ① `⏸선행(1.3·2.1~2.4)` = 앞 스토리가 끝나면 자동 편성(사람 불필요)
+ *  ② `⏸단계B(원 9 켜기·비밀 등록)` = 단계 A 만 편성 · 단계 B 는 human-gates 사람 몫
+ *  ③ `⏸사람(대표 결정)` = 편성 제외 + human-gates. 옛 「⏸ 러너 편성 제외」 도 ③(optOut 필드로 따로 붙는다).
+ *  괄호가 바로 붙은 세 낱말만 표식이다 — 「⏸ 착수 승인 대기(…)」 같은 자유 문장은 종전대로 편성에 영향 없음.
+ *  선행 괄호에서 스토리 번호를 하나도 못 읽으면 안전하게 ③ 으로 본다(오타로 승인 전 스토리가 풀리지 않게). */
+export function parseGateMarks(comment) {
+  const c = String(comment ?? '')
+  const grab = (word) => [...c.matchAll(new RegExp('⏸\\s*' + word + '\\(([^)]*)\\)', 'g'))].map((m) => m[1].trim())
+  const depBodies = grab('선행')
+  const deps = [...new Set(depBodies.flatMap(expandShortKeys))]
+  const stageB = grab('단계\\s*B')
+  const human = grab('사람')
+  for (const b of depBodies) if (expandShortKeys(b).length === 0) human.push('선행 표식 해석 불가: ' + b)
+  return { deps, stageB, human }
+}
+/** 「1.3·2.1~2.4」 → ['1-3','2-1','2-2','2-3','2-4'] (점·대시 모두 · 같은 에픽 범위만 펼친다) */
+export function expandShortKeys(body) {
+  const out = []
+  for (const tok of String(body ?? '').split(/[·,\s/]+/).filter(Boolean)) {
+    const m = /^(\d+)[.-](\d+)(?:~(?:(\d+)[.-])?(\d+))?$/.exec(tok)
+    if (!m) continue
+    const [, e, a, e2, b] = m
+    if (b == null) out.push(e + '-' + a)
+    else if (e2 != null && e2 !== e) out.push(e + '-' + a, e2 + '-' + b)
+    else for (let i = Number(a); i <= Number(b) && i - Number(a) < 100; i++) out.push(e + '-' + i)
+  }
+  return out
+}
+
 /** sprint-status.yaml → [{key, status, epic}] (스토리 키 행만 — 주석·벌크 무시) */
 export function parseSprint(text) {
   // Concurrent story updates can leave duplicate YAML keys. Treat the last row
@@ -123,7 +153,12 @@ export function parseSprint(text) {
   for (const line of text.split('\n')) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b/.exec(line)
     // 값 줄 주석의 「⏸ 러너 편성 제외」 = 대화형 창 전담(2026-11-12 1-180 실사고) — 편성기가 뺀다(있을 때만 필드를 붙인다)
-    if (m) rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}) })
+    if (!m) continue
+    // 3분류 표식(①②③)이 있을 때만 gates 필드를 붙인다(옛 표식만 있는 줄은 종전 모양 그대로)
+    const hash = line.indexOf('#')
+    const g = hash >= 0 ? parseGateMarks(line.slice(hash)) : null
+    rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
+      ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}) })
   }
   return [...rows.values()]
 }
