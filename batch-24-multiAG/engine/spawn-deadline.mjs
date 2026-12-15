@@ -21,7 +21,7 @@
 //     (spawnSync 와 같은 조합이다 — 그래서 분류기가 「error + signal」을 timeout 으로 오독하면
 //      ENOBUFS 가 `runner-timeout` 으로 둔갑한다. 분류 순서는 orchestrate.mjs 가 문다.)
 
-import { spawn as nodeSpawn } from 'node:child_process'
+import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 /** win32 재귀 스윕에 넣어도 되는 표식인지 — 셸/PS 로 재해석될 문자는 애초에 거부한다. */
@@ -79,6 +79,45 @@ export function windowsSweepScript(pid, sinceMs = 0, token = '') {
     'Stop-Process -Id $root -Force -ErrorAction SilentlyContinue',
     '',
   ].join('\n')
+}
+
+/**
+ * win32 **고아 따라읽기(tail -f/-F) 정리** 스크립트 (2026-12-16 Baroos 러너 06:05 슬롯 건너뜀 실사고).
+ *
+ * 작업자(claude -p)가 Bash 로 `tail -n +1 -f <qa 로그>` 를 띄우고 끝나면, tail 의 부모(claude node)는
+ * 죽고 tail 만 고아로 영원히 남는다. 그 고아가 예약작업 래퍼(Start-Process -Wait = 자손까지 기다림)를
+ * 붙잡아 다음 슬롯이 「이미 실행 중」으로 거절됐다. 정상 종료 뒤엔 killTree 가 불리지 않으므로 따로 쓴다.
+ *
+ * 대상(전부 만족할 때만): 이름 `tail.exe` · 부모 PID 가 살아 있지 않음(고아) · `sinceMs` 이후 생성 ·
+ * 명령줄에 따라읽기 표식(`-f`·`-F`·`--follow`). 부모가 살아 있는 tail(다른 작업자·대화 창의 감시)은 건드리지 않는다.
+ */
+export function windowsOrphanFollowerScript(sinceMs = 0) {
+  const n = Number(sinceMs)
+  const since = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+  return [
+    "$ErrorActionPreference='SilentlyContinue'",
+    `$since=[DateTimeOffset]::FromUnixTimeMilliseconds([long]${since}).UtcDateTime`,
+    '$all=@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CreationDate,CommandLine)',
+    '$alive=@{}; foreach($p in $all){ $alive[[int]$p.ProcessId]=$true }',
+    'foreach($p in $all){',
+    "  if($p.Name -ne 'tail.exe'){ continue }",
+    '  if($alive.ContainsKey([int]$p.ParentProcessId)){ continue }',
+    '  if($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -lt $since){ continue }',
+    "  if(\"$($p.CommandLine)\" -notmatch '(^|\\s)(-[fF]|--follow\\S*)(\\s|$)'){ continue }",
+    '  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue',
+    '}',
+    '',
+  ].join('\n')
+}
+
+/** 위 스크립트를 **동기**로 돌린다(작업자가 끝난 직후 1회 · 최대 30초). win32 가 아니면 아무것도 안 한다. */
+export function sweepOrphanFollowers({ sinceMs = 0, platform = process.platform, spawnSync = nodeSpawnSync, env = process.env } = {}) {
+  if (platform !== 'win32') return false
+  try {
+    const b64 = Buffer.from(windowsOrphanFollowerScript(sinceMs), 'utf16le').toString('base64')
+    spawnSync(powershellBin(env), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', b64], { windowsHide: true, stdio: 'ignore', timeout: 30_000 })
+    return true
+  } catch { return false }
 }
 
 /**

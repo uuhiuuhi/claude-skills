@@ -10,6 +10,7 @@
 import { spawnSync } from 'node:child_process'
 import { assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
 import { CLAUDE_EFFORTS } from '../model-policy.mjs'
+import { sweepOrphanFollowers } from '../../spawn-deadline.mjs'
 
 export const CLAUDE_PERM_MODE = 'acceptEdits'
 
@@ -30,9 +31,13 @@ export function buildClaudeCommand({ bin = 'claude', model = '', permMode = CLAU
 /** 실행 — stdin 프롬프트 · 타임아웃 · stdout/stderr 수집. 반환 형태는 codex 어댑터와 동일 계약.
  *  `cmd` 에 buildClaudeCommand 의 반환값을 통째로 넘겨도 되고, file/argv 를 직접 줘도 된다.
  *  `env` 를 주면 그대로 자식에 전달한다 — git-guard 의 shim PATH 를 여기로 배선한다. */
-export function runClaudeWorker({ cmd = null, file = null, argv = null, prompt, timeoutMs, env = undefined, spawn = spawnSync }) {
+export function runClaudeWorker({ cmd = null, file = null, argv = null, prompt, timeoutMs, env = undefined, spawn = spawnSync, sweep = null }) {
   const f = file ?? cmd?.file
   const a = argv ?? cmd?.argv ?? []
+  const startedAt = Date.now()
+  // 2026-12-16 — 작업자가 남긴 고아 `tail -f` 를 끝난 직후 정리한다(슬롯 래퍼를 붙잡아 다음 슬롯 거절 실사고).
+  // 주입 spawn(시험)이면 기본은 건너뛴다 — 시험이 실제 컴퓨터의 프로세스를 훑지 않게.
+  const sweeper = sweep ?? (spawn === spawnSync ? () => sweepOrphanFollowers({ sinceMs: startedAt - 1000 }) : () => {})
   const res = spawnSafe(f, a, {
     input: prompt,
     encoding: 'utf8',
@@ -40,6 +45,7 @@ export function runClaudeWorker({ cmd = null, file = null, argv = null, prompt, 
     timeout: timeoutMs,
     ...(env ? { env } : {}),
   }, spawn)
+  try { sweeper() } catch { /* 정리 실패는 작업 결과를 바꾸지 않는다 */ }
   return {
     provider: 'claude',
     events: parseClaudeTrace(res.stdout || ''),

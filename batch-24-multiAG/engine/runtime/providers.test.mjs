@@ -378,6 +378,14 @@ describe('[claude] 어댑터 — 인자 계약은 종전 그대로 · 우회 플
     assert.deepEqual(buildClaudeCommand({}).argv, ['-p', '--permission-mode', 'acceptEdits'])
     assert.ok(!buildClaudeCommand({ model: 'x' }).argv.join(' ').includes('bypass'))
   })
+  it('runClaudeWorker 는 작업자가 끝난 뒤 고아 정리를 한 번 부르고, 주입 spawn 이면 기본 정리는 건너뛴다 (2026-12-16)', () => {
+    let swept = 0
+    const spawn = () => ({ status: 0, stdout: 'ok', stderr: '' })
+    runClaudeWorker({ cmd: buildClaudeCommand({}), prompt: 'P', timeoutMs: 1, spawn, sweep: () => { swept++ } })
+    assert.equal(swept, 1)
+    const r = runClaudeWorker({ cmd: buildClaudeCommand({}), prompt: 'P', timeoutMs: 1, spawn, sweep: () => { throw new Error('x') } })
+    assert.equal(r.code, 0) // 정리 실패는 결과를 바꾸지 않는다
+  })
   it('runClaudeWorker 는 shell:false 로 file+argv 를 넘기고 ETIMEDOUT 을 timedOut 으로 매핑', () => {
     let seen = null
     const spawn = (file, argv, opts) => { seen = { file, argv, opts }; return { status: null, stdout: 'partial', stderr: '', error: { code: 'ETIMEDOUT' } } }

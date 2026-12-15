@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnWithDeadline, killTree, windowsSweepScript } from './spawn-deadline.mjs'
+import { spawnWithDeadline, killTree, windowsSweepScript, windowsOrphanFollowerScript, sweepOrphanFollowers } from './spawn-deadline.mjs'
 
 const temps = []
 after(() => { for (const t of temps) { try { rmSync(t, { recursive: true, force: true }) } catch { /* 잠긴 파일은 OS 가 정리 */ } } })
@@ -204,5 +204,30 @@ describe('killTree — 플랫폼별 종료 경로를 골라 쓴다', () => {
     const dirty = windowsSweepScript(10, 0, "x'; Stop-Process -Id 4 #")
     assert.ok(!dirty.includes('Stop-Process -Id 4 #'), '표식이 스크립트로 주입됐다')
     assert.match(dirty, /'' -ne ''/, '위험한 표식은 빈 값으로 접혀야 한다')
+  })
+})
+
+describe('고아 따라읽기 정리 (2026-12-16 슬롯 래퍼 붙잡힘 실사고)', () => {
+  it('스크립트는 tail.exe · 부모 죽음 · 시작 이후 생성 · -f/-F 표식만 끈다', () => {
+    const sc = windowsOrphanFollowerScript(1765000000000)
+    assert.match(sc, /FromUnixTimeMilliseconds\(\[long\]1765000000000\)/)
+    assert.match(sc, /\$p\.Name -ne 'tail\.exe'/)
+    assert.match(sc, /\$alive\.ContainsKey\(\[int\]\$p\.ParentProcessId\)\)\{ continue \}/)
+    assert.match(sc, /-lt \$since/)
+    assert.match(sc, /-\[fF\]\|--follow/)
+    assert.match(windowsOrphanFollowerScript('x'), /\[long\]0\)/) // 이상한 값 = 0(전부 시간 조건 통과 · 나머지 조건은 그대로)
+  })
+  it('win32 에서만 PowerShell -EncodedCommand 로 동기 실행한다', () => {
+    const calls = []
+    const fake = (bin, args, opts) => { calls.push({ bin, args, opts }); return { status: 0 } }
+    assert.equal(sweepOrphanFollowers({ sinceMs: 1, platform: 'linux', spawnSync: fake }), false)
+    assert.equal(calls.length, 0)
+    assert.equal(sweepOrphanFollowers({ sinceMs: 1, platform: 'win32', spawnSync: fake, env: { SystemRoot: 'C:\\WINDOWS' } }), true)
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].bin, /powershell\.exe$/)
+    assert.ok(calls[0].args.includes('-EncodedCommand'))
+    const decoded = Buffer.from(calls[0].args.at(-1), 'base64').toString('utf16le')
+    assert.equal(decoded, windowsOrphanFollowerScript(1))
+    assert.equal(calls[0].opts.timeout, 30_000)
   })
 })
