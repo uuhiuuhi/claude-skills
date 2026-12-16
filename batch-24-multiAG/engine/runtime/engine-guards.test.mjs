@@ -112,6 +112,8 @@ describe('[engine-guards] v3 다중 프로바이더 규율', () => {
     // 2026-12-16 BarosBid 2-15: 실행 전 조회 실패 remote 는 비교에서 뺀다(전 목록이 비어 옛 갈래 전부가 「워커가 올린 새 ref」로 잡혔다)
     assert.ok(has('else parts.push(`${n} !unreachable`);'), '조회 실패 표식')
     assert.ok(has('if (unjudged(k)) continue;'), '실행 전 실패 remote 건너뛰기')
+    // 2026-12-16 BarosBid 2-5: 리뷰 단계의 done 전환 세 곳 모두 Tasks 절 미완 체크칸(기계·사람 게이트)이 남으면 막는다
+    assert.ok(has('} else if (newStatus === "done" && tasksLeft > 0) {') && has('const doneNow = openNow === 0 && tasksLeftTail === 0;') && has("=== 0 && openTaskCount(mdTail) === 0) {"), 'done 전환 미완 체크칸 가드')
     assert.ok(has('guard?.cleanup();'), 'finally 에서 shim 정리')
   })
   it('무인 커밋 자리 제한(#4) — detached 또는 auto/* 에서만 · 커밋 시점에도 재확인', () => {

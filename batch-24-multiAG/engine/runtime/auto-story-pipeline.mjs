@@ -85,7 +85,7 @@ import { buildCodexCommand, runCodexWorker, classifyCodexFailure, codexFailureTe
 import { createGitGuard, findCredentialRemotes, stripRemoteCredentials, localGitFingerprintFor, isGuardBlocked } from "./providers/git-guard.mjs";
 import { assertSafeModel, assertSafePath, normalizeCommand, spawnSafe } from "./providers/spawn-safe.mjs";
 import { safeGitPush } from "./push-guard.mjs";
-import { newTestsFromDiff, strengthenCompletion, renderCompletionNotes, reviewPendingOnly, recoveryPendingOnly } from "./completion-rules.mjs";
+import { newTestsFromDiff, strengthenCompletion, renderCompletionNotes, reviewPendingOnly, recoveryPendingOnly, openTaskCount } from "./completion-rules.mjs";
 import { StageRouter, preferredDevProvider } from './stage-router.mjs';
 import { readUsageSnapshot, reclassifySpend } from './usage-probe.mjs';
 import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor, effortEvidence, planLimitKind, limitResetAt } from './model-policy.mjs';
@@ -1088,10 +1088,14 @@ function applyCodexReview(story, res, w) {
   // (F30) 이번 라운드 0건이어도 **이전 라운드의 열린 Patch/Decision** 이 남아 있으면 done 이 아니다
   let newStatus = r.newStatus;
   const openLeft = countOpenFindings(next, "Patch") + countOpenFindings(next, "Decision");
+  const tasksLeft = openTaskCount(next); // (2026-12-16) Tasks 절 미완 체크칸(기계·단계 B 사람 게이트) — 남으면 done 아님(review 유지)
   if (newStatus === "done" && openLeft > 0) {
     newStatus = "in-progress";
     note(`[${story}][CODEX][REVIEW] 이번 라운드 0건 — 그러나 이전 라운드 열린 findings ${openLeft}건 잔존 ⇒ in-progress 유지(done 아님)`);
-  } else if (newStatus !== "done" && openLeft === 0 && tail.applied) {
+  } else if (newStatus === "done" && tasksLeft > 0) {
+    newStatus = "review";
+    note(`[${story}][CODEX][REVIEW] 리뷰는 통과 — 그러나 Tasks 절 미완 체크칸 ${tasksLeft}건(기계 Task·사람 게이트) ⇒ review 유지(done 아님)`);
+  } else if (newStatus !== "done" && openLeft === 0 && tasksLeft === 0 && tail.applied) {
     newStatus = "done";
     note(`[${story}][CODEX][REVIEW] 꼬리 이월 뒤 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)`);
   }
@@ -1422,15 +1426,17 @@ function runClaude(stage, story, variant = null) {
         tailApplied = true;
         let nextTail = tail.text;
         const openNow = countOpenFindings(nextTail, 'Patch') + countOpenFindings(nextTail, 'Decision');
-        if (openNow === 0) nextTail = setStoryStatus(nextTail, 'done').text;
+        const tasksLeftTail = openTaskCount(nextTail); // (2026-12-16) 미완 체크칸이 남으면 done 아님
+        const doneNow = openNow === 0 && tasksLeftTail === 0;
+        if (doneNow) nextTail = setStoryStatus(nextTail, 'done').text;
         // 쓰기 순서 = 이월 원장 → 스토리 → sprint — 원장 기록이 실패하면 지적은 열린 채 남아야 한다(Codex 2차 H2)
         writeFileSync(deferredWorkFile, appendDeferredWork(deferredWorkBase(), `Deferred from: review-tail policy of ${basename(sfTail, '.md')} (${today()} · ${reviewRoundOf(mdTail)}차 · bmad-code-review)`, tail.deferred));
         writeFileSync(sfTail, nextTail);
-        if (openNow === 0 && existsSync(sprintStatusFile)) { const s = setSprintStatus(readFileSync(sprintStatusFile, 'utf8'), basename(sfTail, '.md'), 'done', today()); if (s.changed) writeFileSync(sprintStatusFile, s.text); }
-        note(`[${story}][CLAUDE][REVIEW] 리뷰 꼬리 정책 — ${tail.why}${openNow === 0 ? ' · 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)' : ` · 열린 findings ${openNow}건 잔존`}`);
+        if (doneNow && existsSync(sprintStatusFile)) { const s = setSprintStatus(readFileSync(sprintStatusFile, 'utf8'), basename(sfTail, '.md'), 'done', today()); if (s.changed) writeFileSync(sprintStatusFile, s.text); }
+        note(`[${story}][CLAUDE][REVIEW] 리뷰 꼬리 정책 — ${tail.why}${doneNow ? ' · 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)' : openNow ? ` · 열린 findings ${openNow}건 잔존` : ` · 미완 체크칸 ${tasksLeftTail}건 ⇒ done 아님`}`);
       }
     }
-    if (foreignClosed && !tailApplied && countOpenFindings(mdTail, 'Patch') + countOpenFindings(mdTail, 'Decision') === 0) {
+    if (foreignClosed && !tailApplied && countOpenFindings(mdTail, 'Patch') + countOpenFindings(mdTail, 'Decision') === 0 && openTaskCount(mdTail) === 0) {
       // 남은 지적이 전부 다른 스토리 소관이었다 — 꼬리 정책과 같은 자리(Status·sprint)를 done 으로 맞춘다(완주 게이트가 최종 판정)
       const st = setStoryStatus(mdTail, 'done');
       if (st.changed) writeFileSync(sfTail, st.text);

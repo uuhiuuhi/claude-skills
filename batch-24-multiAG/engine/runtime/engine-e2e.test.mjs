@@ -65,7 +65,7 @@ const devWork = (key) => {
   const files = [...md.matchAll(new RegExp('^- ' + BT + '([^' + BT + ']+)' + BT, 'gm'))].map((x) => x[1])
   for (const p of files) { mkdirSync(join(cwd, dirname(p)), { recursive: true }); writeFileSync(join(cwd, p), 'export const v = 1 // ' + key + '\n') }
   writeStoryTests(cwd, key, files);
-  md = md.replace('- [ ] T1', '- [x] T1').replace(/^Status:\s*\S+/m, 'Status: review') + '\n### Dev Agent Record\n- stub dev done\n'
+  md = md.replace(/^- \[ \] (T\d)/gm, '- [x] $1').replace(/^Status:\s*\S+/m, 'Status: review') + '\n### Dev Agent Record\n- stub dev done\n' // 열린 기계 Task 전부(replan 이 연 T2 포함 · 2026-12-16 미완 체크칸 done 금지)
   writeFileSync(f, md)
 }
 let m = /\/bmad-dev-story (\S+)/.exec(prompt)
@@ -474,7 +474,7 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     writeFileSync(join(fx.proj, 'src', 'b.ts'), 'export const b = 2\n') // 다른 활성 스토리(2-2-b) File List
     writeFileSync(join(fx.proj, 'src', 'c.ts'), 'export const c = 2\n') // 소유 불분명 — 남긴다
     const md = join(fx.art, '2-1-a.md')
-    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`))
+    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1')) // 구현 라운드 뒤 = 기계 Task 완료(마감 리뷰 편성 조건 · 2026-12-16)
     ok(git(fx.proj, ['add', '-A']), 'add')
     ok(git(fx.proj, ['commit', '-q', '-m', 'round 1 + 이웃 스토리 잔여물']), 'commit')
     return fx
@@ -523,7 +523,7 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     assert.equal(r.status, 0, r.out.slice(-2000))
     const md = readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
     assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[high\] \[다른 스토리 소관: src\/b\.ts\] 이웃 화면 정렬이 흔들린다.*~~ — ⏭️ 다른 스토리 소관: src\/b\.ts\(이관 · 소유 2-2-b · \d{4}-\d{2}-\d{2}\)$/m)
-    // 리뷰 적용 단계의 전이(이후 완주 게이트가 미완 Task 로 다시 내릴 수 있다 — 여기서는 리뷰 판정만 본다)
+    // 리뷰 적용 단계의 전이(기계 Task 완료 상태 · 미완 체크칸이 남으면 review 유지 — 2026-12-16)
     assert.match(r.log('run-summary.log'), /\[2-1-a\]\[CODEX\]\[REVIEW\] 기재 완료 — decision 0 · patch 0\(high 0\) .*→ status=done/)
     assert.match(r.log('run-summary.log'), /다른 스토리 소관 1건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관\(src\/b\.ts→2-2-b\)/)
     const dw = readFileSync(join(fx.art, 'deferred-work.md'), 'utf8')

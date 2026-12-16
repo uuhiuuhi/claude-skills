@@ -9,7 +9,7 @@ import { describe, it } from 'node:test'
 
 import { TASK_CRITERIA } from '../readiness.mjs'
 import {
-  reviewPendingOnly, recoveryPendingOnly,
+  reviewPendingOnly, recoveryPendingOnly, openTaskCount,
   COMPLETION_CRITERIA, FAIL, NOT_READY, NOT_VERIFIED, NV, PASS, READY,
   blockingIntegrity, bmadStateAgreesWithCode, classifyTestCase, completionNotesAudit, crossReviewResult,
   newTestsFromDiff, renderCompletionNotes, reviewEvidenceCount, strengthenCompletion, testKindsVerdict,
@@ -237,6 +237,32 @@ describe('completion-rules — T6 교차 검토 제공자', () => {
     const c = strengthenCompletion({ manifest: noRev, storyText: storyMd(), diff: DIFF_WITH_TEST })
     assert.equal(idOf(c, 'T6').result, NOT_VERIFIED)
     assert.notEqual(c.verdict, READY, '교차 검토를 확인 못 했는데 ready 가 나왔다')
+  })
+})
+
+// ── T7 미완 체크칸(2026-12-16 BarosBid 2-5) ─────────────────────────────────────
+describe('completion-rules — Tasks 절 미완 체크칸이 남으면 done 아님(기계 Task · 단계 B 사람 게이트)', () => {
+  const withTasks = (lines) => storyMd({ status: 'done' }).replace('## Acceptance Criteria', ['## Tasks / Subtasks', '', ...lines, '', '## Acceptance Criteria'].join('\n'))
+  it('미완 기계 Task 1건 — T7 FAIL · ready 아님 · 회수 대기(exit 8)로 분류', () => {
+    const text = withTasks(['- [x] Task 1 저장', '- [ ] Task 2 오류 문구'])
+    const r = bmadStateAgreesWithCode({ storyText: text, sprintStatus: 'done', manifest: manifest() })
+    assert.equal(r.ok, false)
+    assert.match(r.why, /미완 Task 1건/)
+    const c = strengthenCompletion({ manifest: manifest(), storyText: text, diff: DIFF_WITH_TEST, sprintStatus: 'done' })
+    assert.notEqual(c.verdict, READY)
+    assert.equal(recoveryPendingOnly(c.criteria.filter((x) => x.id === 'T7'), { stages: ['review'] }), true)
+  })
+  it('단계 B 사람 게이트 칸만 남음 — done 아님(리뷰 통과가 done 승격으로 번지지 않는다)', () => {
+    const text = withTasks(['- [x] Task 1 단계 A 구현', '- [ ] B1 👤 운영 계정으로 실측(사람 게이트)'])
+    const r = bmadStateAgreesWithCode({ storyText: text, sprintStatus: 'done', manifest: manifest() })
+    assert.equal(r.ok, false)
+    assert.match(r.why, /사람 게이트 Task 1건/)
+    assert.equal(openTaskCount(text), 1)
+  })
+  it('체크칸이 모두 닫히면 종전대로 done 일치 · Tasks 절 밖의 [ ] 는 세지 않는다', () => {
+    const text = withTasks(['- [x] Task 1', '- [x] B1 👤 확인 완료'])
+    assert.equal(bmadStateAgreesWithCode({ storyText: text, sprintStatus: 'done', manifest: manifest() }).ok, true)
+    assert.equal(openTaskCount(text + '\n## Notes\n\n- [ ] 나중에 볼 메모\n'), 0)
   })
 })
 

@@ -15,6 +15,7 @@
 import { TEST_FILE_RE, splitDiffByFile, maskJavaScript } from './quality-rules.mjs'
 import { countOpenFindings } from './story-writes.mjs'
 import { claudePairCross } from './model-policy.mjs'
+import { readStorySignals } from '../story-ledger.mjs'
 
 export const COMPLETION_SCHEMA = 'batch-24-multiag/completion/1'
 
@@ -121,6 +122,12 @@ export function crossReviewResult(manifest) {
  * 코드가 말하는 상태 = 검사 결과 + 스토리에 열려 있는 지적. 문서가 말하는 상태 = `Status:` 줄 + 원장.
  * @param {{storyText?:string, sprintStatus?:string|null, manifest?:object|null}} o
  */
+/** done 을 막는 Tasks 절 미완 체크칸 수(기계 Task + 사람 게이트 Task) — 리뷰 단계가 Status 를 done 으로 바꾸기 전에 본다(2026-12-16). */
+export function openTaskCount(storyText = '') {
+  const s = readStorySignals(str(storyText))
+  return s.unfinishedTasks + s.humanGateTasks
+}
+
 export function bmadStateAgreesWithCode({ storyText = '', sprintStatus = null, manifest = null } = {}) {
   const text = str(storyText)
   // 워커가 `Status: review <!-- 회차 메모 -->` 처럼 상태 뒤에 HTML 주석을 붙여 두는 관례를 인정한다 — 주석은 상태값이 아니다.
@@ -131,6 +138,9 @@ export function bmadStateAgreesWithCode({ storyText = '', sprintStatus = null, m
   const inSprint = sprintStatus == null ? null : str(sprintStatus).trim()
   const openPatch = countOpenFindings(text, 'Patch')
   const openDecision = countOpenFindings(text, 'Decision')
+  // (2026-12-16 BarosBid 2-5) Tasks 절의 미완 체크칸이 남으면 done 이 아니다 — 기계 Task 든 단계 B 사람 게이트(👤·승인자) 칸이든.
+  //   종전엔 검사·교차 검토·열린 지적만 봐서, 단계 A 만 끝낸 스토리의 리뷰 통과가 done 승격으로 번질 수 있었다.
+  const { unfinishedTasks: openTasks, humanGateTasks: openGates } = readStorySignals(text)
   const qa = gateResult(manifest?.checks?.qa)
   const [rev] = crossReviewResult(manifest)
 
@@ -139,7 +149,7 @@ export function bmadStateAgreesWithCode({ storyText = '', sprintStatus = null, m
   if (inSprint && statusInFile !== inSprint) {
     return { ok: false, why: `문서 상태(${statusInFile})와 원장 상태(${inSprint})가 다르다`, statusInFile, statusInSprint: inSprint, expected: null, openPatch, openDecision }
   }
-  const canBeDone = qa === PASS && rev === PASS && openPatch === 0 && openDecision === 0
+  const canBeDone = qa === PASS && rev === PASS && openPatch === 0 && openDecision === 0 && openTasks === 0 && openGates === 0
   const expected = canBeDone ? 'done' : 'in-progress'
   if (statusInFile === 'done' && !canBeDone) {
     const why = [
@@ -147,6 +157,8 @@ export function bmadStateAgreesWithCode({ storyText = '', sprintStatus = null, m
       rev !== PASS ? '교차 검토가 성립하지 않았다' : '',
       openPatch ? `열린 지적 ${openPatch}건` : '',
       openDecision ? `사람 결정 대기 ${openDecision}건` : '',
+      openTasks ? `미완 Task ${openTasks}건` : '',
+      openGates ? `사람 게이트 Task ${openGates}건(단계 B 등)` : '',
     ].filter(Boolean).join(' · ')
     return { ok: false, why: `문서는 완료라고 적었는데 코드 상태가 아니다 — ${why}`, statusInFile, statusInSprint: inSprint, expected, openPatch, openDecision }
   }
@@ -179,7 +191,8 @@ export function recoveryPendingOnly(criteria, { stages = [] } = {}) {
   if (!(Array.isArray(stages) && stages.length && stages[stages.length - 1] === 'review')) return false
   const failing = (Array.isArray(criteria) ? criteria : []).filter((c) => c && c.result !== PASS)
   const t7 = failing.find((c) => c.id === 'T7')
-  if (!t7 || !/열린 지적/.test(str(t7.why)) || /사람 결정|검사가 통과/.test(str(t7.why))) return false
+  // 미완 Task·사람 게이트 Task(2026-12-16)도 리뷰 지적과 같이 다음 편성(회수 dev · 사람 게이트 대기)의 몫이지 고장이 아니다 — exit 8.
+  if (!t7 || !/열린 지적|미완 Task|사람 게이트 Task/.test(str(t7.why)) || /사람 결정|검사가 통과/.test(str(t7.why))) return false
   return failing.every((c) => c.id === 'T7' || (c.id === 'T6' && /높음 지적|기록이 없어|기록이 빠졌다|교차 검토 기록이 없다/.test(str(c.why))))
 }
 
