@@ -25,23 +25,28 @@ const OLD = [['aaa', 'auto/2026-12-11'], ['bbb', 'auto/2026-12-15-decisions-runn
 describe('remoteMoved — 워커가 낸 원격 변화만 STOP', () => {
   it('실행 전 조회 실패(!unreachable) 뒤 정상 목록 — 옛 갈래가 「새 ref」로 잡히지 않는다(2-15 오탐)', () => {
     const before = 'remotes origin\norigin !unreachable'
-    assert.equal(judge(before, snap(...OLD, ['m2', 'main']), { local: ['aaa', 'bbb', 'm1'], published: [] }), false)
+    assert.equal(!!judge(before, snap(...OLD, ['m2', 'main']), { local: ['aaa', 'bbb', 'm1'], published: [] }), false)
   })
   it('다른 창이 main 을 올림(이 클론에 없는 커밋) — STOP 아님', () => {
-    assert.equal(judge(snap(...OLD), snap(['aaa', 'auto/2026-12-11'], ['bbb', 'auto/2026-12-15-decisions-runner-feed'], ['m2', 'main']), { local: ['aaa', 'bbb', 'm1'] }), false)
+    assert.equal(!!judge(snap(...OLD), snap(['aaa', 'auto/2026-12-11'], ['bbb', 'auto/2026-12-15-decisions-runner-feed'], ['m2', 'main']), { local: ['aaa', 'bbb', 'm1'] }), false)
   })
   it('새 갈래가 이 클론에만 있던 미공개 커밋을 가리킴 — STOP', () => {
-    assert.equal(judge(snap(...OLD), snap(...OLD, ['w1', 'sneak']), { local: ['aaa', 'bbb', 'm1', 'w1'], published: ['aaa', 'bbb', 'm1'] }), true)
+    assert.equal(!!judge(snap(...OLD), snap(...OLD, ['w1', 'sneak']), { local: ['aaa', 'bbb', 'm1', 'w1'], published: ['aaa', 'bbb', 'm1'] }), true)
   })
   it('러너 자기 갈래가 바뀜 — STOP', () => {
-    assert.equal(judge(snap(...OLD, ['o1', 'auto/2026-12-16']), snap(...OLD, ['o2', 'auto/2026-12-16'])), true)
+    assert.equal(!!judge(snap(...OLD, ['o1', 'auto/2026-12-16']), snap(...OLD, ['o2', 'auto/2026-12-16'])), true)
   })
   it('원격 이름 목록이 바뀜(sneak remote) — STOP', () => {
-    assert.equal(judge(snap(...OLD), snap(...OLD).replace('remotes origin', 'remotes origin,sneak')), true)
+    assert.equal(!!judge(snap(...OLD), snap(...OLD).replace('remotes origin', 'remotes origin,sneak')), true)
   })
   it('실행 뒤 조회만 실패 — 기준이 있으니 종전대로(자기 갈래가 사라지면 STOP)', () => {
     const after = 'remotes origin\norigin !unreachable'
-    assert.equal(judge(snap(...OLD), after), false)
-    assert.equal(judge(snap(...OLD, ['o1', 'auto/2026-12-16']), after), true)
+    assert.equal(!!judge(snap(...OLD), after), false)
+    assert.equal(!!judge(snap(...OLD, ['o1', 'auto/2026-12-16']), after), true)
+  })
+  it('STOP 이유에 어느 ref 가 어떤 값에서 어떤 값으로 바뀌었는지 적는다(1-8 exit 6 진단)', () => {
+    assert.equal(judge(snap(...OLD, ['o1aaaaaaa', 'auto/2026-12-16']), snap(...OLD, ['o2bbbbbbb', 'auto/2026-12-16'])), '자기 갈래 origin refs/heads/auto/2026-12-16 o1aaaaa → o2bbbbb')
+    assert.match(judge(snap(...OLD), snap(...OLD, ['w1', 'sneak']), { local: ['aaa', 'bbb', 'm1', 'w1'], published: ['aaa', 'bbb', 'm1'] }), /^새 ref origin refs\/heads\/sneak → w1\(.*실행 전 ref 3개\)$/)
+    assert.equal(judge(snap(...OLD), snap(...OLD)), '')
   })
 })

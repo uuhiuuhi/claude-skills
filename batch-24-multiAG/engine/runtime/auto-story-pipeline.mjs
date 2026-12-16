@@ -615,10 +615,12 @@ function remoteHeads() {
  *  ② 러너 자기 갈래(--branch · 현재 갈래)의 변화 ③ **새로 생긴** 원격 ref 가 이 클론에 이미 있는 커밋을 가리킴
  *  (워커는 로컬 커밋만 올릴 수 있다 · 다른 창의 새 갈래 커밋은 워커 실행 중엔 가져오지 않아 이 클론에 없다). */
 function remoteMoved(before, after) {
-  if (before === after) return false;
+  // (2026-12-17 BarosBid 1-8 exit 6) 참이면 **무엇이 바뀌었는지** 한 줄(어느 ref 가 어떤 값에서 어떤 값으로)을 돌려준다 — STOP 기록용.
+  if (before === after) return "";
+  const s7 = (x) => (x ? x.slice(0, 7) : "없음");
   const split = (s) => { const [head, ...rest] = s.split("\n"); const failed = new Set(rest.filter((l) => l.endsWith(" !unreachable")).map((l) => l.split(" ")[0])); return { head, failed, refs: new Map(rest.filter((l) => !l.endsWith(" !unreachable")).map((l) => { const [rem, sha, ref] = l.split(" "); return [`${rem} ${ref}`, sha]; })) }; };
   const a = split(before), b = split(after);
-  if (a.head !== b.head) return true;
+  if (a.head !== b.head) return `원격 이름 목록 ${a.head} → ${b.head}`;
   // (2026-12-16 BarosBid 2-15 exit 6) 실행 **전** 조회가 실패한 remote 는 비교할 기준이 없다 — 종전엔 전 목록이 비어 실행 뒤의
   //   모든 갈래가 「새 ref」가 되고, 이 클론에 있는 커밋을 가리키는 옛 갈래가 전부 「워커가 올린 것」으로 잡혀 STOP 했다.
   //   워커는 전 스냅샷 시점에 끼어들 수 없고, 로컬 커밋·reflog 변화는 localGitFingerprint 가 따로 잡는다.
@@ -633,11 +635,11 @@ function remoteMoved(before, after) {
   for (const [k, sha] of b.refs) {
     if (unjudged(k)) continue;
     const ref = k.slice(k.indexOf(" ") + 1);
-    if (own.has(ref) && a.refs.get(k) !== sha) return true;
-    if (!a.refs.has(k) && workerMade(sha)) return true;
+    if (own.has(ref) && a.refs.get(k) !== sha) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → ${s7(sha)}`;
+    if (!a.refs.has(k) && workerMade(sha)) return `새 ref ${k} → ${s7(sha)}(이 클론에만 있는 커밋 · 실행 전 ref ${a.refs.size}개)`;
   }
-  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k)) return true;
-  return false;
+  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k)) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → 삭제`;
+  return "";
 }
 /** (N2) 로컬 git 이동의 흔적 — HEAD reflog 엔트리 수 + 모든 로컬 ref.
  *  절대경로 git 우회로 `commit → reset` 을 해도 **reflog 는 자란다**(HEAD 값은 원상복구돼도 기록은 남는다).
@@ -1290,6 +1292,7 @@ function runClaude(stage, story, variant = null) {
   const stashBefore = w.guardCommit ? stashCount() : 0;
   const fpBefore = w.role === "repair" ? treeFingerprint() : "";
   const remoteBefore = remoteHeads(); // (#3 2차 방어) 사후 비교로 push 를 되돌릴 수는 없지만, 일어난 사실은 반드시 안다
+  if (remoteBefore.includes(" !unreachable")) note(`   ⚠ 실행 전 원격 조회 실패(${remoteBefore.split("\n").filter((l) => l.endsWith(" !unreachable")).map((l) => l.split(" ")[0]).join(",")}) — 그 원격은 이번 커밋 가드 비교에서 뺀다`);
   const localBefore = localGitFingerprint(); // (N2) 절대경로 git 우회의 흔적 — reflog 는 원상복구돼도 자란다
   // (#3) 워커 프로세스의 git 을 **실행 단계에서** 막는다 — PATH shim(읽기 전용 허용 목록) + GIT_ALLOW_PROTOCOL=none.
   //      사후 HEAD/브랜치/stash 비교는 아래에 2차 방어로 남는다(push·commit→reset 은 사후 비교로 안 잡힌다).
@@ -1363,7 +1366,7 @@ function runClaude(stage, story, variant = null) {
   if (guardBlocked || remoteChanged || localBefore !== localAfter) {
     const why = [
       guardBlocked ? `워커가 금지된 git 명령을 실행하려다 차단됨(${guard.blockedPrefix} · exit ${guard.exitCode})` : "",
-      remoteChanged ? "원격 ref 가 실행 전후로 달라졌다(push 의심 — 절대경로 git 우회)" : "",
+      remoteChanged ? `원격 ref 가 실행 전후로 달라졌다(push 의심 — 절대경로 git 우회 · ${remoteChanged})` : "",
       localBefore !== localAfter ? "로컬 reflog/ref 지문이 달라졌다(commit·reset·branch 우회 의심 — HEAD 가 원상복구돼도 reflog 는 남는다)" : "",
     ].filter(Boolean).join(" · ");
     note(`✖ COMMIT GUARD STOP — [${story}] ${w.stageLabel}: ${why}. 워커의 commit/push/stash/reset 은 금지다(엔진만 커밋한다) — **사람 확인 후 재개**. log=${logFile}`);
