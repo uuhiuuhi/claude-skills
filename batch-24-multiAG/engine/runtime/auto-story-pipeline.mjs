@@ -606,6 +606,7 @@ function remoteHeads() {
   for (const n of names) {
     const r = git(["ls-remote", "--heads", n], { timeout: 20000 });
     if (r.code === 0) parts.push(...r.out.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => `${n} ${l.replace(/\s+/, " ")}`));
+    else parts.push(`${n} !unreachable`); // (2026-12-16) 조회 실패 표식 — remoteMoved 가 「실행 전 실패」 remote 를 비교에서 뺀다
   }
   return parts.join("\n");
 }
@@ -615,9 +616,13 @@ function remoteHeads() {
  *  (워커는 로컬 커밋만 올릴 수 있다 · 다른 창의 새 갈래 커밋은 워커 실행 중엔 가져오지 않아 이 클론에 없다). */
 function remoteMoved(before, after) {
   if (before === after) return false;
-  const split = (s) => { const [head, ...rest] = s.split("\n"); return { head, refs: new Map(rest.map((l) => { const [rem, sha, ref] = l.split(" "); return [`${rem} ${ref}`, sha]; })) }; };
+  const split = (s) => { const [head, ...rest] = s.split("\n"); const failed = new Set(rest.filter((l) => l.endsWith(" !unreachable")).map((l) => l.split(" ")[0])); return { head, failed, refs: new Map(rest.filter((l) => !l.endsWith(" !unreachable")).map((l) => { const [rem, sha, ref] = l.split(" "); return [`${rem} ${ref}`, sha]; })) }; };
   const a = split(before), b = split(after);
   if (a.head !== b.head) return true;
+  // (2026-12-16 BarosBid 2-15 exit 6) 실행 **전** 조회가 실패한 remote 는 비교할 기준이 없다 — 종전엔 전 목록이 비어 실행 뒤의
+  //   모든 갈래가 「새 ref」가 되고, 이 클론에 있는 커밋을 가리키는 옛 갈래가 전부 「워커가 올린 것」으로 잡혀 STOP 했다.
+  //   워커는 전 스냅샷 시점에 끼어들 수 없고, 로컬 커밋·reflog 변화는 localGitFingerprint 가 따로 잡는다.
+  const unjudged = (k) => a.failed.has(k.slice(0, k.indexOf(" ")));
   const cur = currentBranch();
   const own = new Set([branchName, cur === "HEAD" ? "" : cur].filter(Boolean).map((x) => `refs/heads/${x}`));
   // (2026-11-11 낮) 실행 전부터 원격에 공개돼 있던 커밋은 워커가 만든 것이 아니다 — 다른 창이 main 위에 커밋 없이
@@ -626,6 +631,7 @@ function remoteMoved(before, after) {
   const workerMade = (sha) => git(["cat-file", "-e", `${sha}^{commit}`]).code === 0
     && git(["rev-list", "-n", "1", sha, ...(known.length ? ["--not", ...known] : [])]).out.trim() !== "";
   for (const [k, sha] of b.refs) {
+    if (unjudged(k)) continue;
     const ref = k.slice(k.indexOf(" ") + 1);
     if (own.has(ref) && a.refs.get(k) !== sha) return true;
     if (!a.refs.has(k) && workerMade(sha)) return true;

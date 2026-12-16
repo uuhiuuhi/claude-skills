@@ -109,6 +109,9 @@ describe('[engine-guards] v3 다중 프로바이더 규율', () => {
     // 2026-11-11 깃러너: 원격 변화 중 워커가 낸 것만 STOP — 다른 창의 main·새 갈래 push 로 멈추지 않는다
     assert.ok(has('const remoteChanged = remoteMoved(remoteBefore, remoteAfter);'), '문자열 전체 비교 대신 remoteMoved')
     assert.ok(!has('remoteBefore !== remoteAfter'), '문자열 전체 비교가 되살아났다')
+    // 2026-12-16 BarosBid 2-15: 실행 전 조회 실패 remote 는 비교에서 뺀다(전 목록이 비어 옛 갈래 전부가 「워커가 올린 새 ref」로 잡혔다)
+    assert.ok(has('else parts.push(`${n} !unreachable`);'), '조회 실패 표식')
+    assert.ok(has('if (unjudged(k)) continue;'), '실행 전 실패 remote 건너뛰기')
     assert.ok(has('guard?.cleanup();'), 'finally 에서 shim 정리')
   })
   it('무인 커밋 자리 제한(#4) — detached 또는 auto/* 에서만 · 커밋 시점에도 재확인', () => {
