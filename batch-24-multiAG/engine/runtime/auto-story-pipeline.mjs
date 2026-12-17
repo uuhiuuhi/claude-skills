@@ -965,13 +965,18 @@ function collectReviewDiff(story, storyFile, scoped) {
   let names = allNames.filter((f) => keep.has(f));
   let diff = names.length ? dropOwned(trackedDiffExcludingSensitive(allNames)) : "";
   let files = names.filter((f) => !isSensitivePath(f));
+  let untrackedDiff = "", untrackedFiles = [];
   for (const f of untracked) {
     if (!keep.has(f)) continue;
     const d = untrackedUnifiedDiff(f);
-    if (d) { diff += `\n${d}`; files.push(f); }
+    if (d) { untrackedDiff += `\n${d}`; untrackedFiles.push(f); }
   }
+  diff += untrackedDiff; files.push(...untrackedFiles);
   let targetRef = `워킹트리 vs HEAD(${headSha().slice(0, 7)})`;
-  if (!diff.trim() && storyFile) {
+  // (2026-12-17 BarosBid 2-5 R9 실사고) 구현이 STOP 보존 커밋으로 먼저 커밋되고 워킹트리엔 문서(_bmad-output/**)만 남으면
+  // 종전엔 「워킹트리 vs HEAD」 문서 3개만 리뷰로 가 구현 5파일이 빠졌다(7·8차 같은 지적 반복) — 이때도 baseline 부터 워킹트리까지 본다.
+  const docsOnly = files.length > 0 && files.every((f) => isSharedDocPath(f));
+  if ((!diff.trim() || docsOnly) && storyFile) {
     // 이미 커밋된 라운드(재검수 등) — 스토리 frontmatter 의 baseline_commit 부터 HEAD 까지. 폴백 경로도 같은 규율이다
     // (종전에는 여기서 마스킹 **이후**에 원문 diff 로 덮어써 `sk-…`·URL 자격증명이 그대로 나갔다).
     // baseline_commit 이 없으면 그 스토리 파일을 처음 추가한 커밋의 부모를 쓴다 — 스토리 작업은 파일 등재 뒤에만 생기므로 그 부모..HEAD 가
@@ -986,15 +991,17 @@ function collectReviewDiff(story, storyFile, scoped) {
       }
     }
     if (base && git(["cat-file", "-e", `${base}^{commit}`]).code === 0) {
+      const range = docsOnly ? base : `${base}..HEAD`; // 문서만 남은 워킹트리 = baseline 부터 워킹트리까지(그 문서 변경도 함께)
+      const first = { diff, files, excludedByOwner, excludedOutside, owners };
       excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
-      const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", `${base}..HEAD`, "--"]).out).filter((f) => !isLedgerPath(f));
+      const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]).out).filter((f) => !isLedgerPath(f));
       keep = narrow(committed, true);
       names = committed.filter((f) => keep.has(f));
       // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
       // 다른 스토리 변경이 대부분이라 본문을 싣지 않고 표식만 — 필수 열람 대상도 아니다(isSharedDocPath · 직접 열어 확인).
       // 범위 안 본문이 비면(공용 문서만 남음 등) 종전 경로로 — 리뷰 대상 없음 STOP 을 새로 만들지 않는다.
       const own = storyFile ? rel(storyFile) : "";
-      const scopedDiff = strict ? trackedDiffForPaths(names.filter((f) => !isSharedDocPath(f, own)), `${base}..HEAD`) : "";
+      const scopedDiff = strict ? trackedDiffForPaths(names.filter((f) => !isSharedDocPath(f, own)), range) : "";
       if (scopedDiff.trim()) {
         const shared = names.filter((f) => isSharedDocPath(f, own));
         diff = scopedDiff;
@@ -1004,10 +1011,18 @@ function collectReviewDiff(story, storyFile, scoped) {
         ];
         if (marks.length) diff = `${marks.join("\n")}\n${diff}`;
       } else {
-        diff = !scoped || names.length ? dropOwned(trackedDiffExcludingSensitive(committed, `${base}..HEAD`)) : "";
+        diff = !scoped || names.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
       }
       files = names.filter((f) => !isSensitivePath(f));
       targetRef = `${base.slice(0, 7)}..HEAD`;
+      if (docsOnly) {
+        if (!diff.trim()) ({ diff, files, excludedByOwner, excludedOutside, owners } = first); // 넓혀도 비면 종전 문서 diff 그대로(새 STOP 금지)
+        else {
+          diff += untrackedDiff; files.push(...untrackedFiles.filter((f) => !files.includes(f)));
+          targetRef = `${base.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 문서)`;
+          note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
+        }
+      }
     }
   }
   return { diff, files, targetRef, excludedByOwner, excludedOutside, owners };

@@ -465,6 +465,28 @@ describe('[engine-e2e][기준점 없음] baseline_commit 이 없으면 스토리
   })
 })
 
+// ── 2026-12-17 BarosBid 2-5 R9 실사고 — 구현이 STOP 보존 커밋으로 먼저 커밋되고 워킹트리엔 문서만 남아 리뷰가 문서 3개만 봤다 ──
+describe('[engine-e2e][문서만 남은 워킹트리] 구현이 이미 커밋됐으면 baseline 부터 워킹트리까지 리뷰한다', { timeout: 180_000 }, () => {
+  it('src/a.ts 는 커밋 · 스토리 md 만 미커밋 → 리뷰 diff·변경 파일에 src/a.ts 와 미커밋 문서 변경이 함께 실린다', () => {
+    const fx = makeFixture()
+    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const committedImpl = 9\n')
+    const md = join(fx.art, '2-1-a.md')
+    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1'))
+    ok(git(fx.proj, ['add', '-A']), 'add')
+    ok(git(fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 2-1-a 회수']), 'commit')
+    writeFileSync(md, readFileSync(md, 'utf8') + '\nDIRTY_DOC_NOTE\n') // 재계획·기록이 남긴 미커밋 문서
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'] })
+    assert.equal(r.status, 0, r.out.slice(-2000))
+    assert.match(r.reviewDiff, /^diff --git a\/src\/a\.ts b\/src\/a\.ts$/m, '커밋된 구현이 리뷰 diff 에서 빠졌다')
+    assert.match(r.reviewDiff, /^\+export const committedImpl = 9/m)
+    assert.ok(r.reviewDiff.includes('DIRTY_DOC_NOTE'), '미커밋 문서 변경도 함께 실려야 한다')
+    const list = r.prompt.slice(r.prompt.indexOf('- 변경 파일:'), r.prompt.indexOf('## 방법'))
+    assert.match(list, /src\/a\.ts/)
+    assert.match(r.log('run-summary.log'), /워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고/)
+  })
+})
+
 // ── 리뷰 diff 범위(2026-10-02 5-18·4-18 오귀속 실사고) — 같은 갈래의 다른 활성 스토리 소유 파일은 리뷰 범위 밖 ──────────
 describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리의 File List 파일은 리뷰 diff 에서 빠진다', { timeout: 180_000 }, () => {
   const setup = () => {
