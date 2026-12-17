@@ -318,8 +318,13 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     return { ...got, notes: [...(got.notes ?? []), '② 단계 A 만 — 단계 B(' + g.stageB.join(' · ') + ')는 사람 몫'] }
   }
   const judgeCore = (r) => {
-    const section = epicSection(epicsText, r.key)
+    // (2026-12-17 BarosOne 22.7~22.9) 「기다림 = 20.2 done(⏸ 같은 파일)」은 이연이 아니라 선행 대기다 — 선행이 끝나면 편성한다.
+    const fileWait = /기다림\s*=\s*([^\n(]*?)\s*done\s*\(\s*⏸\s*같은 파일\s*\)/g
+    const waitKeys = [...epicSection(epicsText, r.key).matchAll(fileWait)].flatMap((m) => m[1].match(/\d+\.\d+/g) ?? []).map((k) => k.replace('.', '-'))
+    const section = epicSection(epicsText, r.key).replace(fileWait, '')
     if (/⏸|이연 확정/.test(section)) return exclude(r.key, 'epics 이연 확정 문언(⏸) — 편성 제외(규칙 1)'), null
+    const fileWaitOn = waitKeys.filter((k) => !satisfiedShort.has(k))
+    if (fileWaitOn.length) return exclude(r.key, '① 선행 대기(같은 파일): ' + fileWaitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn: fileWaitOn }), null
     const text = readIf(join(ART, r.key + '.md'))
     if (AUTO) return judgeAuto(r, section, text)
     if (text === null) {

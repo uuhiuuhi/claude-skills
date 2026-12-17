@@ -18,14 +18,14 @@ const FULL = Object.freeze({
   autonomy: { mode: 'full', maxReplansPerStory: 2, epicScope: 'all', mockups: 'ai-draft' },
 })
 
-const run = (sprint, config = FULL) => {
+const run = (sprint, config = FULL, epics = '') => {
   const root = mkdtempSync(join(tmpdir(), 'gate3-'))
   const art = join(root, '_bmad-output', 'implementation-artifacts')
   const planDir = join(root, '_bmad-output', 'planning-artifacts')
   const devDir = join(root, 'tools', 'dev-status')
   for (const d of [art, planDir, devDir]) mkdirSync(d, { recursive: true })
   writeFileSync(join(art, 'sprint-status.yaml'), 'development_status:\n' + Object.entries(sprint).map(([k, v]) => `  ${k}: ${v}`).join('\n') + '\n', 'utf8')
-  writeFileSync(join(planDir, 'epics.md'), '', 'utf8')
+  writeFileSync(join(planDir, 'epics.md'), epics, 'utf8')
   writeFileSync(join(art, 'DECISIONS-INBOX.md'), '# 결정 인박스\n', 'utf8')
   writeFileSync(join(devDir, 'mockup-verdicts.json'), JSON.stringify({ items: {} }), 'utf8')
   const stateDir = mkdtempSync(join(tmpdir(), 'gate3-state-'))
@@ -130,5 +130,23 @@ describe('[게이트 3분류] epicScope listed-next', () => {
     const r = run({ ...sprint, '1-2-b': 'backlog' }, { ...FULL, epicOrder: [1], autonomy: { ...FULL.autonomy, epicScope: 'listed-next' } })
     assert.ok(r.pick('1-2-b'))
     assert.match(r.ex('3-1-c').why, /목표 범위 밖/)
+  })
+})
+
+// (2026-12-17 BarosOne 22.7~22.9) epics 「기다림 = N.M done(⏸ 같은 파일)」 = 선행 대기 — 이연(⏸) 으로 영구 제외하지 않는다.
+describe('epics 「(⏸ 같은 파일)」 기다림 글귀', () => {
+  const EP = (wait) => ['## Epic 2', '### Story 2.1: 앞', '앞 일', '### Story 2.2: 뒤', '사람 조건: 없음 · 기다림 = ' + wait + '. 5범주 해당 없음.', '## 끝'].join('\n') + '\n'
+  it('선행이 done 이면 편성한다', () => {
+    const r = run({ '2-1-a': 'done', '2-2-b': 'backlog' }, FULL, EP('2.1 done(⏸ 같은 파일)'))
+    assert.ok(r.pick('2-2-b'), JSON.stringify(r.ex('2-2-b')))
+  })
+  it('선행이 남았으면 ① 선행 대기로 뺀다(이연 아님)', () => {
+    const r = run({ '2-1-a': 'backlog', '2-2-b': 'backlog' }, FULL, EP('2.1 done(⏸ 같은 파일)'))
+    assert.equal(r.pick('2-2-b'), undefined)
+    assert.match(r.ex('2-2-b').why, /① 선행 대기\(같은 파일\): 2-1/)
+  })
+  it('그 밖의 ⏸ 는 종전대로 이연 제외', () => {
+    const r = run({ '2-1-a': 'done', '2-2-b': 'backlog' }, FULL, EP('2.1 done(⏸ 같은 파일) · ⏸ 러너 편성 제외'))
+    assert.match(r.ex('2-2-b').why, /이연 확정 문언/)
   })
 })
