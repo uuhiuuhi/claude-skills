@@ -391,6 +391,35 @@ test('a test module new vs the base takes the structural relaxation; existing ed
   assert.match(evaluateSkip(at('anon duplicate'), policy, ctx({ affected: created({ all: true, reasons: ['x.sql'] }) })).reason, /cannot be mapped/);
 });
 
+// 2026-11-02 실사고(스토리 1-157 · 1.67 같은 봉쇄): 공용 도우미만 고친 스토리에서, 그 도우미를 import 하는 검사 모듈의 승인된
+// fixture-absent-covered-by-static 건너뛰기가 전이 영향만으로 block 됐다. 전이 영향 + coveredBy 통과일 때만 허용한다.
+test('fixture-absent-covered-by-static in a transitively-only affected module is approved only when coveredBy passed; direct edits still block', () => {
+  const live = 'tests/db/live.test.js';
+  const policy = POLICY([
+    optionalEntry({ file: live, test: 'static covered', kind: 'fixture-absent-covered-by-static', evidence: { coveredBy: { file: live, test: 'static guard' }, documented: { reference: 'r' } } }),
+    optionalEntry({ file: live, test: 'static env only', kind: 'fixture-absent-covered-by-static', evidence: { envMissing: ['QA_SECRET_ID'] } }),
+  ]);
+  const passed = new Set([`${live} guard suite > static guard`]);
+  const transitive = { modules: new Set([live]), all: false, reasons: [], direct: new Set(), transitive: new Set([live]), newFiles: new Set() };
+  const ctx = (over = {}) => ({ env: {}, passed, affected: transitive, ...over });
+  const at = name => ({ file: live, name, state: 'skipped' });
+  // (1) transitive only + coveredBy passed in the same run -> approved, marked as a structural relaxation
+  const ok = evaluateSkip(at('static covered'), policy, ctx());
+  assert.equal(ok.verdict, 'approved');
+  assert.match(ok.reason, /module affected but structural skip \(fixture-absent-covered-by-static\) — evidence held/);
+  // (2) transitive only + coveredBy did not pass / is missing -> blocking
+  assert.match(evaluateSkip(at('static covered'), policy, ctx({ passed: new Set() })).reason, /covering test did not pass/);
+  assert.match(evaluateSkip(at('static covered'), policy, ctx({ passed: new Set(['tests/db/other.test.js static guard']) })).reason, /covering test did not pass/);
+  assert.match(evaluateSkip(at('static env only'), policy, ctx()).reason, /affected by the change/);
+  //     a failed (not skipped) result is never relaxed
+  assert.equal(evaluateSkip({ ...at('static covered'), state: 'failed' }, policy, ctx()).reason, 'failed');
+  // (3) direct edit (4.16) -> blocking, alone or together with the transitive mark; unmappable change -> blocking
+  const edited = { modules: new Set([live]), all: false, reasons: [], direct: new Set([live]), transitive: new Set(), touched: () => true, newFiles: new Set() };
+  assert.match(evaluateSkip(at('static covered'), policy, ctx({ affected: edited })).reason, /lies in the edited lines/);
+  assert.match(evaluateSkip(at('static covered'), policy, ctx({ affected: { ...edited, transitive: new Set([live]) } })).reason, /affected by the change/);
+  assert.match(evaluateSkip(at('static covered'), policy, ctx({ affected: { ...transitive, all: true, reasons: ['x.sql'] } })).reason, /cannot be mapped/);
+});
+
 test('files absent at the base are found with one cat-file batch — committed, untracked and unknown base', t => {
   const root = fixture(t);
   const git = (...args) => { const r = spawnSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true }); assert.equal(r.status, 0, r.stderr); return r.stdout; };

@@ -201,8 +201,8 @@ const coveringPassed = (passed, { file, test }) => {
  * tolerated in a transitively affected module, and only with mechanically checked evidence that holds in this run. */
 export const STRUCTURAL_SKIP_KINDS = new Set(['armed-write-probe', 'fixture-env', 'duplicate-of-anon-baseline', 'not-verifiable-at-layer']);
 const hasMechanicalEvidence = ev => !!ev && typeof ev === 'object' && ['coveredBy', 'envMissing', 'envNotArmed'].some(k => ev[k] !== undefined);
-/** Static-guard kind that a NEW test module (absent at the base) may still tolerate — only via `coveredBy`, which must pass in
- * the same run. See the 2026-10-16 note in evaluateSkip. */
+/** Static-guard kind that a NEW test module (absent at the base) or a TRANSITIVELY-ONLY affected module may still tolerate — only
+ * via `coveredBy`, which must pass in the same run. See the 2026-10-16 and 2026-11-02 notes in evaluateSkip. */
 export const NEW_FILE_COVERED_STATIC_KINDS = new Set(['fixture-absent-covered-by-static']);
 
 /** Decide one skipped test against the policy. Returns { verdict: 'approved' | 'blocking', reason, entry }. */
@@ -243,10 +243,15 @@ export function evaluateSkip({ file, name, note, state }, policy, { env = {}, pa
     // (아래 coveredBy 검사 · 미통과면 block), 신규 파일은 그 스토리가 처음 만든 검사라 「고쳐서 꺼진 검사」가 될 수 없다.
     // coveredBy 없는 증거(envMissing 등)만 있으면 허용하지 않는다. 기존 파일을 바로 고친 경우(4.16)·그 밖의 kind·
     // newFiles 미상(null)은 종전대로 block.
+    // 2026-11-02 전이 영향 완화(1-157 · 1.67 실사고): 스토리가 공용 도우미(tests/db/role-seeds.ts)만 고쳤는데 그것을 import 하는
+    // 검사 모듈의 승인된 fixture-absent-covered-by-static 건너뛰기(개발 DB 실데이터 0건)가 block → 리뷰 0건인 착지가 되돌려졌다.
+    // 신규 파일과 같은 근거로, 「전이적으로만」 영향받은 모듈에서도 coveredBy 가 있으면 아래 증거 검사로 넘긴다 — 정적 가드가
+    // 바뀐 소스 위에서 같은 실행에 통과해야만 approved(미통과·coveredBy 없음이면 block). 바로 고친 모듈(4.16)은 종전대로 block.
     const newFile = affected.newFiles instanceof Set && affected.newFiles.has(file);
     const structuralKind = STRUCTURAL_SKIP_KINDS.has(entry.kind) && hasMechanicalEvidence(entry.evidence);
-    const newFileStatic = newFile && NEW_FILE_COVERED_STATIC_KINDS.has(entry.kind) && !!entry.evidence && entry.evidence.coveredBy !== undefined;
-    if (transitiveOnly && structuralKind) structural = true;
+    const coveredStatic = NEW_FILE_COVERED_STATIC_KINDS.has(entry.kind) && !!entry.evidence && entry.evidence.coveredBy !== undefined;
+    const newFileStatic = newFile && coveredStatic;
+    if (transitiveOnly && (structuralKind || coveredStatic)) structural = true;
     else if (newFile && (structuralKind || newFileStatic)) structural = newBase = true;
     else {
       const touched = directOnly && typeof affected.touched === 'function' ? affected.touched(file, name) : true;
