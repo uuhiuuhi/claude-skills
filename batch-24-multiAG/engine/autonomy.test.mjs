@@ -275,7 +275,7 @@ describe('[자율운전] 리뷰 비용 상한 — 👤 2026-09-07 「2 예」: �
   it('readStorySignals — Codex 교차리뷰 헤딩을 마지막 replan/회수 라운드 표식 뒤에서만 센다', () => {
     assert.equal(readStorySignals(closeout()).codexReviewsSinceReplan, 2)
     assert.equal(readStorySignals(closeout('### Replan 2026-09-06\n접근 변경\n')).codexReviewsSinceReplan, 0)
-    assert.equal(readStorySignals(closeout('### 회수 라운드 2026-09-06\n- [x] T\n' + codex(3))).codexReviewsSinceReplan, 1)
+    assert.equal(readStorySignals(closeout('### 회수 라운드 2026-09-06\n- [x] T\n' + codex(3, '2026-09-06'))).codexReviewsSinceReplan, 1)
     assert.equal(readStorySignals(story({ findings: '### Review Findings — bmad-code-review 1차\n' })).codexReviewsSinceReplan, 0)
   })
   it('마감 재검수인데 codex 리뷰 2회 소진 → replan→dev→review · 힌트/notes 실림', () => {
@@ -310,14 +310,14 @@ describe('[자율운전] 리뷰 비용 상한 — 👤 2026-09-07 「2 예」: �
     assert.equal(readStorySignals(closeout('> ### Replan 2026-09-06\n')).codexReviewsSinceReplan, 2)
   })
   it('총량 상한(리뷰 2 × replan 3 = 6) — replan 이 카운터를 되돌려도 6회째부터는 「자율 한계」 사람 질문(Sol-high 16차 H2)', () => {
-    const six = closeout('### Replan 2026-09-05\n' + codex(3) + codex(4) + '### Replan 2026-09-06\n' + codex(5) + codex(6))
+    const six = closeout('### Replan 2026-09-05\n' + codex(3) + codex(4) + '### Replan 2026-09-06\n' + codex(5, '2026-09-06') + codex(6, '2026-09-06'))
     const s = readStorySignals(six)
     assert.equal(s.codexReviewsTotal, 6); assert.equal(s.codexReviewsSinceReplan, 2)
     const r = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': six } })
     assert.equal(r.batch('2-1-a'), undefined)
     assert.match(r.ex('2-1-a').why, /자율 한계 — 리뷰 6회\(모든 리뷰어 · 총량 상한 6/)
     assert.ok(r.info.humanGates.some((g) => g.key === '2-1-a' && g.type === 'question'))
-    const five = closeout('### Replan 2026-09-05\n' + codex(3) + codex(4) + '### Replan 2026-09-06\n' + codex(5))
+    const five = closeout('### Replan 2026-09-05\n' + codex(3) + codex(4) + '### Replan 2026-09-06\n' + codex(5, '2026-09-06'))
     assert.deepEqual(run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': five } }).batch('2-1-a').stages, ['review'])
     const released = closeout('### Replan 2026-09-05\n' + codex(3) + codex(4) + 'REVIEW-CAP-RESET: 2026-09-07 — 원인은 스펙, 재작성함\n' + codex(5) + codex(6))
     assert.deepEqual(run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': released } }).batch('2-1-a').stages, ['replan', 'dev', 'review'])

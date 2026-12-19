@@ -98,16 +98,22 @@ export const isCodexReviewHeading = (line) => /^ {0,3}###[ \t]+Review Findings[ 
  *  👤 2026-09-07 「리뷰 횟수 최적화」: 상한(maxReviewRoundsPerStory)이 Codex 헤딩만 세어 bmad-code-review 6~13차 스토리 11건에서
  *  한 번도 발동하지 않았다(실측 codexReviewsTotal 0/0 · 11-6 13헤딩 · 11-7 11 · 11-4 10) — 편성기는 이제 reviews* 를 본다. */
 export function countReviewRounds(text) {
-  let fence = null, lastReplan = -1, lastReset = -1
-  const all = [], codex = []
+  // 2026-12-19 (Baroos L11273·L11465 · 1.263 replan 5~7차 · 1-276): replan·회수 절은 관례상 Tasks 절(리뷰 기록 **위**)에 들어가,
+  // 줄 위치만 보면 이미 있던 리뷰가 계속 「replan 뒤」로 세어져 「리뷰 3회 소진」 replan 이 되풀이됐다. 그래서 표식들 중 가장 늦은
+  // 날짜보다 **이른 날짜**의 리뷰 헤딩은 since 에서 뺀다(같은 날·날짜 없음은 종전대로 센다 — 상한이 늦게 걸리는 쪽으로 틀리지 않게).
+  // reviewsTotal(자율 한계 재료)은 그대로.
+  let fence = null, lastReplan = -1, lastReset = -1, replanDate = ''
+  const all = [], codex = [], dateAt = new Map()
+  const dateOf = (line) => /\b(\d{4}-\d{2}-\d{2})\b/.exec(line)?.[1] ?? ''
   String(text ?? '').split(/\r?\n/).forEach((line, i) => {
     const f = fenceStep(fence, line); fence = f.state
     if (f.toggled || fence) return
-    if (/^ {0,3}###[ \t]+(Replan|회수 라운드)(?=\s|$)/.test(line)) lastReplan = i
+    if (/^ {0,3}###[ \t]+(Replan|회수 라운드)(?=\s|$)/.test(line)) { lastReplan = i; const d = dateOf(line); if (d > replanDate) replanDate = d }
     else if (/^REVIEW-CAP-RESET:/.test(line)) lastReset = i
-    else if (reviewRoundHeadingDepth(line)) { all.push(i); if (isCodexReviewHeading(line)) codex.push(i) }
+    else if (reviewRoundHeadingDepth(line)) { all.push(i); dateAt.set(i, dateOf(line)); if (isCodexReviewHeading(line)) codex.push(i) }
   })
-  const since = (xs) => xs.filter((i) => i > lastReplan && i > lastReset).length
+  const olderThanReplan = (i) => !!replanDate && !!dateAt.get(i) && dateAt.get(i) < replanDate
+  const since = (xs) => xs.filter((i) => i > lastReplan && i > lastReset && !olderThanReplan(i)).length
   const total = (xs) => xs.filter((i) => i > lastReset).length
   return { reviewsSinceReplan: since(all), reviewsTotal: total(all), reviewsAll: all.length, codexReviewsSinceReplan: since(codex), codexReviewsTotal: total(codex) }
 }
@@ -166,7 +172,7 @@ export function parseSprint(text) {
 /** epics.md 에서 해당 스토리 절 추출 — 키 4-1-... → 헤더 '### Story 4.1:' */
 export function epicSection(epicsText, key) {
   const [a, b] = key.split('-')
-  const re = new RegExp('^### Story ' + a + '\\.' + b + ':[^\\n]*\\n([\\s\\S]*?)(?=\\n### Story |\\n## )', 'm')
+  const re = new RegExp('^### Story ' + a + '\\.' + b + ':[^\\n]*\\n([\\s\\S]*?)(?=\\n### Story |\\n## |(?![\\s\\S]))', 'm') // 끝 절은 파일 끝까지(2026-12-19 BarosOne ④)
   return re.exec(epicsText)?.[1] ?? ''
 }
 

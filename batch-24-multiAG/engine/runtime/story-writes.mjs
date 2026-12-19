@@ -107,8 +107,10 @@ export function appendForeignDeferred(text, { storyKey = '', date = '', source =
   const seen = new Set()
   const byOwner = new Map()
   for (const it of items ?? []) {
-    const key = `- ${it.text} — ⏭️ 다른 스토리 소관(`
-    if (seen.has(it.text) || t.includes(key)) continue
+    // 2026-12-19 BarosOne 원장 651: 닫을 때 줄 머리(「- 」와 원문 사이)에 ✅ 해결 표시를 붙이는 관행이라 「- 원문」 열쇠로는 못 찾아
+    // 같은 지적이 다시 이관됐다 — 목록 줄 어디에든 「원문 — ⏭️ 다른 스토리 소관(」이 있으면 이미 이관된 것으로 본다.
+    const key = `${it.text} — ⏭️ 다른 스토리 소관(`
+    if (seen.has(it.text) || t.split(/\r?\n/).some((l) => /^\s*- /.test(l) && l.includes(key))) continue
     seen.add(it.text)
     const owner = it.owner || '소유 미상'
     if (!byOwner.has(owner)) byOwner.set(owner, [])
