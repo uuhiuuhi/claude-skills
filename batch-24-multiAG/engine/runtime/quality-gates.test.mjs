@@ -347,3 +347,19 @@ test('failure kind: coverage not-required is not a coverage failure; fail/not-ve
   assert.equal(qualityFailureKind({ executedTests: { result: 'not-verified' }, coverage: { result: 'fail' } }, null), 'unit-evidence');
   assert.equal(qualityFailureKind({ verdict: 'not-verified' }, null), 'quality');
 });
+
+// 2026-12-19 BarosOne 원장 403 · 👤 「전부 추천대로」: 고객사 격리 검사(C2 = test:security)를 보안 위험 분류와 무관하게 매 변경에 넣는다 —
+// 엔진에 박지 않고 프로젝트 설정 quality.config.json 「alwaysGates」 로 고른다.
+test('alwaysGates — 위험 분류와 무관하게 고른 관문을 매 변경에 넣고, 문서 전용·착지 단계는 종전대로', () => {
+  const scripts = { typecheck: 'x', lint: 'x', 'test:affected': 'x', coverage: 'x', 'test:security': 'x' };
+  const fast = classifyRisk({ files: ['src/math.ts'], diff: diff('src/math.ts', ['export const x = 1']) });
+  assert.ok(!gatePlan(scripts, fast).some(g => g.name === 'security'), '설정이 없으면 종전대로 빠진다');
+  const sec = gatePlan(scripts, fast, 'worker', { alwaysGates: ['security'] }).find(g => g.name === 'security');
+  assert.equal(sec?.script, 'test:security'); assert.match(sec.reason, /alwaysGates/);
+  const auth = classifyRisk({ files: ['src/auth.ts'], diff: diff('src/auth.ts', ['export const requireAuth = fn']) });
+  assert.equal(gatePlan(scripts, auth, 'worker', { alwaysGates: ['security'] }).filter(g => g.name === 'security').length, 1, '이미 고른 관문은 겹치지 않는다');
+  const docs = classifyRisk({ files: ['README.md'], diff: diff('README.md', ['hi']) });
+  assert.deepEqual(gatePlan(scripts, docs, 'worker', { alwaysGates: ['security'] }), []);
+  assert.ok(!gatePlan(scripts, fast, 'landing', { alwaysGates: ['security'] }).some(g => g.name === 'security'));
+  assert.ok(!gatePlan(scripts, fast, 'worker', { alwaysGates: ['nope'] }).some(g => g.name === 'nope'), '모르는 이름은 무시');
+});

@@ -132,7 +132,15 @@ export function changedCoverage({ diff, lcov, root = process.cwd(), exclude = []
   return { result, mode: 'changed-lines-and-branches', minimum: MIN_COVERAGE, percent, branchPercent, total, covered, branches, coveredBranches, unknown, files };
 }
 
-export function gatePlan(scripts, risk, phase = 'worker') {
+// alwaysGates(quality.config.json) — 위험 분류와 무관하게 매 코드 변경에 넣을 관문 이름(2026-12-19 BarosOne 원장 403 · 👤 「전부 추천대로」:
+// 고객사 격리 검사 C2 = test:security 를 보안 위험으로 분류된 변경에서만 고르던 한계). 문서 전용·착지 단계는 종전대로.
+const OPTIONAL_GATES = {
+  security: ['test:security', 'security', 'rls:check'],
+  api: ['test:api', 'test:integration:api'],
+  authorization: ['test:authorization', 'test:authz'],
+  performance: ['test:perf', 'test:performance', 'perf', 'bench'],
+};
+export function gatePlan(scripts, risk, phase = 'worker', { alwaysGates = [] } = {}) {
   if (risk.category === 'docs') return [];
   const pick = names => names.find(n => typeof scripts[n] === 'string' && scripts[n].trim());
   if (phase === 'landing') return [['full', ['test:all', 'test']], ['integration', ['test:integration', 'integration']]].map(([name, candidates]) => ({ name, script: pick(candidates) ?? null, reason: 'once after landing / scheduled full regression' }));
@@ -141,11 +149,14 @@ export function gatePlan(scripts, risk, phase = 'worker') {
     ['lint', ['lint', 'eslint'], 'every change'],
     ['unit', ['test:affected', 'test:unit:affected'], 'affected tests first'],
     ['coverage', ['test:coverage:changed', 'test:coverage', 'coverage'], 'changed code >= 90%'],
-    ...(risk.security ? [['security', ['test:security', 'security', 'rls:check'], risk.reasons.security.join('; ')]] : []),
-    ...(risk.api ? [['api', ['test:api', 'test:integration:api'], 'affected API integration tests']] : []),
-    ...(risk.authDb ? [['authorization', ['test:authorization', 'test:authz'], 'authentication, permissions, DB/RLS and tenant isolation']] : []),
-    ...(risk.performance ? [['performance', ['test:perf', 'test:performance', 'perf', 'bench'], risk.reasons.performance.join('; ')]] : []),
+    ...(risk.security ? [['security', OPTIONAL_GATES.security, risk.reasons.security.join('; ')]] : []),
+    ...(risk.api ? [['api', OPTIONAL_GATES.api, 'affected API integration tests']] : []),
+    ...(risk.authDb ? [['authorization', OPTIONAL_GATES.authorization, 'authentication, permissions, DB/RLS and tenant isolation']] : []),
+    ...(risk.performance ? [['performance', OPTIONAL_GATES.performance, risk.reasons.performance.join('; ')]] : []),
   ];
+  for (const name of Array.isArray(alwaysGates) ? alwaysGates : []) {
+    if (OPTIONAL_GATES[name] && !gates.some(([n]) => n === name)) gates.push([name, OPTIONAL_GATES[name], 'every change (quality.config.json alwaysGates)']);
+  }
   return gates.map(([name, names, reason]) => ({ name, script: pick(names) ?? null, reason }));
 }
 
@@ -246,7 +257,7 @@ export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 
   const validCache = cached => {
     if (cached.schema !== QUALITY_SCHEMA || cached.verdict !== 'ready' || cached.codeFingerprint !== before || cached.base !== changes.base || cached.commit !== commit || cached.phase !== phase) return false;
     if (risk.category === 'docs') return cached.risk?.category === 'docs' && cached.gates?.length === 0 && cached.coverage?.result === 'not-required';
-    const expected = gatePlan(pkg.scripts ?? {}, risk, phase).filter(g => hasCode || g.name !== 'coverage');
+    const expected = gatePlan(pkg.scripts ?? {}, risk, phase, { alwaysGates: config.alwaysGates }).filter(g => hasCode || g.name !== 'coverage');
     if (cached.afterFingerprint !== before || !Array.isArray(cached.gates) || expected.length !== cached.gates.length) return false;
     if (!expected.every(g => g.script && cached.gates.some(c => c.name === g.name && c.result === 'pass' && c.exit === 0 && pkg.scripts[c.script] === pkg.scripts[g.script]))) return false;
     const c = cached.coverage;
@@ -256,7 +267,7 @@ export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 
   };
   try { const cached = JSON.parse(readFileSync(cachePath, 'utf8')); if (validCache(cached)) return { ...cached, cacheHit: true, durationMs: Date.now() - started }; } catch { /* missing/invalid cache is a miss */ }
   if (risk.category === 'docs') { result.verdict = 'ready'; result.coverage = { result: 'not-required', reason: 'documents/comments/static resources only' }; return finish(); }
-  const plan = gatePlan(pkg.scripts ?? {}, risk, phase);
+  const plan = gatePlan(pkg.scripts ?? {}, risk, phase, { alwaysGates: config.alwaysGates });
   if (!hasCode || phase === 'landing') { const index = plan.findIndex(g => g.name === 'coverage'); if (index >= 0) plan.splice(index, 1); result.coverage = { result: 'pass', percent: null, reason: phase === 'landing' ? 'worker coverage verified before landing' : 'no changed implementation lines', mode: 'changed-lines-and-branches' }; }
   if (plan.some(g => !g.script)) { result.gates = plan.map(g => ({ ...g, command: g.script ? `npm run ${g.script}` : null, result: g.script ? 'not-run' : 'required-missing', exit: null })); return finish(); }
   const lcovPath = contained(root, config.lcov ?? 'coverage/lcov.info');
