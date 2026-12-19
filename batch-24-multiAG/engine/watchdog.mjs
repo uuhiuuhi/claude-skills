@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, downSyncGateUpdate, lockDead, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, lockDead, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
 import { dirtyPaths, parsePorcelainZ, preserveRunReport, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
@@ -562,5 +562,34 @@ if (verdict === 'repeat' || has('--force-restart')) {
   log(`재시도 대기 — 같은 서명 미해소 시도 ${wd.fixed[signature]?.at ?? '?'} (${RETRY_AFTER_MIN}분 간격)`)
 } else {
   log('행동 없음 — 정상(또는 첫 관측)')
+}
+
+// ── 3. 예약 꺼짐 점검(2026-12-19 · 위 판정과 별개) — gap-apply 가 예약을 끈 채 죽으면 lock 이 없어 위 판정은 「ok」였다(12-18 실사고 2건) ──
+{
+  const st = taskState || ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout?.trim()
+  if (st === 'Disabled') wd.disabledSince ??= now().toISOString(); else { delete wd.disabledSince; delete wd.disabledAlertAt }
+  const MARK = join(STATE_DIR, 'gap-apply.disabled.json'), MLOCK = join(STATE_DIR, 'gap-apply.lock')
+  const marker = existsSync(MARK) ? readJson(MARK, { phase: 'unreadable' }) : null
+  const pidAlive = (pid) => { const n = Number(pid); if (!Number.isInteger(n) || n <= 0) return false; try { process.kill(n, 0); return true } catch (e) { return e?.code !== 'ESRCH' } }
+  const beforeDeadline = (iso) => !iso || !(Date.parse(iso) < Date.now())
+  const ownerAlive = Boolean(marker && pidAlive(marker.winpid) && beforeDeadline(marker.deadline))
+  const mlockLine = existsSync(MLOCK) ? readFileSync(MLOCK, 'utf8').trim() : ''
+  const gapLockAlive = Boolean(mlockLine && pidAlive(mlockLine.split(/\s+/)[0]) && (Date.now() - statSync(MLOCK).mtimeMs) < 12 * 3600000)
+  const disabledForMin = wd.disabledSince ? (Date.now() - Date.parse(wd.disabledSince)) / 60000 : 0
+  const d = disabledTaskAction({ taskState: st, marker, ownerAlive, gapLockAlive, humanPause: existsSync(join(STATE_DIR, 'runner-paused')), disabledForMin })
+  if (st === 'Disabled') log(`예약 꺼짐 점검 — ${d.action} · ${d.reason}`)
+  if (d.action === 'restore') {
+    if (DRY) log('(리허설) Enable/Start-ScheduledTask · 표식·잠금 정리')
+    else {
+      const r = ps(`Enable-ScheduledTask -TaskName ${RUNNER_TASK} | Out-Null; Start-ScheduledTask -TaskName ${RUNNER_TASK}`)
+      const ok = ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout?.trim() !== 'Disabled'
+      if (ok) { rmSync(MARK, { force: true }); if (mlockLine && !gapLockAlive) rmSync(MLOCK, { force: true }); delete wd.disabledSince; delete wd.disabledAlertAt }
+      log(`예약 되살리기 exit ${r.status} — ${ok ? '켜짐 확인' : '🔴 여전히 꺼짐'}`)
+      notify(ok ? `예약이 꺼진 채 남아 있어 되살렸습니다 — ${d.reason}` : `🔴 예약 되살리기 실패 — ${d.reason} · 사람이 Enable-ScheduledTask ${RUNNER_TASK} 할 것`)
+    }
+  } else if (d.action === 'alert' && !(wd.disabledAlertAt && Date.now() - Date.parse(wd.disabledAlertAt) < 6 * 3600000)) {
+    wd.disabledAlertAt = now().toISOString()
+    notify(`🔴 러너 예약이 꺼진 채 멈춰 있습니다 — ${d.reason}. 확인 뒤 Enable-ScheduledTask ${RUNNER_TASK}(일부러 세운 것이면 ${join(STATE_DIR, 'runner-paused')} 파일을 만들면 조용해집니다)`)
+  }
 }
 if (!DRY) writeFileSync(WD_STATE, JSON.stringify(wd, null, 2))

@@ -40,23 +40,54 @@ say() { echo "$(date '+%F %T') [gap-apply] $*" | tee -a "$GAPLOG"; }
 psx() { powershell -NoProfile -NonInteractive -Command "$1" | tr -d '\r'; }
 task_enabled() { psx "(Get-ScheduledTask -TaskName '$TASK' -ErrorAction Stop).Settings.Enabled"; }   # True / False / (실패 시 빈 값)
 
+# ── 예약 끔 표식(2026-12-19 · 12-18 실사고 2건: 경계 대기 중 대화 창 종료·PC 종료로 같이 죽어 trap 이 안 돌고 예약이 꺼진 채 23~24시간) ──
+# 끌 때 <상태>/gap-apply.disabled.json 에 winpid·원래 상태·단계(waiting→applying)·시한을 남긴다. 정상 종료면 지운다.
+# 주인이 죽은 표식은 ① 다음 gap-apply 가 원래 상태를 이어받고 ② 감시자(watchdog)가 waiting 단계면 예약을 되살리고 그 밖이면 경보한다.
+# 사람이 일부러 세울 때는 <상태>/runner-paused 파일을 만든다(감시자가 조용히 둔다).
+MARK="$STATE/gap-apply.disabled.json"
+MYPID="$(cat /proc/$$/winpid 2>/dev/null || echo $$)"
+pid_alive() { [ -n "${1:-}" ] && [ "$(psx "if (Get-Process -Id $1 -ErrorAction SilentlyContinue) {'1'} else {'0'}")" = "1" ]; }
+mark_field() { sed -n "s/.*\"$1\":\"\\{0,1\\}\\([^\",}]*\\).*/\\1/p" "$MARK" 2>/dev/null | head -1; }
+write_mark() {   # $1 = 단계(waiting / applying / human / hold)
+  local dl; dl="$(date -d "+$((WAIT_MIN + 60)) minutes" '+%FT%T%z' 2>/dev/null || true)"
+  printf '{"winpid":%s,"orig":"%s","phase":"%s","at":"%s","deadline":"%s"}\n' "$MYPID" "$ORIG" "$1" "$(date '+%FT%T%z')" "$dl" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
+}
+
 # ── 유지보수 잠금: 같은 러너에 둘이 동시에 끼어들지 않는다 ─────────────────────────────────
-if ! ( set -o noclobber; echo "$$ $(date '+%F %T')" > "$MLOCK" ) 2>/dev/null; then
-  echo "다른 gap-apply 가 이미 대기 중입니다($MLOCK: $(cat "$MLOCK" 2>/dev/null)) — 아무것도 하지 않음"; exit 2
+if ! ( set -o noclobber; echo "$MYPID $(date '+%F %T')" > "$MLOCK" ) 2>/dev/null; then
+  old="$(cat "$MLOCK" 2>/dev/null)"
+  if pid_alive "${old%% *}" && [ -z "$(find "$MLOCK" -mmin +720 2>/dev/null)" ]; then
+    echo "다른 gap-apply 가 이미 대기 중입니다($MLOCK: $old) — 아무것도 하지 않음"; exit 2
+  fi
+  say "주인이 죽은 유지보수 잠금 정리($old)"
+  rm -f "$MLOCK"
+  ( set -o noclobber; echo "$MYPID $(date '+%F %T')" > "$MLOCK" ) 2>/dev/null || { echo "유지보수 잠금을 잡지 못함 — 아무것도 하지 않음"; exit 2; }
 fi
 
 ORIG="$(task_enabled || true)"
 case "$ORIG" in True|False) ;; *) rm -f "$MLOCK"; echo "예약작업 '$TASK' 상태를 읽지 못함 — 아무것도 하지 않음"; exit 2 ;; esac
+# 앞선 gap-apply 가 경계 대기 중 예약을 끈 채 죽었으면(표식 waiting · 주인 없음) 그때의 원래 상태를 이어받는다 —
+# 종전엔 「예약은 원래 꺼져 있었다 — 끈 채로 둔다」로 끝나 꺼짐이 굳었다(BarosBid 12-19 13:11).
+mark_owner_gone() {   # 주인 pid 가 없거나 시한이 지났다(재부팅 뒤 pid 재사용 대비)
+  local dl; dl="$(date -d "$(mark_field deadline)" +%s 2>/dev/null || echo 0)"
+  ! pid_alive "$(mark_field winpid)" || { [ "$dl" -gt 0 ] && [ "$(date +%s)" -gt "$dl" ]; }
+}
+if [ "$ORIG" = "False" ] && [ -f "$MARK" ] && [ "$(mark_field phase)" = "waiting" ] && mark_owner_gone; then
+  ORIG="$(mark_field orig)"; [ "$ORIG" = "True" ] || ORIG=False
+  say "앞선 gap-apply(pid $(mark_field winpid))가 예약을 끈 채 사라졌음 — 원래 상태 $ORIG 를 이어받는다"
+fi
 
 RESUME=1        # 끝날 때 예약을 원래 상태로 되돌릴지(기본 예) — --hold 가 성공했을 때만 0
 SAFE=1          # 작업 트리·프로세스 상태를 확인했는지 — 0 이면 러너를 재개하지 않는다
 restore_task() {
   rm -f "$MLOCK"
   if [ "$SAFE" -ne 1 ]; then
+    [ -f "$MARK" ] && write_mark human   # 감시자가 되살리지 않고 경보만 하게
     say "🔴 상태를 확인하지 못해 러너를 재개하지 않는다 — 예약 '$TASK' 은 꺼진 채다. 러너 폴더의 작업 트리와 남은 프로세스를 사람이 확인한 뒤 Enable/Start-ScheduledTask 할 것"
     return
   fi
-  [ "$RESUME" -eq 1 ] || return
+  if [ "$RESUME" -ne 1 ]; then [ -f "$MARK" ] && write_mark hold; return; fi
+  rm -f "$MARK"
   if [ "$ORIG" != "True" ]; then say "예약은 원래 꺼져 있었다 — 끈 채로 둔다"; return; fi
   local i now
   for i in 1 2 3; do
@@ -81,6 +112,7 @@ trap restore_task EXIT
 rm -f "$CANCEL"
 psx "Disable-ScheduledTask -TaskName '$TASK' | Out-Null" >/dev/null 2>&1 || true
 [ "$(task_enabled || true)" = "False" ] || { say "예약을 끄지 못함 — 아무것도 하지 않음"; exit 2; }
+write_mark waiting
 say "예약 끔(확인) — 라운드 경계 또는 lock 부재 대기(최대 ${WAIT_MIN}분 · 5초 폴링 · 취소 = $CANCEL)"
 
 count_marks() { tr -d '\000' < "$SLOTS" 2>/dev/null | grep -a -c "$ROUND_DONE_MARK" || true; }
@@ -99,6 +131,7 @@ for i in $(seq 1 $((WAIT_MIN * 12))); do
   sleep 5
 done
 if [ "$hit" -eq 0 ]; then say "${WAIT_MIN}분 경과 — 적용 생략(라운드가 더 길다 · 다시 걸 것)"; exit 1; fi
+write_mark applying   # 여기부터 러너 트리를 건드린다 — 중간에 죽으면 감시자는 되살리지 않고 경보만 한다
 
 cd "$RUNNER" || { say "러너 폴더로 못 들어감: $RUNNER"; exit 2; }
 LEDGER="_bmad-output/implementation-artifacts/auto-pipeline-logs"

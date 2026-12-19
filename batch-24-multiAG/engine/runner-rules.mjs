@@ -363,6 +363,29 @@ export function downSyncGateUpdate(gates, conflict, { nowMs = Date.now(), afterM
   return { ...doc, humanGates: [...rest, item] }
 }
 
+/** 감시자 「예약 꺼짐」 경보 기한(분) — 끈 주체가 없는 Disabled 가 이만큼 이어지면 사람에게 알린다. */
+export const WD_TASK_DISABLED_ALERT_MIN = 60
+
+/** 예약작업이 꺼져(Disabled) 있을 때 감시자가 할 일 — 2026-12-18 실사고 2건(Baroos 약 24시간 · BarosBid 약 23시간 정지):
+ *  gap-apply 가 예약을 끄고 경계를 기다리던 중 대화 창 종료·PC 종료로 같이 죽어(trap 미실행) 예약이 Disabled 로 남았는데,
+ *  감시자는 lock 이 없다는 이유로 「ok · 행동 없음」을 30분마다 되풀이했다.
+ *  - marker = gap-apply 가 예약을 끌 때 남기는 표식(<상태>/gap-apply.disabled.json: winpid·orig·phase·deadline)
+ *  - ownerAlive = 그 표식 주인(gap-apply)이 살아 있고 deadline 전인가 · gapLockAlive = 유지보수 잠금 주인이 살아 있는가
+ *  - humanPause = 사람이 남긴 정지 표식(<상태>/runner-paused) — 있으면 아무것도 하지 않는다.
+ *  되살리기(restore)는 **경계 대기 중(phase=waiting)에 죽어 러너 트리를 아직 건드리지 않았고 원래 켜져 있던** 경우만.
+ *  적용 중(applying)·사람 확인 필요(human)·원래 꺼짐·표식 없음은 꺼진 지 alertMin 이상이면 경보만(사람 몫).
+ *  반환 { action: 'none' | 'restore' | 'alert', reason } */
+export function disabledTaskAction({ taskState, marker = null, ownerAlive = false, gapLockAlive = false, humanPause = false, disabledForMin = 0 } = {}, { alertMin = WD_TASK_DISABLED_ALERT_MIN } = {}) {
+  if (taskState !== 'Disabled') return { action: 'none', reason: '예약 켜짐' }
+  if (humanPause) return { action: 'none', reason: '사람 정지 표식(runner-paused) 있음' }
+  if (gapLockAlive || (marker && ownerAlive)) return { action: 'none', reason: 'gap-apply 진행 중' }
+  if (marker?.phase === 'hold') return { action: 'none', reason: 'gap-apply --hold 로 일부러 세움' }
+  if (marker?.phase === 'waiting' && marker?.orig === 'True') return { action: 'restore', reason: `gap-apply(pid ${marker.winpid ?? '?'})가 경계 대기 중 예약을 끈 채 사라짐 — 러너 트리 무접촉 단계` }
+  if (disabledForMin < alertMin) return { action: 'none', reason: `꺼진 지 ${Math.round(disabledForMin)}분 — ${alertMin}분까지 지켜봄` }
+  const why = !marker ? '끈 주체 표식 없음' : marker.orig !== 'True' ? 'gap-apply 전부터 꺼져 있었음' : `gap-apply 가 ${marker.phase === 'applying' ? '적용 중' : '사람 확인 필요 상태'}에서 멈춤`
+  return { action: 'alert', reason: `예약이 ${Math.round(disabledForMin)}분째 꺼져 있고 살아 있는 주체가 없음(${why})` }
+}
+
 /** 감시자 「lock-dead」 기본 심박 기한 — 주인 pid 가 죽은 것을 확인한 뒤의 보조 조건이라 짧아도 된다. */
 export const WD_LOCK_DEAD_HB_MS = 30 * 60 * 1000
 
