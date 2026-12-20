@@ -68,3 +68,16 @@
 - ✅ **Q2 = 받음**(12-20 14:03 · 👤 PC 잠금 중 예약 창 푸시 → 휴대폰 수신 · 👤 「받음」) — 경보 경로 유지 · 재설계 불필요.
 - ✅ auto 권한(👤 직접 친 차례 생성) = 저장됨 · 실행 창 auto 로 승인 없이 끝까지 감 → O5 방식 실증.
 - **다음 단위**: O1·O2·E0·E1·E2 동시 착수 가능 · O4 이후도 휴대폰 조건 충족(계획 순서대로).
+
+## E0 편성 관측 기록 — 결과 (12-20 · 갈래 `auto/2026-12-20-orch-e0` · 위험 4)
+- **바뀐 함수** (`batch-24-multiAG/engine/run-night.mjs`):
+  - `writeHumanGates()` — 기록마다 `runId`(편성마다 UUID) · `rehearsal`(`--dry-run`) · `at` · `validation`(`ok`/`fail`/`missing`) · `validationErrors` · `keylessErrors` · `batches`(**실행 대기열 파일을 다시 읽어 센 수** · 꺼진 배치 제외 · `--only` 거르기는 반영 안 함 · 못 읽으면 null)를 쓰고, 같은 객체를 추가 전용 `<상태>/human-gates.log.jsonl` 에 한 줄씩 덧붙인다. 두 기록은 서로 독립(어느 쪽이 실패해도 경고 한 줄 · 편성 계속). 편성 0건 라운드도 `selectQueue()` 가 null 을 돌려주기 **전에** 남는다(종전에도 호출 위치가 반환 앞 — 실제 경로 시험으로 고정).
+  - `applyOrchestrator()` 의 `adopt` — **sol 지적(high) 반영**: 지휘 채택본을 따로 만들어 **원자적 교체(`writeFileAtomic` · 잠김 오류 5회 재시도)가 성공한 뒤에만** 메모리 큐에 반영. 종전 결함 = 메모리를 먼저 바꾸고 파일 쓰기에 실패하면 「규칙 큐로 계속」이라 해 놓고 메모리(지휘안)·파일(규칙 큐)이 어긋남 → 빈 지휘안이면 0건 종료 · 쓰기 도중 끊기면 잘린 큐 파일로 실행 불가. 실패 경로만 바뀌고(로그 문구대로 규칙 큐로 계속) 성공 경로·파일 형식(들여쓰기 2칸 + 끝 줄바꿈)은 같다.
+- **기록 형식**: 한 줄 = human-gates.json 과 같은 객체(압축 JSON · 실측 약 11KB). 줄 구분을 **앞에** 붙여 씀(앞 회차가 줄 중간에서 끊겨도 조각이 다음 줄과 안 붙음 · 파일 끝에 줄바꿈 없음 · 읽는 쪽은 빈 줄·깨진 줄 건너뜀). 10MB 넘으면 다음 쓰기 직전 `human-gates.log.1.jsonl` 로 한 세대만 넘김(편성 1회 = 1줄이라 보존 기간은 하루 편성 횟수에 따라 다름 · 예: 하루 50회면 약 18일 · 넘기기 실패는 경고 후 그대로 덧붙임).
+- **유효 관측** = `rehearsal:false` ∧ `validation:"ok"` ∧ `keylessErrors:0` ∧ `batches` 가 숫자(PLAN 12절 N7 + 대기열을 못 읽은 기록 제외 · sol 지적 medium). 반영 전 기록(새 칸 없음)은 「모름」. 수동 큐(`night-queue.json`) 라운드는 편성기를 안 거쳐 기록 없음(종전과 같음).
+- **시험**: 새 `human-gates-log.test.mjs` 13건(정상 · 꺼진 배치 제외 · 리허설 · 편성 0 · 검증 실패 · 기록 쓰기 실패 3종 · 반쪽 큐 · 끊긴 줄 · 크기 넘김 · 넘기기 실패 · 실제 `selectQueue` 경로 3건 = 정상 0건 / **r5 「채택 기록 실패 때 기록 batches = 실행 대기열」** / 채택 성공) + 기존 `downsync-continue.test.mjs` vm 재료 보강. 엔진 시험 전체 = 파일별 실행에서 이번 변경 전에도 실패하던 7파일(autofinish-e2e · autofinish · decisions · diagnose · e2e-parallel · runtime-pin · worktree-refresh — 실물 저장소·환경 의존·시간 초과)만 같은 모양으로 실패, 나머지 녹색.
+- **교차 검토**: sol 6.2 1회 — high 1(위 adopt) · medium 4(잘린 큐가 유효 관측으로 남음 · 크기 상한/넘기기 실패 무경고 · 끊긴 줄 뒤 다음 줄 손실 · 시험이 실제 경로를 안 봄) 전부 반영. 이어 👤 지시로 **B계정 fable 5.2(노력 high) 최종 검토 1회** — high 0 · 요구 4개 충족 확인 · medium 1(채택본 쓰기 재시도 없음 → `writeFileAtomic`) · low 4(꺼진 배치 셈 · 시험 가짜 오류에 ENOENT · 안 쓰는 인자 · 보존 기간 설명) 전부 반영. **고속 모드는 안 켜짐**(명령줄에 옵션 없음 · `--settings` 의 `fastMode:true` 를 넘겼으나 결과 정보 `speed:"standard"`).
+- **읽는 쪽(O2·O7) 주의(fable 메모 · 결함 아님)**: ⓐ 기록이 안 남는 라운드 = 수동 큐 · 편성기 실패(슬롯 중단) · 하향 동기 충돌 휴면 · `applyOrchestrator` 안 예외 ⓑ guarded 모드에서는 빈 지휘안도 검증을 통과하므로 `batches:0` ∧ `picked>0` 줄이 나올 수 있음 → 「편성 소진」 판정은 PLAN 대로 `picked==0` 으로 볼 것(이번 변경 전부터 있던 동작).
+- **겹침**: 병행 수리 갈래 `auto/2026-12-20-nonstop-floor` 는 아직 원격에 없고(12-20 확인), 그 작업 폴더의 미저장 변경도 `run-night.mjs` 를 건드리지 않음 → 겹침 없음.
+- **러너 반영 필요 = 러너 창 gap-apply**(이 창은 설치본 안 건드림 · 불변식 9). 반영 전까지 O2·O7 은 새 칸을 못 본다.
+- **설치본 반영 순서(👤 12-20 「따로 진행」 · 바닥 수리 창 전달)**: E0 는 바닥 수리(`042bd00` · 12-20 16:26 origin/main·설치본 반영)와 **따로** 넣는다 — 세 러너 모두 `node ~/.claude/skills/batch-24-multiAG/ops/engine-sync-check.mjs --runner <러너 폴더>` 가 0(또는 3)이 된 뒤에만 설치본 갱신·러너 교체 요청. main 반영 땐 `042bd00` 위로 다시 얹는다(E0 는 run-night.mjs·시험만이라 바닥 수리 파일과 안 겹침).
