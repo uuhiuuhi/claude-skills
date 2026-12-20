@@ -5,9 +5,13 @@
 #     며칠도 안 온다. 워커가 0 인 유일한 순간 = run-night 이 「라운드 N 완주」 줄을 찍은 직후다.
 # 순서: 예약 끔(확인) → 경계(또는 lock 부재) 대기 → 러너 트리 정지(확인) → 엔진 장부 커밋 → 잔여물 전부 stash(확인) →
 #       적용 스크립트 실행 → 커밋 → (tools/auto 가 바뀌었으면 런타임 핀 재기록) → 예약을 **원래 상태로** 복구(확인) + 기동.
-# 사용: AUTO_RUNNER_DIR=<러너 폴더> bash gap-apply.sh --go <적용스크립트.sh> "<커밋 메시지>" [--wait-min 180] [--add "경로 …"]
+# 사용: AUTO_RUNNER_DIR=<러너 폴더> bash gap-apply.sh --go <적용스크립트.sh> "<커밋 메시지>" [--wait-min 300] [--add "경로 …"]
 #       AUTO_RUNNER_DIR=<러너 폴더> bash gap-apply.sh --go --hold            # 경계에서 세우기만(재개 안 함 · 릴리스 준비용)
 # 취소: <상태 폴더>/gap-apply.cancel 파일을 만든다.
+# 분리 실행(기본 · 2026-12-20): 부른 셸은 1회성 예약 작업 `<예약작업>-gap-apply` 에 본체를 넘기고 바로 끝난다 — 본체는 작업 스케줄러가
+#   띄우므로 대화 창·그 셸이 닫혀도 같이 죽지 않는다(12-18 사고 근본 원인). 진행은 <상태 폴더>/gap-apply.log 로 본다.
+#   PC 가 꺼지면 본체도 죽는다 — 그때는 끔 표식(waiting)을 보고 감시자가 다음 회차에 예약을 되살린다.
+#   --foreground = 종전처럼 이 셸에서 직접 돈다(시험·분리 실행 본체 전용 · 대화 창에서 쓰지 않는다).
 # 주의: 적용 스크립트는 **사본에서 먼저 검산**하고, 실패 시 비0 으로 끝나게 쓴다.
 #       한 라운드가 --wait-min 보다 길면 「적용 생략」으로 끝난다 — 라운드 길이에 맞춰 넉넉히 주거나 다시 건다.
 #       같은 러너에 이 도구를 **동시에 둘 띄우지 않는다**(유지보수 잠금 <상태 폴더>/gap-apply.lock 이 막는다).
@@ -20,16 +24,22 @@ set -u
 set -o pipefail
 [ "${1:-}" = "--go" ] || { echo "인자 --go 없음 — 아무것도 하지 않음(안전장치)"; exit 0; }
 shift
-HOLD=0; APPLY=""; MSG=""; WAIT_MIN=180; ADD="_bmad-output tools/auto"
-while [ $# -gt 0 ]; do
-  case "$1" in
+# 대기 상한 기본 300분(2026-12-20) — 세 러너 gap-apply.log 실측: 경계 도달 대부분 170분 안 · 최장 266분(lock 없음 512·518분 2건 제외).
+#   종전 180분은 넘치는 라운드가 잦아 지휘 창이 600~720분을 손으로 줬고, 그만큼 표식 시한(=대기+60분)도 길어졌다.
+HOLD=0; APPLY=""; MSG=""; WAIT_MIN=300; ADD="_bmad-output tools/auto"; FOREGROUND=0
+PASS=("$@"); APPLY_IDX=-1   # 분리 실행 본체에 그대로 넘길 인자 · 적용 스크립트 인자의 자리(절대 경로로 바꿀 곳)
+k=0
+while [ $k -lt ${#PASS[@]} ]; do
+  case "${PASS[$k]}" in
     --hold) HOLD=1 ;;
-    --wait-min) WAIT_MIN="$2"; shift ;;
-    --add) ADD="$ADD $2"; shift ;;
-    *) if [ -z "$APPLY" ]; then APPLY="$1"; else MSG="$1"; fi ;;
+    --foreground) FOREGROUND=1 ;;
+    --wait-min) k=$((k + 1)); WAIT_MIN="${PASS[$k]:-}" ;;
+    --add) k=$((k + 1)); ADD="$ADD ${PASS[$k]:-}" ;;
+    *) if [ -z "$APPLY" ]; then APPLY="${PASS[$k]}"; APPLY_IDX=$k; else MSG="${PASS[$k]}"; fi ;;
   esac
-  shift
+  k=$((k + 1))
 done
+[[ "$WAIT_MIN" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "--wait-min 은 1~99999 의 10진 정수(분, 앞자리 0 없이)여야 합니다: '$WAIT_MIN'"; exit 2; }
 if [ "$HOLD" -eq 0 ]; then
   [ -n "$APPLY" ] && [ -n "$MSG" ] || { echo "적용 스크립트와 커밋 메시지가 필요합니다"; exit 2; }
   [ -f "$APPLY" ] || { echo "적용 스크립트 없음: $APPLY"; exit 2; }
@@ -38,6 +48,78 @@ fi
 CANCEL="$STATE/gap-apply.cancel"; MLOCK="$STATE/gap-apply.lock"
 say() { echo "$(date '+%F %T') [gap-apply] $*" | tee -a "$GAPLOG"; }
 psx() { powershell -NoProfile -NonInteractive -Command "$1" | tr -d '\r'; }
+
+pid_alive() { [ -n "${1:-}" ] && [ "$(psx "if (Get-Process -Id $1 -ErrorAction SilentlyContinue) {'1'} else {'0'}")" = "1" ]; }
+# 주인 = pid + 프로세스 시작 시각(2026-12-20 4차 교차 검토) — pid 가 재사용돼도(재부팅·오래 대기) 시작 시각이 달라 남으로 본다.
+# 시각·시한으로 주인을 추정하지 않아 절전·최대 절전 복귀 뒤에도 살아 있는 주인을 죽은 것으로 보지 않는다.
+proc_start() { psx "\$p = Get-Process -Id $1 -ErrorAction SilentlyContinue; if (\$p) { try { \$p.StartTime.ToUniversalTime().ToString('yyyyMMddHHmmssfff') } catch { '' } } else { 'none' }"; }   # 조회 실패 = 빈 값
+owner_alive() {   # $1 = pid · $2 = 기록된 시작 시각(없으면 옛 판 — pid 생존만)
+  [ -n "${1:-}" ] || return 1
+  [ -n "${2:-}" ] || { pid_alive "$1"; return; }
+  local now; now="$(proc_start "$1")"
+  [ "$now" != "none" ] && { [ -z "$now" ] || [ "$now" = "$2" ]; }   # 조회 실패(빈 값)는 산 것으로 — 남의 잠금·표식을 오판해 지우지 않게
+}
+lock_st() { local w; for w in $1; do case "$w" in st=*) echo "${w#st=}"; return ;; esac; done; }
+# 유지보수 잠금이 살아 있다 = 줄의 주인(pid + st=시작 시각)이 살아 있다. 막 만들어져 빈 잠금은 10분 안이면 산 것으로 본다.
+# st= 가 없는 줄 = 옛 gap-apply 잠금 — 종전 기준(pid 생존 + 12시간 안)으로 본다(교체 직후 옛 본체와 겹치지 않게).
+mlock_alive() {
+  [ -f "$MLOCK" ] || return 1
+  local old st; old="$(cat "$MLOCK" 2>/dev/null)" || return 0   # 읽기 실패는 산 것으로(빈 잠금으로 오판해 회수하지 않게)
+  [ -n "$old" ] || { [ -z "$(find "$MLOCK" -mmin +10 2>/dev/null)" ]; return; }
+  st="$(lock_st "$old")"
+  [ -n "$st" ] && [ "$st" != "?" ] && { owner_alive "${old%% *}" "$st"; return; }   # st=? (시작 시각 미상) 은 옛 줄처럼
+  [ -z "$(find "$MLOCK" -mmin +720 2>/dev/null)" ] && pid_alive "${old%% *}"
+}
+# 죽은 잠금 회수(2026-12-20 교차 검토) — 둘(gap-apply·감시자)이 같은 죽은 잠금을 보고 한쪽이 새로 잡은 잠금을 다른 쪽이 지우지 않게,
+# 회수는 <잠금>.reclaim 을 배타 생성한 쪽만 하고 그 안에서 잠금 줄이 처음 본 죽은 줄과 같을 때만 지운다(감시자도 같은 규칙).
+reclaim_dead_mlock() {   # $1 = 처음 본 죽은 잠금 줄 → 0 = 지움
+  local rc=1 R="$MLOCK.reclaim"
+  # 회수 표식은 나이로 지우지 않는다(지우는 사이 다른 쪽이 새로 만든 것을 지우는 경합) — 오래 남으면 감시자가 사람 필요로 올린다.
+  # 주인 판정이 정확해(pid + 시작 시각) 「죽은 줄」의 주인이 회수 도중 되살아나 해제·재획득하는 일은 없다 — 줄 비교 후 삭제로 충분하다.
+  ( set -o noclobber; echo "$$" > "$R" ) 2>/dev/null || return 1
+  local cur; cur="$(cat "$MLOCK" 2>/dev/null)" && [ "$cur" = "$1" ] && rm -f "$MLOCK" && rc=0   # 읽기 실패면 지우지 않는다
+  rm -f "$R"; return $rc
+}
+
+# ── 분리 실행: 본체를 1회성 예약 작업으로 넘기고 이 셸은 끝난다 ─────────────────────────────
+if [ "$FOREGROUND" -eq 0 ]; then
+  RUNNER="$(cd "$RUNNER" && pwd)"; STATE="$(cd "$STATE" && pwd)"   # 예약 작업은 System32 에서 시작한다 — 상대 경로를 절대 경로로
+  GAPLOG="$STATE/gap-apply.log"; MLOCK="$STATE/gap-apply.lock"; CANCEL="$STATE/gap-apply.cancel"
+  DNAME="${GAP_DETACH_TASK:-$TASK-gap-apply}"; LAUNCH="$STATE/gap-apply.launch"
+  SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  # 띄우기 잠금 — 요청 둘이 같은 실행 스크립트·예약 작업을 덮어쓰지 않게(본체가 유지보수 잠금을 잡을 때까지 직렬화)
+  if ! ( set -o noclobber; echo "$$ $(date '+%F %T')" > "$LAUNCH" ) 2>/dev/null; then
+    if [ -z "$(find "$LAUNCH" -mmin +5 2>/dev/null)" ]; then echo "다른 분리 실행 요청이 띄우는 중입니다($LAUNCH) — 아무것도 하지 않음"; exit 2; fi
+    rm -f "$LAUNCH"; ( set -o noclobber; echo "$$ $(date '+%F %T')" > "$LAUNCH" ) 2>/dev/null || { echo "띄우기 잠금을 잡지 못함 — 아무것도 하지 않음"; exit 2; }
+  fi
+  trap 'rm -f "$LAUNCH"' EXIT
+  if mlock_alive; then echo "다른 gap-apply 가 이미 대기 중입니다($MLOCK: $(cat "$MLOCK" 2>/dev/null)) — 아무것도 하지 않음"; exit 2; fi
+  if [ "$APPLY_IDX" -ge 0 ]; then case "$APPLY" in /*|[A-Za-z]:*) ;; *) PASS[$APPLY_IDX]="$(pwd)/$APPLY" ;; esac; fi
+  REQ="$(date +%s)-$$"; DSH="$STATE/gap-apply-detached-$REQ.sh"   # 요청마다 다른 실행 스크립트 — 늦게 뜬 예약이 다른 요청의 인자를 읽지 않게
+  rm -f "$STATE"/gap-apply-detached-*.sh 2>/dev/null   # 지난 요청의 실행 스크립트(띄우기 잠금 안이라 다른 요청 것은 없다)
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'export AUTO_RUNNER_DIR=%q AUTO_BATCH_STATE_DIR=%q AUTO_RUNNER_TASK=%q GAP_REQ_ID=%q PATH=%q\n' "$RUNNER" "$STATE" "$TASK" "$REQ" "$PATH"
+    [ -z "${ENGINE_CANONICAL:-}" ] || printf 'export ENGINE_CANONICAL=%q\n' "$(cd "$ENGINE_CANONICAL" && pwd)"
+    # 화면 출력은 파일로 — 콘솔 없이(conhost --headless) 뜬 본체가 화면 쓰기(tee)에서 멈춘 실측(12-20 시험)
+    printf 'bash %q --go --foreground' "$SELF"; printf ' %q' "${PASS[@]}"; printf ' >> %q 2>&1 < /dev/null\n' "$STATE/gap-apply-detached.out"
+    echo 'rc=$?'   # 본체 종료 코드를 먼저 잡는다(date 가 $? 를 덮어 늘 0 으로 찍히던 결함 · 교차 검토)
+    printf 'echo "$(date "+%%F %%T") [gap-apply] 분리 실행 본체 끝 req=%s exit=$rc" >> %q\n' "$REQ" "$GAPLOG"
+    echo 'exit $rc' 
+  } > "$DSH.tmp" && mv -f "$DSH.tmp" "$DSH" || { echo "분리 실행 스크립트를 쓰지 못함: $DSH — 아무것도 하지 않음"; exit 2; }
+  BASHW="$(cygpath -w "$(command -v bash)")"
+  reg="$(psx "\$ErrorActionPreference = 'Stop'; \$a = New-ScheduledTaskAction -Execute \"\$env:WINDIR\\System32\\conhost.exe\" -Argument '--headless \"$BASHW\" \"$(cygpath -m "$DSH")\"'; \$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; Register-ScheduledTask -TaskName '$DNAME' -Action \$a -Settings \$s -Force | Out-Null; Start-ScheduledTask -TaskName '$DNAME'; 'REGISTERED'" 2>&1)"
+  case "$reg" in *REGISTERED*) ;; *) echo "🔴 분리 실행 예약 작업을 등록·시작하지 못함 — 아무것도 하지 않음: $(echo "$reg" | tail -2 | tr '\n' ' ')"; exit 2 ;; esac
+  for i in $(seq 1 45); do   # 본체가 이 요청 번호로 유지보수 잠금을 잡으면 시작된 것이다
+    case "$(cat "$MLOCK" 2>/dev/null)" in *"req=$REQ"*)
+      now_lock="$(cat "$MLOCK" 2>/dev/null)"; echo "분리 실행 시작 — 예약 작업 '$DNAME' (본체 pid ${now_lock%% *} · 요청 $REQ) · 진행 = $GAPLOG · 취소 = $CANCEL"; exit 0 ;;
+    esac
+    end="$(grep -a "분리 실행 본체 끝 req=$REQ " "$GAPLOG" 2>/dev/null | tail -1)"
+    if [ -n "$end" ]; then rc="${end##*exit=}"; echo "분리 실행 본체가 이미 끝남(exit=$rc) — $GAPLOG 마지막 줄 참고"; tail -3 "$GAPLOG"; exit "${rc:-2}"; fi
+    sleep 2
+  done
+  echo "🔴 분리 실행을 확인하지 못함(90초 안에 본체가 유지보수 잠금을 잡지 않음) — 예약 작업 '$DNAME' 과 $STATE/gap-apply-detached.out 을 볼 것"; exit 2
+fi
 task_enabled() { psx "(Get-ScheduledTask -TaskName '$TASK' -ErrorAction Stop).Settings.Enabled"; }   # True / False / (실패 시 빈 값)
 
 # ── 예약 끔 표식(2026-12-19 · 12-18 실사고 2건: 경계 대기 중 대화 창 종료·PC 종료로 같이 죽어 trap 이 안 돌고 예약이 꺼진 채 23~24시간) ──
@@ -46,29 +128,45 @@ task_enabled() { psx "(Get-ScheduledTask -TaskName '$TASK' -ErrorAction Stop).Se
 # 사람이 일부러 세울 때는 <상태>/runner-paused 파일을 만든다(감시자가 조용히 둔다).
 MARK="$STATE/gap-apply.disabled.json"
 MYPID="$(cat /proc/$$/winpid 2>/dev/null || echo $$)"
-pid_alive() { [ -n "${1:-}" ] && [ "$(psx "if (Get-Process -Id $1 -ErrorAction SilentlyContinue) {'1'} else {'0'}")" = "1" ]; }
+MYSTART="$(proc_start "$MYPID")"
+# 자기 시작 시각을 못 읽으면 잠금·표식에 주인을 정확히 남길 수 없다 — 아무것도 하지 않고 끝낸다(4·5차 교차 검토)
+case "$MYSTART" in ''|none) echo "자기 프로세스 시작 시각을 읽지 못함(pid $MYPID) — 아무것도 하지 않음(잠시 뒤 다시)"; exit 2 ;; esac
 mark_field() { sed -n "s/.*\"$1\":\"\\{0,1\\}\\([^\",}]*\\).*/\\1/p" "$MARK" 2>/dev/null | head -1; }
 write_mark() {   # $1 = 단계(waiting / applying / human / hold)
   local dl; dl="$(date -d "+$((WAIT_MIN + 60)) minutes" '+%FT%T%z' 2>/dev/null || true)"
-  printf '{"winpid":%s,"orig":"%s","phase":"%s","at":"%s","deadline":"%s"}\n' "$MYPID" "$ORIG" "$1" "$(date '+%FT%T%z')" "$dl" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
+  printf '{"winpid":%s,"start":"%s","orig":"%s","phase":"%s","at":"%s","deadline":"%s"}\n' "$MYPID" "$MYSTART" "$ORIG" "$1" "$(date '+%FT%T%z')" "$dl" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
 }
 
 # ── 유지보수 잠금: 같은 러너에 둘이 동시에 끼어들지 않는다 ─────────────────────────────────
-if ! ( set -o noclobber; echo "$MYPID $(date '+%F %T')" > "$MLOCK" ) 2>/dev/null; then
+# 감시자(watchdog)도 예약을 되살릴 때 같은 잠금을 잡는다 — 둘이 같은 표식·예약을 동시에 만지지 않는다.
+LOCKLINE="$MYPID $(date '+%F %T')${GAP_REQ_ID:+ req=$GAP_REQ_ID} st=$MYSTART"   # st = 주인 시작 시각(pid 재사용 구별)
+if ! ( set -o noclobber; echo "$LOCKLINE" > "$MLOCK" ) 2>/dev/null; then
   old="$(cat "$MLOCK" 2>/dev/null)"
-  if pid_alive "${old%% *}" && [ -z "$(find "$MLOCK" -mmin +720 2>/dev/null)" ]; then
-    echo "다른 gap-apply 가 이미 대기 중입니다($MLOCK: $old) — 아무것도 하지 않음"; exit 2
+  if mlock_alive; then
+    echo "다른 gap-apply(또는 되살리는 중인 감시자)가 잠금을 쥐고 있습니다($MLOCK: $old) — 아무것도 하지 않음"; exit 2
   fi
+  reclaim_dead_mlock "$old" || { echo "죽은 유지보수 잠금을 회수하지 못함(다른 쪽이 회수 중 · $MLOCK.reclaim 이 10분 넘게 남아 있으면 회수하다 죽은 흔적이니 사람이 지울 것) — 아무것도 하지 않음"; exit 2; }
   say "주인이 죽은 유지보수 잠금 정리($old)"
-  rm -f "$MLOCK"
-  ( set -o noclobber; echo "$MYPID $(date '+%F %T')" > "$MLOCK" ) 2>/dev/null || { echo "유지보수 잠금을 잡지 못함 — 아무것도 하지 않음"; exit 2; }
+  ( set -o noclobber; echo "$LOCKLINE" > "$MLOCK" ) 2>/dev/null || { echo "유지보수 잠금을 잡지 못함 — 아무것도 하지 않음"; exit 2; }
 fi
+own_mlock() {   # 자기 잠금인가 — 읽기 오류면 1초 간격으로 3번 더 읽는다(일시 오류를 「잠금 잃음」으로 보지 않게 · 6·7차 교차 검토)
+  local cur k
+  for k in 0 1 2 3; do
+    [ "$k" -eq 0 ] || sleep 1
+    cur="$(cat "$MLOCK" 2>/dev/null)" && { [ "$cur" = "$LOCKLINE" ]; return; }
+    [ -e "$MLOCK" ] || return 1
+  done
+  return 1
+}
+drop_mlock() { own_mlock && rm -f "$MLOCK"; return 0; }   # 자기 잠금일 때만 놓는다(남이 회수 뒤 새로 잡은 잠금을 지우지 않게)
 
 ORIG="$(task_enabled || true)"
-case "$ORIG" in True|False) ;; *) rm -f "$MLOCK"; echo "예약작업 '$TASK' 상태를 읽지 못함 — 아무것도 하지 않음"; exit 2 ;; esac
+case "$ORIG" in True|False) ;; *) drop_mlock; echo "예약작업 '$TASK' 상태를 읽지 못함 — 아무것도 하지 않음"; exit 2 ;; esac
 # 앞선 gap-apply 가 경계 대기 중 예약을 끈 채 죽었으면(표식 waiting · 주인 없음) 그때의 원래 상태를 이어받는다 —
 # 종전엔 「예약은 원래 꺼져 있었다 — 끈 채로 둔다」로 끝나 꺼짐이 굳었다(BarosBid 12-19 13:11).
-mark_owner_gone() {   # 주인 pid 가 없거나 시한이 지났다(재부팅 뒤 pid 재사용 대비)
+mark_owner_gone() {   # 주인이 없다 — 시작 시각이 기록된 표식은 pid + 시작 시각으로, 옛 표식은 pid 생존·시한으로(재부팅 뒤 pid 재사용 대비)
+  local st; st="$(mark_field start)"
+  if [ -n "$st" ]; then ! owner_alive "$(mark_field winpid)" "$st"; return; fi
   local dl; dl="$(date -d "$(mark_field deadline)" +%s 2>/dev/null || echo 0)"
   ! pid_alive "$(mark_field winpid)" || { [ "$dl" -gt 0 ] && [ "$(date +%s)" -gt "$dl" ]; }
 }
@@ -77,18 +175,34 @@ if [ "$ORIG" = "False" ] && [ -f "$MARK" ] && [ "$(mark_field phase)" = "waiting
   say "앞선 gap-apply(pid $(mark_field winpid))가 예약을 끈 채 사라졌음 — 원래 상태 $ORIG 를 이어받는다"
 fi
 
+TOUCHED=0       # 예약 끄기를 시도했는지 — 0 이면(표식 쓰기 전 실패) 끝날 때 예약을 건드리지 않는다
 RESUME=1        # 끝날 때 예약을 원래 상태로 되돌릴지(기본 예) — --hold 가 성공했을 때만 0
 SAFE=1          # 작업 트리·프로세스 상태를 확인했는지 — 0 이면 러너를 재개하지 않는다
 restore_task() {
-  rm -f "$MLOCK"
+  local rc=$?
+  restore_task_body || rc=3
+  drop_mlock   # 잠금은 표식 정리까지 끝난 뒤에 놓는다(먼저 놓으면 새 gap-apply·감시자가 끼어든다)
+  exit "$rc"
+}
+restore_task_body() {
+  [ "$TOUCHED" -eq 1 ] || return 0
+  if ! own_mlock; then   # 잠금을 잃었다(다른 쪽이 죽은 것으로 보고 회수) — 표식·예약은 이제 그쪽 몫이라 건드리지 않는다
+    say "🔴 유지보수 잠금을 잃음($(cat "$MLOCK" 2>/dev/null || echo 없음)) — 예약 '$TASK'·끔 표식을 건드리지 않는다. 예약 상태를 사람이 확인할 것"
+    return 1
+  fi
   if [ "$SAFE" -ne 1 ]; then
     [ -f "$MARK" ] && write_mark human   # 감시자가 되살리지 않고 경보만 하게
     say "🔴 상태를 확인하지 못해 러너를 재개하지 않는다 — 예약 '$TASK' 은 꺼진 채다. 러너 폴더의 작업 트리와 남은 프로세스를 사람이 확인한 뒤 Enable/Start-ScheduledTask 할 것"
-    return
+    return 1
   fi
   if [ "$RESUME" -ne 1 ]; then [ -f "$MARK" ] && write_mark hold; return; fi
-  rm -f "$MARK"
-  if [ "$ORIG" != "True" ]; then say "예약은 원래 꺼져 있었다 — 끈 채로 둔다"; return; fi
+  if [ "$ORIG" != "True" ]; then rm -f "$MARK"; say "예약은 원래 꺼져 있었다 — 끈 채로 둔다"; return; fi
+  # 표식은 예약이 **실제로 켜진 것을 확인한 뒤에만** 지운다(2026-12-20) — 종전엔 먼저 지워서 3회 켜기 실패면
+  # 「표식 없는 꺼짐」이 남아 감시자가 되살리지 못하고 경보만 했다. 실패하면 표식을 그대로 둔다(waiting 이면 감시자가 되살린다).
+  # 여기 오면 작업 트리는 확인된 상태다(무접촉 · 커밋 끝 · 되돌림 확인) — 켜기 전에 표식을 waiting 으로 돌려 둔다.
+  # 켜기가 실패해 이 셸이 끝나면 감시자가 다음 회차에 되살린다(종전: applying 이 남아 경보만).
+  local handed=1
+  if [ -f "$MARK" ]; then write_mark waiting || write_mark waiting || { handed=0; say "⚠ 표식을 waiting 으로 돌리지 못함(지금 $(mark_field phase)) — 켜기가 실패하면 감시자는 경보만 한다"; }; fi
   local i now
   for i in 1 2 3; do
     psx "Enable-ScheduledTask -TaskName '$TASK' | Out-Null; Start-ScheduledTask -TaskName '$TASK'" >/dev/null 2>&1 || true
@@ -96,7 +210,12 @@ restore_task() {
     [ "$now" = "True" ] && break
     sleep 5
   done
-  if [ "$now" != "True" ]; then say "🔴 예약 '$TASK' 을 다시 켜지 못함(3회) — 사람이 Enable-ScheduledTask 할 것"; return; fi
+  if [ "$now" != "True" ]; then
+    if [ "$handed" -eq 1 ]; then say "🔴 예약 '$TASK' 을 다시 켜지 못함(3회) — 표식(waiting)을 남겨 둔다(감시자가 되살린다) · 안 되면 사람이 Enable-ScheduledTask"
+    else say "🔴 예약 '$TASK' 을 다시 켜지 못함(3회) · 표식도 $(mark_field phase) 그대로 — 감시자는 경보만 한다 · 사람이 Enable-ScheduledTask 할 것"; fi
+    return 1
+  fi
+  rm -f "$MARK"
   say "예약 다시 켬(확인: Enabled=True)"
   sleep 20
   if [ -f "$LOCK" ]; then
@@ -110,9 +229,11 @@ restore_task() {
 trap restore_task EXIT
 
 rm -f "$CANCEL"
+# 표식을 **먼저** 쓰고 끈다(2026-12-20 교차 검토) — 끈 직후~표식 사이에 PC 가 꺼지면 「표식 없는 꺼짐」이 남아 감시자가 되살리지 못했다.
+write_mark waiting || { say "끔 표식을 쓰지 못함 — 예약을 끄지 않는다"; exit 2; }
+TOUCHED=1
 psx "Disable-ScheduledTask -TaskName '$TASK' | Out-Null" >/dev/null 2>&1 || true
 [ "$(task_enabled || true)" = "False" ] || { say "예약을 끄지 못함 — 아무것도 하지 않음"; exit 2; }
-write_mark waiting
 say "예약 끔(확인) — 라운드 경계 또는 lock 부재 대기(최대 ${WAIT_MIN}분 · 5초 폴링 · 취소 = $CANCEL)"
 
 count_marks() { tr -d '\000' < "$SLOTS" 2>/dev/null | grep -a -c "$ROUND_DONE_MARK" || true; }
@@ -131,7 +252,10 @@ for i in $(seq 1 $((WAIT_MIN * 12))); do
   sleep 5
 done
 if [ "$hit" -eq 0 ]; then say "${WAIT_MIN}분 경과 — 적용 생략(라운드가 더 길다 · 다시 걸 것)"; exit 1; fi
-write_mark applying   # 여기부터 러너 트리를 건드린다 — 중간에 죽으면 감시자는 되살리지 않고 경보만 한다
+own_mlock || { say "🔴 유지보수 잠금을 잃음 — 적용하지 않는다"; exit 3; }
+write_mark applying || { say "적용 표식을 쓰지 못함 — 적용하지 않는다(러너 트리 무접촉 · 재개)"; exit 1; }
+# 여기부터 커밋·되돌림 확인까지 종료 신호(창 닫힘 SIGHUP·SIGTERM·Ctrl+C)를 받으면 작업 트리 상태를 모르므로 재개하지 않는다(교차 검토).
+trap 'SAFE=0; say "🔴 적용 구간에서 종료 신호 — 재개하지 않는다"; exit 3' TERM INT HUP   # 여기부터 러너 트리를 건드린다 — 중간에 죽으면 감시자는 되살리지 않고 경보만 한다
 
 cd "$RUNNER" || { say "러너 폴더로 못 들어감: $RUNNER"; exit 2; }
 LEDGER="_bmad-output/implementation-artifacts/auto-pipeline-logs"
@@ -224,6 +348,7 @@ fi
 if [ -f "$PIN" ] && git show --name-only --format= HEAD | grep -q "^tools/auto/"; then
   after=$(git rev-parse HEAD)
   cp "$PIN" "$PIN.bak-$(date +%Y%m%d-%H%M)"
-  if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else say "🔴 핀 재기록 실패 — 다음 슬롯이 「핀 불일치」로 설 수 있다(백업 $PIN.bak-*)"; fi
+  if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else SAFE=0; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; exit 3; fi
 fi
+trap - TERM INT HUP   # 커밋·핀 재기록까지 끝났다 — 여기부터는 재개해도 안전
 say "완료 — 재개"

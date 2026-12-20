@@ -57,7 +57,7 @@ describe('gap-apply 강제 종료 재현(가짜 예약 스케줄러)', { skip: s
   ].join('\n') + '\n')
   chmodSync(ps, 0o755)
   const env = { ...process.env, AUTO_RUNNER_DIR: posix(runner), AUTO_BATCH_STATE_DIR: posix(state), STUB: posix(stub) }
-  const run = (args) => spawn('bash', ['-c', `PATH="$(cygpath -u "$STUB"):$PATH" exec bash "${GAP}" --go --hold ${args}`], { env, windowsHide: true, stdio: 'ignore' }) // 강제 종료된 본체의 고아 자식이 출력 관을 쥐어 시험 프로세스가 안 끝나지 않게
+  const run = (args) => spawn('bash', ['-c', `PATH="$(cygpath -u "$STUB"):$PATH" exec bash "${GAP}" --go --foreground --hold ${args}`], { env, windowsHide: true, stdio: 'ignore' }) // 강제 종료된 본체의 고아 자식이 출력 관을 쥐어 시험 프로세스가 안 끝나지 않게
   const mark = join(state, 'gap-apply.disabled.json')
   const safe = (f) => { try { return f() } catch { return false } }
   const waitFor = async (cond, ms = 30000) => { const t = Date.now(); while (!safe(cond)) { if (Date.now() - t > ms) throw new Error('시간 초과'); await new Promise((r) => setTimeout(r, 200)) } }

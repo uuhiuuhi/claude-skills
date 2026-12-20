@@ -386,6 +386,40 @@ export function disabledTaskAction({ taskState, marker = null, ownerAlive = fals
   return { action: 'alert', reason: `예약이 ${Math.round(disabledForMin)}분째 꺼져 있고 살아 있는 주체가 없음(${why})` }
 }
 
+/** 되살린 뒤 예약 상태 확인(2026-12-20) — `"<State>|<Settings.Enabled>"` 한 줄을 받는다. 종전엔 `!== 'Disabled'` 라
+ *  상태 조회가 빈 값(실패)이어도 「켜짐 확인」으로 보고 표식을 지웠다. 이제 Enabled=True 이고 State 가 Ready/Running 일 때만 ok. */
+export function taskRestored(out) {
+  const [state = '', enabled = ''] = String(out ?? '').trim().split('|').map((x) => x.trim())
+  return { ok: enabled === 'True' && (state === 'Ready' || state === 'Running'), state, enabled }
+}
+
+/** 「사람 필요」 표시 파일 `<상태>/needs-human.json` 내용(2026-12-20 · 계약 = ops/README.md · 총괄 관리자 읽기 계약 O1 에 맞춤).
+ *  텔레그램 대신 총괄 관리자가 읽어 Claude 앱 푸시로 보낸다. 감시자가 **매 회차** 통째로 다시 쓴다(writtenAt = 생산자 심박 ·
+ *  파일을 지우지 않는다 — 없음 = 미설치). 항목은 지금 하나 — 러너 예약이 꺼진 채 멈췄고 감시자가 스스로 되살리지 못한다
+ *  (경보 판정 또는 되살리기 실패). 해소 = 파일은 새것인데 항목이 사라짐. 같은 고장은 같은 id(project+kind+since). */
+export const NEEDS_HUMAN_VERSION = '2026-12-20'
+export function needsHumanFile({ action, restoreFailed = false, reason = '', project = '', task = '', since = null, now = new Date(), stalledOwner = null } = {}) {
+  const at = (now instanceof Date ? now : new Date(now)).toISOString()
+  const items = []
+  if (action === 'alert' || restoreFailed) {
+    const s = since ?? at
+    items.push({
+      id: `${project}:runner-stopped:${s}`,
+      project,
+      at,
+      kind: 'runner-stopped',
+      since: s,
+      severity: 'high',
+      evidence: `watchdog.log 「예약 꺼짐 점검 — ${restoreFailed ? 'restore(실패)' : action} · ${reason}」 · 예약 ${task}`,
+      // stalledOwner = 시한을 넘겨도 살아 있는 gap-apply(pid) — 그대로 예약을 켜면 멈췄던 적용이 다시 움직여 러너와 겹친다(7차 교차 검토)
+      ask: stalledOwner
+        ? `${project} 러너 예약을 끈 gap-apply(pid ${stalledOwner})가 시한을 넘겨도 끝나지 않습니다 — ① 상태 폴더 gap-apply.disabled.json 의 winpid 가 아직 ${stalledOwner} 인지 확인(다르면 지난 알림 — 아무것도 하지 말 것) ② 그 프로세스 트리를 끝내고(taskkill /PID ${stalledOwner} /T /F) ③ 러너 폴더 작업 트리(git status)와 런타임 핀을 확인하고 ④ 켜기 직전 gap-apply.lock 이 없거나 주인이 죽었는지 다시 본 뒤 Enable-ScheduledTask ${task} 해 주세요.`
+        : `${project} 러너가 멈췄고 스스로 다시 켜지 못합니다 — ${restoreFailed ? '예약 되살리기 실패 · ' : ''}${reason}. 러너 폴더 상태를 확인한 뒤 Enable-ScheduledTask ${task} 해 주세요(일부러 세운 것이면 상태 폴더에 runner-paused 파일).`,
+    })
+  }
+  return { schema: 'needs-human/1', producer: 'watchdog', version: NEEDS_HUMAN_VERSION, writtenAt: at, items }
+}
+
 /** 감시자 「lock-dead」 기본 심박 기한 — 주인 pid 가 죽은 것을 확인한 뒤의 보조 조건이라 짧아도 된다. */
 export const WD_LOCK_DEAD_HB_MS = 30 * 60 * 1000
 

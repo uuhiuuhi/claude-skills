@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, lockDead, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
 import { dirtyPaths, parsePorcelainZ, preserveRunReport, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
@@ -377,18 +377,20 @@ function resolveDownSyncConflicts() {
   return `하향 동기 충돌 ${done.length}파일 해소 완료`
 }
 
+/** @returns {boolean} 실제로 발송됐는지 — 재알림 제한은 발송 성공에만 건다(2026-12-20 · 토큰 없음으로 실패해도 6시간 침묵하던 결함). */
 function notify(text) {
   try {
     const token = readFileSync(join(STATE_DIR, 'telegram-token.txt'), 'utf8').trim()
     const chat = readJson(join(STATE_DIR, 'telegram-chat.json'), {})
     const chatId = chat.chat_id ?? chat.chatId ?? chat.id
-    if (!token || !chatId || DRY) { log(`알림(미발송${DRY ? ' · 리허설' : ''}): ${text.slice(0, 160)}`); return }
+    if (!token || !chatId || DRY) { log(`알림(미발송${DRY ? ' · 리허설' : ''}): ${text.slice(0, 160)}`); return false }
     const body = JSON.stringify({ chat_id: chatId, text: `🐶 감시자 · ${text}`.slice(0, 3800), disable_notification: false })
     const req = telegramCurlRequest(`https://api.telegram.org/bot${token}/sendMessage`, body)
     const r = spawnSync('curl', req.args, { input: req.input, encoding: 'utf8' })
     const sent = telegramSent(r.stdout)
     log(`알림 발송 ${sent ? 'ok' : `fail(exit ${r.status} · ${String(r.stdout ?? '').replace(/\s+/g, ' ').slice(0, 120)})`}: ${text.slice(0, 120)}`)
-  } catch (e) { log(`알림 실패: ${e.message}`) }
+    return sent
+  } catch (e) { log(`알림 실패: ${e.message}`); return false }
 }
 /** 창 차단기 리셋(/resume 동등 · telegram-rules.resetWindowStops 와 같은 모양) — 걸려 있을 때만 쓴다. */
 function resetBreaker(winId, why) {
@@ -567,29 +569,123 @@ if (verdict === 'repeat' || has('--force-restart')) {
 // ── 3. 예약 꺼짐 점검(2026-12-19 · 위 판정과 별개) — gap-apply 가 예약을 끈 채 죽으면 lock 이 없어 위 판정은 「ok」였다(12-18 실사고 2건) ──
 {
   const st = taskState || ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout?.trim()
-  if (st === 'Disabled') wd.disabledSince ??= now().toISOString(); else { delete wd.disabledSince; delete wd.disabledAlertAt }
   const MARK = join(STATE_DIR, 'gap-apply.disabled.json'), MLOCK = join(STATE_DIR, 'gap-apply.lock')
-  const marker = existsSync(MARK) ? readJson(MARK, { phase: 'unreadable' }) : null
   const pidAlive = (pid) => { const n = Number(pid); if (!Number.isInteger(n) || n <= 0) return false; try { process.kill(n, 0); return true } catch (e) { return e?.code !== 'ESRCH' } }
   const beforeDeadline = (iso) => !iso || !(Date.parse(iso) < Date.now())
-  const ownerAlive = Boolean(marker && pidAlive(marker.winpid) && beforeDeadline(marker.deadline))
-  const mlockLine = existsSync(MLOCK) ? readFileSync(MLOCK, 'utf8').trim() : ''
-  const gapLockAlive = Boolean(mlockLine && pidAlive(mlockLine.split(/\s+/)[0]) && (Date.now() - statSync(MLOCK).mtimeMs) < 12 * 3600000)
-  const disabledForMin = wd.disabledSince ? (Date.now() - Date.parse(wd.disabledSince)) / 60000 : 0
-  const d = disabledTaskAction({ taskState: st, marker, ownerAlive, gapLockAlive, humanPause: existsSync(join(STATE_DIR, 'runner-paused')), disabledForMin })
-  if (st === 'Disabled') log(`예약 꺼짐 점검 — ${d.action} · ${d.reason}`)
-  if (d.action === 'restore') {
-    if (DRY) log('(리허설) Enable/Start-ScheduledTask · 표식·잠금 정리')
-    else {
-      const r = ps(`Enable-ScheduledTask -TaskName ${RUNNER_TASK} | Out-Null; Start-ScheduledTask -TaskName ${RUNNER_TASK}`)
-      const ok = ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout?.trim() !== 'Disabled'
-      if (ok) { rmSync(MARK, { force: true }); if (mlockLine && !gapLockAlive) rmSync(MLOCK, { force: true }); delete wd.disabledSince; delete wd.disabledAlertAt }
-      log(`예약 되살리기 exit ${r.status} — ${ok ? '켜짐 확인' : '🔴 여전히 꺼짐'}`)
-      notify(ok ? `예약이 꺼진 채 남아 있어 되살렸습니다 — ${d.reason}` : `🔴 예약 되살리기 실패 — ${d.reason} · 사람이 Enable-ScheduledTask ${RUNNER_TASK} 할 것`)
+  const readMarker = () => existsSync(MARK) ? readJson(MARK, { phase: 'unreadable' }) : null
+  // 주인 = pid + 프로세스 시작 시각(2026-12-20 4차 교차 검토 · gap-apply 의 proc_start 와 같은 형식). 조회 실패(null)는 산 것으로 — 남의 것을 오판해 지우지 않게.
+  const procStart = (pid) => {
+    const n = Number(pid); if (!Number.isInteger(n) || n <= 0) return 'none'
+    const r = ps(`$p = Get-Process -Id ${n} -ErrorAction SilentlyContinue; if ($p) { try { $p.StartTime.ToUniversalTime().ToString('yyyyMMddHHmmssfff') } catch { '' } } else { 'none' }`)
+    const out = r.status === 0 ? String(r.stdout ?? '').trim() : ''
+    return out || null
+  }
+  const startAlive = (pid, st) => { const now = procStart(pid); return now === null || now === st }
+  // 시작 시각이 기록된 표식은 pid + 시작 시각으로(시한 무관 · 절전 복귀에도 안전) · 옛 표식은 pid 생존 + 시한(재부팅 뒤 pid 재사용 대비)
+  const ownerOf = (m) => Boolean(m && (m.start ? startAlive(m.winpid, String(m.start)) : (pidAlive(m.winpid) && beforeDeadline(m.deadline))))
+  // 없으면 '' (읽는 사이 정상 해제) · 그 밖의 읽기 오류는 null = 산 것으로(빈 잠금으로 오판해 회수하지 않게 · 5차 교차 검토)
+  const readLock = () => { try { return readFileSync(MLOCK, 'utf8').trim() } catch (e) { return e?.code === 'ENOENT' ? '' : null } }
+  // 잠금 나이 — 없으면 Infinity, 그 밖의 입출력 오류는 0(산 것으로 본다 · 오류를 「죽음」으로 보고 회수하지 않는다)
+  const lockAgeMs = (p = MLOCK) => { try { return Date.now() - statSync(p).mtimeMs } catch (e) { return e?.code === 'ENOENT' ? Infinity : 0 } }
+  // gap-apply 의 mlock_alive 와 같은 기준: 줄의 주인(pid + st=시작 시각)이 살아 있다 · 막 만들어진 빈 잠금은 10분 안이면 산 것
+  // st= 가 없는 줄 = 옛 gap-apply 잠금 — 종전 기준(pid 생존 + 12시간 안)
+  const LOCK_FRESH_MS = 10 * 60000
+  const lockLineAlive = (line) => {
+    if (line === null) return true
+    if (!line) return lockAgeMs() < LOCK_FRESH_MS
+    const pid = line.split(/\s+/)[0], st = /(?:^|\s)st=(\S+)/.exec(line)?.[1]
+    if (st && st !== '?') return startAlive(pid, st)
+    return lockAgeMs() < 12 * 3600000 && pidAlive(pid)
+  }
+  /** gap-apply 와 같은 유지보수 잠금(2026-12-20 교차 검토) — 되살리기·표식 정리를 gap-apply 와 직렬화한다.
+   *  죽은 잠금 회수는 gap-apply 의 reclaim_dead_mlock 과 같은 규칙: <잠금>.reclaim 을 배타 생성한 쪽만, 처음 본 죽은 줄과 같을 때만 지운다.
+   *  @returns {{line?:string, busy?:boolean, error?:string}} line = 잡음 · busy = 정상 경합(다음 회차) · error = 잠금 입출력 오류(경보 대상) */
+  const takeGapLock = () => {
+    const me = procStart(process.pid)
+    if (!me || me === 'none') return { busy: true } // 자기 시작 시각을 못 읽으면 잡지 않는다(다음 회차 · 3시간 넘게 보류면 사람 필요)
+    const line = `${process.pid} ${stamp()} watchdog st=${me}`
+    for (let t = 0; t < 2; t++) {
+      try { writeFileSync(MLOCK, line + '\n', { flag: 'wx' }); return { line } } catch (e) {
+        if (e?.code !== 'EEXIST') return { error: `${e?.code ?? ''} ${e?.message ?? e}` }
+        const cur = readLock()
+        if (lockLineAlive(cur)) return { busy: true } // 빈 잠금도 10분 안이면 산 것(막 만들어지는 중)
+        const R = MLOCK + '.reclaim'
+        // 회수 표식은 나이로 지우지 않는다(경합) — 10분 넘게 남으면 회수하다 죽은 흔적이니 사람 필요로 올린다.
+        try { writeFileSync(R, String(process.pid), { flag: 'wx' }) } catch (e2) {
+          if (e2?.code !== 'EEXIST') return { error: `${e2?.code ?? ''} ${e2?.message ?? e2}` }
+          return lockAgeMs(R) > LOCK_FRESH_MS ? { error: `회수 표식 ${R} 이 10분 넘게 남음 — 회수하다 죽은 흔적(사람이 지울 것)` } : { busy: true }
+        }
+        try { if (cur !== null && readLock() === cur) { rmSync(MLOCK, { force: true }); log(`주인이 죽은 gap-apply 잠금 정리(${cur || '빈 잠금'})`) } } catch (e3) { return { error: `${e3?.code ?? ''} ${e3?.message ?? e3}` } } finally { try { rmSync(R, { force: true }) } catch { /* 다음 회차에 오래된 회수 표식으로 잡힌다 */ } }
+      }
     }
-  } else if (d.action === 'alert' && !(wd.disabledAlertAt && Date.now() - Date.parse(wd.disabledAlertAt) < 6 * 3600000)) {
-    wd.disabledAlertAt = now().toISOString()
-    notify(`🔴 러너 예약이 꺼진 채 멈춰 있습니다 — ${d.reason}. 확인 뒤 Enable-ScheduledTask ${RUNNER_TASK}(일부러 세운 것이면 ${join(STATE_DIR, 'runner-paused')} 파일을 만들면 조용해집니다)`)
+    return { busy: true }
+  }
+  // 해제 실패는 일지에 남긴다 — 이 감시자가 끝나면 주인(pid + 시작 시각)이 죽은 것이 되어 다음 회차·gap-apply 가 회수한다.
+  const dropGapLock = (line) => { try { if (readLock() === line) rmSync(MLOCK, { force: true }) } catch (e) { log(`gap-apply 잠금 해제 실패(${e?.code ?? e}) — 다음 회차에 죽은 잠금으로 회수된다`) } }
+  const queryTask = () => taskRestored(ps(`$t = Get-ScheduledTask -TaskName ${RUNNER_TASK}; "$($t.State)|$($t.Settings.Enabled)"`).stdout)
+  if (!['Ready', 'Running', 'Disabled', 'Queued'].includes(st)) {
+    // 조회 실패(빈 값·Unknown)를 「켜짐」으로 보지 않는다 — 꺼짐 시각·사람 필요 항목·표식을 그대로 둔다(심박도 안 쓴다 → 오래가면 총괄이 「경보 경로 고장」으로 본다).
+    log(`예약 꺼짐 점검(${NEEDS_HUMAN_VERSION}) — 판정 보류 · 예약 상태를 읽지 못함(${st || '빈 값'})`)
+  } else {
+    if (st === 'Disabled') wd.disabledSince ??= now().toISOString(); else { delete wd.disabledSince; delete wd.disabledAlertAt }
+    const marker = readMarker()
+    const ownerAlive = ownerOf(marker)
+    const mlockLine = readLock()
+    const gapLockAlive = lockLineAlive(mlockLine)
+    const disabledForMin = wd.disabledSince ? (Date.now() - Date.parse(wd.disabledSince)) / 60000 : 0
+    const d = disabledTaskAction({ taskState: st, marker, ownerAlive, gapLockAlive, humanPause: existsSync(join(STATE_DIR, 'runner-paused')), disabledForMin })
+    // 주인 판정 불능(시작 시각 조회 실패 · 잠금 읽기 실패)으로 「산 것」이라 둔 채 예약이 3시간 넘게 꺼져 있으면 사람 필요로 올린다(5차 교차 검토)
+    const ownerUnknown = () => Boolean((marker?.start && procStart(marker.winpid) === null) || mlockLine === null || (/(?:^|\s)st=(\S+)/.test(mlockLine ?? '') && procStart(String(mlockLine).split(/\s+/)[0]) === null))
+    // 매 회차 한 줄(2026-12-20) — 「반영 확인」(ops/engine-sync-check.mjs)이 판 표시가 붙은 이 줄로 새 감시자가 실제로 도는지 본다.
+    log(`예약 꺼짐 점검(${NEEDS_HUMAN_VERSION}) — ${d.action} · ${d.reason}`)
+    let restoreFailed = false, stalledOwner = null
+    if (st === 'Disabled' && d.action === 'none' && !existsSync(join(STATE_DIR, 'runner-paused'))) {
+      // 끈 주체가 살아 있어도 표식 시한(대기 상한 + 60분 · 적용 단계는 적용 시작부터 다시 셈)을 넘겼으면 멈춘 것으로 보고 사람 필요로 올린다 —
+      // 살아 있는 gap-apply 를 앞질러 되살리지는 않는다(표식·잠금 보존 · 6차 교차 검토: 시작 시각 판정으로 시한이 빠져 경보가 영영 안 나던 결함).
+      if (ownerAlive && marker?.start && !beforeDeadline(marker.deadline)) { restoreFailed = true; stalledOwner = marker.winpid; log(`🔴 끈 gap-apply(pid ${marker.winpid} · ${marker.phase})가 시한(${marker.deadline})을 넘겨도 끝나지 않음 — 사람 필요로 올린다`) }
+      else if (disabledForMin >= 180 && ownerUnknown()) { restoreFailed = true; log('🔴 예약이 3시간 넘게 꺼져 있는데 끈 주체의 생존을 판정하지 못함(시작 시각·잠금 읽기 실패) — 사람 필요로 올린다') }
+    }
+    if (d.action === 'restore') {
+      if (DRY) log('(리허설) Enable/Start-ScheduledTask · 표식·잠금 정리')
+      else {
+        const lk = takeGapLock(), held = lk.line
+        const again = held ? readMarker() : null
+        if (lk.error) { restoreFailed = true; log(`🔴 되살리기 못 함 — 유지보수 잠금 입출력 오류(${lk.error})`) }
+        else if (!held) {
+          log('되살리기 보류 — 다른 쪽이 유지보수 잠금을 쥐고 있음(다음 회차에 다시 본다)')
+          if (disabledForMin >= 180) { restoreFailed = true; log('🔴 되살리기가 3시간 넘게 보류됨 — 사람 필요로 올린다') }
+        } else if (existsSync(join(STATE_DIR, 'runner-paused')) || !again || again.phase !== 'waiting' || again.orig !== 'True' || String(again.winpid) !== String(marker.winpid) || ownerOf(again)) {
+          log('되살리기 보류 — 잠금을 잡는 사이 표식·사람 정지 표식이 바뀜'); dropGapLock(held)
+        } else {
+          const r = ps(`Enable-ScheduledTask -TaskName ${RUNNER_TASK} | Out-Null; Start-ScheduledTask -TaskName ${RUNNER_TASK}`)
+          // 표식은 Enabled=True · State Ready/Running 을 **명시적으로** 확인한 뒤에만 지운다 — 조회 실패(빈 값)를 켜짐으로 보지 않는다.
+          const chk = queryTask()
+          if (chk.ok) { rmSync(MARK, { force: true }); delete wd.disabledSince; delete wd.disabledAlertAt }
+          else restoreFailed = true
+          dropGapLock(held)
+          log(`예약 되살리기 exit ${r.status} — ${chk.ok ? '켜짐 확인' : `🔴 켜짐을 확인하지 못함(State=${chk.state || '?'} · Enabled=${chk.enabled || '?'}) · 표식 유지`}`)
+          notify(chk.ok ? `예약이 꺼진 채 남아 있어 되살렸습니다 — ${d.reason}` : `🔴 예약 되살리기 실패 — ${d.reason} · 사람이 Enable-ScheduledTask ${RUNNER_TASK} 할 것`)
+        }
+      }
+    } else if (d.action === 'alert' && !(wd.disabledAlertAt && Date.now() - Date.parse(wd.disabledAlertAt) < 6 * 3600000)) {
+      if (notify(`🔴 러너 예약이 꺼진 채 멈춰 있습니다 — ${d.reason}. 확인 뒤 Enable-ScheduledTask ${RUNNER_TASK}(일부러 세운 것이면 ${join(STATE_DIR, 'runner-paused')} 파일을 만들면 조용해집니다)`)) wd.disabledAlertAt = now().toISOString()
+    } else if (d.action === 'none' && st !== 'Disabled' && marker && !ownerAlive && !gapLockAlive && !DRY) {
+      // 예약은 켜졌는데 주인 없는 표식이 남음(되살린 직후 Queued 로 표식을 못 지운 경우 등) — 켜짐을 명시 확인한 뒤 정리한다.
+      const held = takeGapLock().line
+      if (held) {
+        const again = readMarker()
+        if (again && String(again.winpid) === String(marker.winpid) && !ownerOf(again) && queryTask().ok) { rmSync(MARK, { force: true }); log(`예약은 켜져 있고 주인 없는 끔 표식(pid ${marker.winpid} · ${marker.phase})만 남아 정리`) }
+        dropGapLock(held)
+      }
+    }
+    // 「사람 필요」 표시 파일 — 매 회차 통째로 다시 쓴다(writtenAt = 감시자 심박 · 지우지 않음 · 계약 = ops/README.md).
+    // 읽어서 Claude 앱 푸시로 보내는 쪽은 총괄 관리자. 해소 = 항목이 빈 새 파일.
+    const NH = join(STATE_DIR, 'needs-human.json')
+    const nh = needsHumanFile({ action: d.action, restoreFailed, reason: d.reason, project: PROJECT, task: RUNNER_TASK, since: wd.disabledSince ?? null, stalledOwner })
+    if (nh.items.length) log(`사람 필요 표시 — ${NH} (${nh.items.map((x) => x.id).join(' · ')})`)
+    if (!DRY) {
+      try { writeFileSync(NH + '.tmp', JSON.stringify(nh, null, 2) + '\n'); renameSync(NH + '.tmp', NH) } catch (e) { log(`needs-human.json 기록 실패: ${e?.message ?? e}`) }
+    }
   }
 }
 if (!DRY) writeFileSync(WD_STATE, JSON.stringify(wd, null, 2))
