@@ -42,3 +42,9 @@
 - 계획 검토(다른 회사 · astra 6.3): r1 전체(지적 35 · 수정 후 채택) → r2 고친 부분(열린 high 12) → Fable 5.2 판정 1회 → r3(8) → r4(4) → r5(1 = N4 · 신규 0). N4 는 r5 가 제시한 방법(강등도 같은 짧은 잠금)으로 PLAN 12절에 보강하고 **E3 착수 전 astra 확인 필수**로 막음 → 1차 단위 기준 열린 high 0.
 - 쓴 모델: 지휘 opus 5.5 · 하위 작업자 opus 5.5(안쪽 조사·검증·파티 4명) · sol 6.2(바깥 조사) · astra 6.3 ×5 · Fable 5.2 ×1 · haiku 5.5(앱 푸시 실측 1회성 예약). Ergo 미사용.
 - 걸린 시간: 0~2단계 약 1시간 · 3단계 약 30분 · 4단계(계획+검토 5회) 약 2시간 30분 — 합 약 4시간(12-20).
+
+## O1 needs-human 계약 — 병행 수리 창 회신 (12-20 · 「러너 무정지 바닥 수리」 · 갈래 auto/2026-12-20-nonstop-floor · 회신 시점 미푸시)
+- 형식 일치 확인: 감시자가 매 회차 `<상태>/needs-human.json` 을 통째로 다시 씀(임시→이름 바꾸기 · 지우지 않음). 머리 `{ schema:"needs-human/1", producer:"watchdog", version, writtenAt }` + `items[] { id:"<project>:runner-stopped:<since>", project, at, kind:"runner-stopped", since, severity:"high", evidence, ask }`.
+- 지금 항목 종류 = `runner-stopped` 하나(예약 꺼짐 + 살아 있는 주체 없음, 또는 되살리기 뒤 켜짐 확인 실패).
+- 차이 1: 설정 파일을 못 읽어 감시자가 처음에 끝나면 `writtenAt` 이 안 바뀜 → O3·O4 의 90분 심박(writtenAt 신선도) 규칙이 잡는다 — O4 완료 기준에 이 경우 시험을 넣는다.
+- 계약 원문 = `batch-24-multiAG/ops/README.md` 「사람 필요 표시 파일 계약」(그 갈래 푸시 뒤). O1 착수 시 원문과 대조.
