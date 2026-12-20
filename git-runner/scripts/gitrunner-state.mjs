@@ -62,12 +62,27 @@ export function writePhase(G, id, mode, phase, reqPath) {
   return rec
 }
 
-/** 부작용 진입 표식 — 이미 있으면 그대로(단조) · 처음이면 무엇·시각을 적는다 */
+/**
+ * 부작용 진입 표식 — 이미 있으면 그대로(단조) · 처음이면 무엇·시각을 적는다.
+ * 같은 id 의 부작용 이력도 따로 남긴다(side-effect-ledger.jsonl · 원장 먼저 = 표식 쓰기가 실패해도 이력은 닫힌 쪽) — held 재투입이 본다(sol E1 #1)
+ */
 export function writeSideEffect(G, id, what) {
   const p = join(G, 'running', `${id}.side-effect`)
   if (existsSync(p)) return false
+  const reqHash = tryJson(join(G, 'running', `${id}.phase.json`))?.reqHash ?? null
+  appendDurable(join(G, 'side-effect-ledger.jsonl'), JSON.stringify({ id, reqHash, what, at: now() }))
   writeDurable(p, JSON.stringify({ id, what, at: now() }) + '\n')
   return true
+}
+/** 같은 id 의 부작용 이력이 있나 — 원장이 깨졌으면 있다고 본다(닫힌 쪽) */
+export function hadSideEffect(G, id) {
+  const p = join(G, 'side-effect-ledger.jsonl')
+  if (!existsSync(p)) return false
+  for (const l of readFileSync(p, 'utf8').split('\n')) {
+    if (!l.trim()) continue
+    try { if (JSON.parse(l).id === id) return true } catch { return true }
+  }
+  return false
 }
 
 /**
@@ -155,8 +170,13 @@ export function recover(G, W, hooks = {}) {
     } else {
       mkdirSync(Q, { recursive: true })
       for (const f of Object.values(fs)) renameSync(join(R, f), join(Q, `${ts}.${f}`))
-      writeAtomic(join(Q, `${ts}.${d.id}.why.txt`), `${d.why}\n`)
-      statusLine(G, d.id, 'quarantine', d.why)
+      // 부작용 뒤 중단인데 같은 id 가 대기열에도 있으면 그 사본도 격리 — 이번 회차가 집어 다시 배포하지 않게(sol E1 #1)
+      const e = entries[d.id]; let why = d.why
+      if ((e.sideEffect || PHASES.indexOf(e.phase?.phase) >= PUSHING) && existsSync(join(G, 'queue', `${d.id}.json`))) {
+        renameSync(join(G, 'queue', `${d.id}.json`), join(Q, `${ts}.${d.id}.queue-copy.json`)); why = `${d.why} · 대기열의 같은 id 사본도 격리`
+      }
+      writeAtomic(join(Q, `${ts}.${d.id}.why.txt`), `${why}\n`)
+      statusLine(G, d.id, 'quarantine', why)
     }
     done.push(d)
   }
@@ -176,7 +196,7 @@ export function readLedger(G) {
 }
 
 /** held 재투입 자격(순수 함수) — 하나라도 어긋나면 이유 문장 · 자격이면 null */
-export function retryRefusal({ id, reqBuf, req, result, phase, sideEffect, ledger, conflict }) {
+export function retryRefusal({ id, reqBuf, req, result, phase, sideEffect, history = false, ledger, conflict }) {
   if (!req || !reqBuf) return '요청서 없음/깨짐'
   if (!result?.result) return '결과 파일 없음/깨짐'
   const r = result.result
@@ -189,6 +209,7 @@ export function retryRefusal({ id, reqBuf, req, result, phase, sideEffect, ledge
   const pi = PHASES.indexOf(phase.phase)
   if (pi < 0 || pi > PHASES.indexOf('fetched')) return `가져오기 단계 뒤의 멈춤(${phase.phase})`
   if (sideEffect) return '부작용 진입 표식 있음'
+  if (history) return '이 id 는 앞서 부작용(main 푸시·운영 변경) 이력이 있음 — 깃러너 창 몫'
   const { result: _r, ...copy } = result
   if (JSON.stringify(copy) !== JSON.stringify(req)) return '결과 파일의 요청 사본과 요청서가 다름'
   const hit = APPROVAL_KEYS.filter((k) => req[k] != null && req[k] !== false && req[k] !== '')
@@ -206,6 +227,12 @@ export function retryRefusal({ id, reqBuf, req, result, phase, sideEffect, ledge
  */
 export function retryHeld(G, hooks = {}) {
   const H = join(G, 'held'); const out = []
+  for (const e of readLedger(G) ?? []) {  // 이동 직후 중단으로 남은 결과·단계 파일 정리(요청서는 이미 queue 로 감)
+    if (existsSync(join(H, `${e.id}.json`)) || !existsSync(join(H, `${e.id}.result.json`))) continue
+    const A = join(G, 'retried'); mkdirSync(A, { recursive: true }); const ts = stamp()
+    for (const s of ['result.json', 'phase']) if (existsSync(join(H, `${e.id}.${s}`))) renameSync(join(H, `${e.id}.${s}`), join(A, `${e.id}.${ts}.${s}`))
+    if (existsSync(join(H, `${e.id}.retry`))) unlinkSync(join(H, `${e.id}.retry`))
+  }
   for (const f of ls(H)) {
     const m = /^(.+)\.retry$/.exec(f); if (!m) continue
     const id = m[1]
@@ -216,7 +243,7 @@ export function retryHeld(G, hooks = {}) {
     const sideEffect = existsSync(join(H, `${id}.side-effect`))
     const ledger = readLedger(G)
     const conflict = ['queue', 'running'].some((d) => existsSync(join(G, d, `${id}.json`)))
-    const why = retryRefusal({ id, reqBuf, req, result, phase, sideEffect, ledger, conflict })
+    const why = retryRefusal({ id, reqBuf, req, result, phase, sideEffect, history: hadSideEffect(G, id), ledger, conflict })
     if (why) {
       unlinkSync(join(H, f))
       statusLine(G, id, 'held', `자동 재투입 안 함 — ${why}`)
@@ -226,6 +253,11 @@ export function retryHeld(G, hooks = {}) {
     hooks.after?.('ledger', id)
     renameSync(join(H, `${id}.json`), join(G, 'queue', `${id}.json`)); hooks.after?.('moved', id)
     const A = join(G, 'retried'); mkdirSync(A, { recursive: true }); const ts = stamp()
+    // 검사한 내용과 옮긴 내용이 같은지 한 번 더(검사와 이동 사이에 누가 held 파일을 바꿨으면 격리 · sol E1 medium)
+    if (sha256(readFileSync(join(G, 'queue', `${id}.json`))) !== sha256(reqBuf)) {
+      mkdirSync(join(G, 'quarantine'), { recursive: true }); renameSync(join(G, 'queue', `${id}.json`), join(G, 'quarantine', `${ts}.${id}.json`))
+      unlinkSync(join(H, f)); statusLine(G, id, 'quarantine', '재투입 도중 요청서 내용이 바뀜 — 격리'); out.push({ id, retried: false, why: '내용 바뀜' }); continue
+    }
     for (const s of ['result.json', 'phase']) if (existsSync(join(H, `${id}.${s}`))) renameSync(join(H, `${id}.${s}`), join(A, `${id}.${ts}.${s}`))
     unlinkSync(join(H, f))
     statusLine(G, id, 'retried', '일시 실패(E_FETCH) 자동 재투입 1회 — 판정 절차를 처음부터 다시 거침')
@@ -239,15 +271,18 @@ export function retryHeld(G, hooks = {}) {
  * last = 가장 최근 done 결과의 result 칸 { main(H), logHead(LH), logPushed, logParent, logFiles } · remote = 원격 main SHA
  * open = running/ 에 남은 요청 수 + 부작용 표식 수 · 반환 { verdict: 'match'|'undetermined'|'in-progress'|'unknown', reason }
  */
-export function judgeEvidence({ last, remote, open = 0 }) {
+export function judgeEvidence({ last, remote, open = 0, statusOk = true }) {
+  if (open === null) return { verdict: 'undetermined', reason: 'running/ 읽기 실패' }
   if (open > 0) return { verdict: 'in-progress', reason: `반영 진행 중(running/ 미완료 ${open})` }
   if (!last) return { verdict: 'unknown', reason: '성공 기록 없음' }
+  if (!statusOk) return { verdict: 'undetermined', reason: '결과 파일과 STATUS.log 성공 줄이 맞지 않음(H·LH 전체 번호)' }
+  if (last.logPushed !== 'yes' && last.logPushed !== 'no') return { verdict: 'undetermined', reason: `기록 푸시 성공 여부 없음(${last.logPushed ?? '칸 없음'})` }
   if (!SHA.test(remote ?? '')) return { verdict: 'undetermined', reason: '원격 main 확인 실패' }
   const H = last.main; const LH = last.logHead
   if (!SHA.test(H ?? '')) return { verdict: 'undetermined', reason: '성공 기록에 배포 커밋 H 전체 번호 없음(옛 기록)' }
   if (last.logPushed === 'yes') {
     if (!SHA.test(LH ?? '')) return { verdict: 'undetermined', reason: '기록 푸시 성공인데 LH 전체 번호 없음' }
-    if (last.logParent !== H) return { verdict: 'undetermined', reason: 'LH 의 부모가 H 가 아님(기록 푸시 중 다른 커밋이 끼어듦 — 그 커밋의 배포 증거 없음)' }
+    if (last.logParent !== H) return { verdict: 'undetermined', reason: 'LH 의 부모가 정확히 H 하나가 아님(기록 푸시 중 다른 커밋이 끼어듦 · 병합 · 기록 커밋 실패 — 배포 증거 없음)' }
     const files = String(last.logFiles ?? '').split(',').filter(Boolean)
     if (!files.length || files.some((f) => f !== RELEASE_LOG)) return { verdict: 'undetermined', reason: `LH 가 RELEASE-LOG 밖 파일을 바꿈(${files.join(' ') || '목록 없음'})` }
     return remote === LH ? { verdict: 'match', reason: '원격 main = LH(기록 푸시 성공) · LH 부모 = H · 기록 파일만' } : { verdict: 'undetermined', reason: '원격 main ≠ LH(다른 경로가 main 을 움직임)' }
@@ -256,16 +291,23 @@ export function judgeEvidence({ last, remote, open = 0 }) {
 }
 
 export function evidence(G, W) {
-  let last = null; let lastAt = ''
+  let last = null; let lastAt = ''; let lastId = null
   for (const f of ls(join(G, 'done'))) {
     if (!f.endsWith('.result.json')) continue
-    const r = tryJson(join(G, 'done', f))?.result
-    if (r?.status === 'done' && String(r.at) > lastAt) { last = r; lastAt = String(r.at) }
+    const x = tryJson(join(G, 'done', f)); const r = x?.result
+    if (r?.status === 'done' && String(r.at) > lastAt) { last = r; lastAt = String(r.at); lastId = x.id }
   }
-  const run = ls(join(G, 'running'))
-  const open = run.filter((f) => /\.json$/.test(f) && !/\.(phase|result)\.json$/.test(f)).length + run.filter((f) => f.endsWith('.side-effect')).length
+  let open = null
+  try { const run = readdirSync(join(G, 'running')); open = run.filter((f) => /\.json$/.test(f) && !/\.(phase|result)\.json$/.test(f)).length + run.filter((f) => f.endsWith('.side-effect')).length } catch { /* 읽기 실패 = 판정 불가 */ }
+  // STATUS.log 의 그 요청 마지막 성공 줄이 결과 파일의 H·LH 전체 번호를 담고 있어야(결과만 있고 기록 전에 죽은 경우를 거름)
+  let statusOk = true
+  if (last) {
+    let st = ''; try { st = readFileSync(join(G, 'STATUS.log'), 'utf8') } catch { /* 없음 */ }
+    const line = st.split('\n').filter((l) => l.includes(` · ${lastId} · done · `)).pop() ?? ''
+    statusOk = Boolean(line) && line.includes(`main ${last.main}`) && (!last.logHead || line.includes(`기록 ${last.logHead}`))
+  }
   const remote = remoteMain(W)
-  return { ...judgeEvidence({ last, remote, open }), remoteMain: remote, H: last?.main ?? null, LH: last?.logHead ?? null, logPushed: last?.logPushed ?? null, lastAt: lastAt || null }
+  return { ...judgeEvidence({ last, remote, open, statusOk }), remoteMain: remote, H: last?.main ?? null, LH: last?.logHead ?? null, logPushed: last?.logPushed ?? null, lastAt: lastAt || null, lastId }
 }
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href

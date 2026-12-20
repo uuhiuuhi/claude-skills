@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { classifyRunning, judgeEvidence, readLedger, recover, RELEASE_LOG, retryHeld, retryRefusal, sha256, writePhase, writeSideEffect } from './gitrunner-state.mjs'
+import { classifyRunning, hadSideEffect, judgeEvidence, readLedger, recover, RELEASE_LOG, retryHeld, retryRefusal, sha256, writePhase, writeSideEffect } from './gitrunner-state.mjs'
 
 const C40 = 'a'.repeat(40)
 function mkG() {
@@ -190,7 +190,7 @@ test('반영 증거 — 기록 푸시 성공: 원격 = LH ∧ LH 부모 = H ∧ 
   const last = { main: H, logHead: LH, logPushed: 'yes', logParent: H, logFiles: RELEASE_LOG }
   assert.equal(judgeEvidence({ last, remote: LH }).verdict, 'match')
   assert.equal(judgeEvidence({ last, remote: H }).verdict, 'undetermined')
-  assert.match(judgeEvidence({ last: { ...last, logParent: X }, remote: LH }).reason, /부모가 H 가 아님/)
+  assert.match(judgeEvidence({ last: { ...last, logParent: X }, remote: LH }).reason, /부모가 정확히 H 하나가 아님/)
   assert.match(judgeEvidence({ last: { ...last, logFiles: `${RELEASE_LOG},src/a.ts` }, remote: LH }).reason, /RELEASE-LOG 밖/)
   assert.equal(judgeEvidence({ last: { ...last, logHead: 'abc' }, remote: LH }).verdict, 'undetermined')
 })
@@ -204,4 +204,42 @@ test('반영 증거 — 진행 중·옛 기록·원격 실패·기록 없음', (
   assert.match(judgeEvidence({ last: { main: H.slice(0, 9), logPushed: 'no' }, remote: H }).reason, /옛 기록/)
   assert.match(judgeEvidence({ last: { main: H, logPushed: 'no' }, remote: null }).reason, /원격/)
   assert.equal(judgeEvidence({ last: null, remote: H }).verdict, 'unknown')
+})
+
+// ── sol E1 검토 반영
+test('부작용 이력 — 표식을 쓰면 원장에도 남고, 그 id 의 held E_FETCH 는 재투입 안 함', () => {
+  const G = mkG(); putRunning(G, 'se2', { phase: 'checked' }); writeSideEffect(G, 'se2', 'main 푸시 시도')
+  assert.ok(hadSideEffect(G, 'se2')); assert.ok(!hadSideEffect(G, 'zz'))
+  const G2 = mkG(); putHeld(G2, 'se2'); writeFileSync(join(G2, 'side-effect-ledger.jsonl'), JSON.stringify({ id: 'se2' }) + '\n')
+  assert.match(retryHeld(G2)[0].why, /부작용.*이력/)
+  writeFileSync(join(G2, 'side-effect-ledger.jsonl'), '{"id":"se'); putHeld(G2, 'other')
+  assert.match(retryHeld(G2).find((x) => x.id === 'other').why, /이력/) // 깨진 원장 = 이력 있다고 봄
+})
+
+test('고아 복구 — 부작용 뒤 중단 + 대기열에 같은 id 사본 → 사본도 격리(다시 배포 안 함)', () => {
+  const G = mkG(); putRunning(G, 'dq', { phase: 'web', sideEffect: true })
+  writeFileSync(join(G, 'queue', 'dq.json'), JSON.stringify(REQ('dq')))
+  const d = recover(G, null)
+  assert.equal(d[0].action, 'quarantine'); assert.deepEqual(files(G, 'queue'), [])
+  assert.ok(files(G, 'quarantine').some((f) => f.endsWith('dq.queue-copy.json')))
+  assert.match(status(G), /대기열의 같은 id 사본도 격리/)
+})
+
+test('재투입 — 검사와 이동 사이에 요청서가 바뀌면 격리 · 이동 직후 종료 뒤 남은 결과는 다음 회차가 정리', () => {
+  const G = mkG(); putHeld(G, 'sw')
+  const r = retryHeld(G, { after: (s) => { if (s === 'ledger') writeFileSync(join(G, 'held', 'sw.json'), JSON.stringify(REQ('sw', { summary: '바뀜' }))) } })
+  assert.equal(r[0].retried, false); assert.deepEqual(files(G, 'queue'), []); assert.ok(files(G, 'quarantine').some((f) => f.endsWith('sw.json')))
+  const G2 = mkG(); putHeld(G2, 'mv')
+  assert.throws(() => retryHeld(G2, { after: (s) => { if (s === 'moved') throw new Error('죽음') } }))
+  assert.deepEqual(files(G2, 'queue'), ['mv.json']); assert.ok(files(G2, 'held').includes('mv.result.json'))
+  retryHeld(G2)
+  assert.deepEqual(files(G2, 'held'), []); assert.ok(files(G2, 'retried').some((f) => f.endsWith('result.json')))
+})
+
+test('반영 증거 — STATUS 줄 불일치·푸시 여부 없음·running 읽기 실패·부모 둘 = 판정 불가', () => {
+  const last = { main: H, logHead: LH, logPushed: 'yes', logParent: H, logFiles: RELEASE_LOG }
+  assert.match(judgeEvidence({ last, remote: LH, statusOk: false }).reason, /STATUS/)
+  assert.match(judgeEvidence({ last: { ...last, logPushed: undefined }, remote: LH }).reason, /성공 여부 없음/)
+  assert.match(judgeEvidence({ last, remote: LH, open: null }).reason, /읽기 실패/)
+  assert.equal(judgeEvidence({ last: { ...last, logParent: `${H} ${X}` }, remote: LH }).verdict, 'undetermined')
 })

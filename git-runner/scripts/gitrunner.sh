@@ -20,26 +20,33 @@ PROD=eubtqkueostvgmvschfa; DEV=dahsgpporxvdstqayqla; SITE=https://baro.jngsystem
 SB="/c/Users/user/.baroos-auto/bin/supabase.exe"  # 11-17: npx 임시 폴더가 지워져 멈춤 → 고정 폴더 복사본(3.1.0 · 앱 제어 허용판)
 LIB="$G/gitrunner-lib.mjs"; ST="$G/gitrunner-state.mjs"; DRY=${GR_DRY:-0}
 DRYREQ=0; [ "$DRY" = 1 ] && [ -n "${GR_DRY_REQ:-}" ] && DRYREQ=1
+# 연습 파일만 주고 GR_DRY=1 을 빠뜨리면 실제 배포·고아 복구로 돌 수 있다 — 잠금 전에 멈춘다(sol E1 #2)
+[ -n "${GR_DRY_REQ:-}" ] && [ "$DRY" != 1 ] && { echo "GR_DRY_REQ 는 GR_DRY=1 과 함께만 쓴다 — 실제 배포로 돌지 않게 멈춤" >&2; exit 2; }
 PRE=0  # 미리 검사 표시(아래 배포 안 하는 시간에만 1) — 바깥 환경값을 물려받지 않는다(sol r1)
 SEND_EF="outbox-dispatch marketing-publish"  # 👤 11-12: 발송 담당 서버 기능 — 👤 11-29 C안: 알림 이름표 줄 더하기만이면 자동 · 발송 논리가 바뀌면 👤 업무 확인(절대 제약 1)
 mkdir -p "$G/queue" "$G/running" "$G/done" "$G/held" "$G/logs" "$G/dry"
 LOG="$G/logs/gitrunner-$(date +%Y%m%d).log"
 say() { echo "$(date '+%F %T') [깃러너] $*" | tee -a "$LOG"; }
 
-# ── 잠금(동시에 하나만 · E1 = PLAN 12절 #3) — 보조 프로세스가 lock.file 을 공유 없음으로 쥐고 이 bash 가 끝날 때까지 유지.
+# ── 잠금(동시에 하나만 · E1 = PLAN 12절 #3) — 보조 프로세스가 lock.file 을 공유 없음으로 쥐고 이 bash 와 그 자식이 모두 끝날 때까지 유지.
 #   프로세스가 죽으면 OS 가 핸들을 푼다(넘겨받기 경로 없음) · 못 잡으면 이 회차는 그냥 끝 · 보조만 죽으면 다음 실행이 파일 안 주인 기록을 보고 물러난다
 WINPID=$(cat /proc/$$/winpid 2>/dev/null); LKP=""; LKS="$G/lock.st.$$"
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$G/gitrunner-lock.ps1")" -Path "$(cygpath -w "$G/lock.file")" -Owner "${WINPID:-0}" > "$LKS" 2>/dev/null &
 LKP=$!; trap 'kill $LKP 2>/dev/null; rm -f "$LKS"' EXIT
-for _ in $(seq 1 150); do grep -qE '^(LOCKED|BUSY|OWNER_ALIVE|NO_OWNER)' "$LKS" 2>/dev/null && break; kill -0 $LKP 2>/dev/null || break; sleep 0.2; done
+for _ in $(seq 1 150); do grep -qE '^(LOCKED|BUSY|OWNER_ALIVE|NO_OWNER|NO_JOB)' "$LKS" 2>/dev/null && break; kill -0 $LKP 2>/dev/null || break; sleep 0.2; done
 LKR=$(head -1 "$LKS" 2>/dev/null | tr -d '\r'); rm -f "$LKS"
 [ "$LKR" = LOCKED ] || exit 0
-# 옛 판(mkdir lock 폴더) 실행이 아직 돌고 있으면 물러난다 — 바꿔치기 직후 한 번만 의미 있음
-if [ -d "$G/lock" ]; then
-  op=$(cat "$G/lock/pid" 2>/dev/null)
-  if [ -n "$op" ] && { kill -0 "$op" 2>/dev/null || powershell -NoProfile -Command "if (Get-Process -Id $op -ErrorAction SilentlyContinue) {exit 0} else {exit 1}"; }; then exit 0; fi
-  rm -rf "$G/lock"
+# ── 전환기 호환(sol E1 #4): 옛 판은 mkdir lock 폴더만 안다 — 새 판도 옛 규칙 그대로 그 폴더를 잡아 옛 판 실행과 서로 배제한다
+#   (새 판끼리는 위 파일 핸들이 먼저 배제 · 모든 설치본이 새 판이 된 뒤 다음 판에서 이 덩어리를 뺀다)
+OLDLK="$G/lock"
+if ! mkdir "$OLDLK" 2>/dev/null; then
+  op=$(cat "$OLDLK/pid" 2>/dev/null)
+  if [ -z "$op" ]; then  # 옛 판이 폴더만 만들고 pid 를 아직 못 쓴 순간일 수 있다 — 10분 안이면 물러남
+    [ $(( $(date +%s) - $(stat -c %Y "$OLDLK" 2>/dev/null || echo 0) )) -lt 600 ] && exit 0
+  elif kill -0 "$op" 2>/dev/null || powershell -NoProfile -Command "if (Get-Process -Id $op -ErrorAction SilentlyContinue) {exit 0} else {exit 1}"; then exit 0; fi
+  say "옛 잠금 폴더 정리(pid ${op:-없음} · 죽음)"; rm -rf "$OLDLK"; mkdir "$OLDLK" || exit 0
 fi
+echo $$ > "$OLDLK/pid"; trap 'rm -rf "$OLDLK"; kill $LKP 2>/dev/null; rm -f "$LKS"' EXIT
 # ── 잠금 직후 매번(E1 ⓒⓓ): running/ 고아 판정(real·표식 없음·단계 < pushing 만 queue · 나머지 격리/held) → held 의 E_FETCH 1회 재투입
 #   연습 기동(GR_DRY=1)은 이 경로 자체를 끈다(N2) · 실패해도 이 단계만 건너뛴다(같은 id 덮어쓰기는 아래 집기 검사가 막음)
 if [ "$DRY" != 1 ]; then
@@ -467,5 +474,5 @@ done
 git push -q origin "refs/tags/$TAG" >>"$LOG" 2>&1
 [ -f "$B/downsync-conflict.json" ] && DS="러너 하향 동기 충돌 해소 요청 있음($B/downsync-conflict.json)" || DS=""
 # 반영 증거 재료(R3-2·R4-1): 배포 커밋 H · 기록 커밋 LH 전체 번호 · LH 의 부모 · LH 가 바꾼 파일(재시도 중 다른 커밋이 끼면 부모 ≠ H)
-LHP=$(git rev-parse -q --verify "$LH^" 2>/dev/null); LHF=$(git diff --name-only "$LH^" "$LH" 2>/dev/null | paste -sd,)
+LHP=$(git rev-list --parents -n1 "$LH" 2>/dev/null | cut -s -d' ' -f2-); LHF=$(git diff --name-only --no-renames "$LH^" "$LH" 2>/dev/null | paste -sd,)  # 부모 = 공백으로 전부(정확히 H 하나여야) · 이름 바꾸기는 양쪽 경로
 finish done "main $H · 기록 $LH(푸시 $PUSHED · 부모 $( [ "$LHP" = "$H" ] && echo '= H' || echo "≠ H ${LHP:0:9}")) · 배포 ${VER:0:8} · DB $(echo $APPLIED | wc -w)${DS:+ · $DS}" "version=$VER" "main=$H" "tag=$TAG" "bundle=$BUNDLE" "logPushed=$PUSHED" "logHead=$LH" "logParent=$LHP" "logFiles=$LHF"

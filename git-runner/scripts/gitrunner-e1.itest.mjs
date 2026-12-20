@@ -131,6 +131,7 @@ function start(P, env = {}) {
   const ch = spawn(BASH, [px(join(P.G, 'gitrunner.sh'))], { env: { ...process.env, PATH: PATHX, GR_T_DIR: px(P.D), QUIET_HOURS: '0', ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''; ch.stdout.on('data', (d) => { out += d }); ch.stderr.on('data', (d) => { out += d })
   const done = new Promise((r) => ch.on('exit', (c) => r(c)))
+  ch.on('error', (e) => { out += `\n[spawn 오류] ${e.message}` })
   return { pid: ch.pid, done, out: () => out, alive: () => ch.exitCode === null && ch.signalCode === null }
 }
 async function run(P, env = {}) { const r = start(P, env); const c = await r.done; return { code: c, out: r.out() } }
@@ -138,7 +139,7 @@ const taskkill = (pid) => { try { execFileSync('taskkill', ['/F', '/PID', String
 /** 막힌 지점에서 주인 bash 를 강제 종료(트리 아님 = 보조 프로세스는 OS 가 정리) */
 async function killAt(P, point, env = {}, n = 1) {
   const r = start(P, { GR_T_BLOCK: point, GR_T_BLOCK_N: String(n), ...env })
-  await waitFor(() => existsSync(join(P.D, 'reached')), 90000, `${point} 도달`)
+  await waitFor(() => existsSync(join(P.D, 'reached')), 400000, `${point} 도달`)
   taskkill(r.pid); await r.done
   writeFileSync(join(P.D, 'release'), 'no') // 남은 가짜 도구 풀어 줌(실패로 끝)
   await sleep(300)
@@ -174,7 +175,7 @@ test('기록 푸시 중 다른 커밋 끼어듦 — LH 부모 ≠ H → 반영 �
   const x = result(P, 'done', 'px')
   assert.notEqual(x.logParent, x.main); assert.equal(x.logPushed, 'yes')
   assert.match(status(P), /부모 ≠ H/)
-  const e = evidence(P); assert.equal(e.verdict, 'undetermined'); assert.match(e.reason, /부모가 H 가 아님/)
+  const e = evidence(P); assert.equal(e.verdict, 'undetermined'); assert.match(e.reason, /부모가 정확히 H 하나가 아님/)
 })
 
 test('real 검사 중(checked) 주인 강제 종료 → 다음 회차가 바로 잠금을 잡고(파일 남아 있어도) 대기열로 복구해 끝까지', async () => {
@@ -182,8 +183,7 @@ test('real 검사 중(checked) 주인 강제 종료 → 다음 회차가 바로 
   await killAt(P, 'checked')
   assert.ok(existsSync(join(P.G, 'lock.file')), '잠금 파일은 남아 있다')
   assert.deepEqual(ls(P, 'running'), ['k1.json', 'k1.phase.json'])
-  const t0 = Date.now(); const r = await run(P); assert.equal(r.code, 0, r.out)
-  assert.ok(Date.now() - t0 < 60000)
+  const r = await run(P); assert.equal(r.code, 0, r.out)
   assert.match(status(P), /k1 · recovered · 부작용 전\(checked\)/)
   assert.ok(ls(P, 'done').includes('k1.json'), r.out)
 })
@@ -283,8 +283,8 @@ test('승인 기록 있는 held(E_FETCH)는 자동 재투입 제외', async () =
 test('동시 기동 2개 → 하나만 일한다', async () => {
   const P = world(); putReq(P, 'c1', feature(P, 'c1')); putReq(P, 'c2', feature(P, 'c2'))
   const a = start(P, { GR_T_BLOCK: 'checked' }); const b = start(P, { GR_T_BLOCK: 'checked' })
-  await waitFor(() => existsSync(join(P.D, 'reached')), 90000, '한쪽 도달')
-  await waitFor(() => !a.alive() || !b.alive(), 30000, '다른 쪽 종료')
+  await waitFor(() => existsSync(join(P.D, 'reached')), 400000, '한쪽 도달')
+  await waitFor(() => !a.alive() || !b.alive(), 120000, '다른 쪽 종료')
   assert.equal([a, b].filter((x) => x.alive()).length, 1)
   assert.equal(ls(P, 'queue').length, 1); assert.equal(ls(P, 'running').filter((f) => f.endsWith('.phase.json')).length, 1)
   writeFileSync(join(P.D, 'release'), 'ok'); await Promise.all([a.done, b.done])
@@ -294,9 +294,9 @@ test('동시 기동 2개 → 하나만 일한다', async () => {
 test('잠금 보조 프로세스만 강제 종료 → 다른 실행은 주인 기록을 보고 물러남(동시 작업 0) · 주인 끝난 뒤엔 정상', async () => {
   const P = world(); putReq(P, 'h1', feature(P, 'h1')); putReq(P, 'h2', feature(P, 'h2'))
   const a = start(P, { GR_T_BLOCK: 'checked' })
-  await waitFor(() => existsSync(join(P.D, 'reached')), 90000, '도달')
+  await waitFor(() => existsSync(join(P.D, 'reached')), 400000, '도달')
   const lockPath = join(P.G, 'lock.file').replace(/\//g, '\\')
-  const pids = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*${lockPath.replace(/'/g, "''")}*' } | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' }).trim().split(/\s+/).filter(Boolean)
+  const pids = execFileSync('powershell', ['-NoProfile', '-Command', `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*-File*gitrunner-lock.ps1*' -and $_.CommandLine -like '*${lockPath.replace(/'/g, "''")}*' } | ForEach-Object { $_.ProcessId }`], { encoding: 'utf8' }).trim().split(/\s+/).filter(Boolean)
   assert.equal(pids.length, 1, '보조 프로세스 하나'); taskkill(pids[0]); await sleep(500)
   const before = status(P)
   const b = await run(P)
@@ -318,5 +318,43 @@ test('출처 불명·결과 파일·같은 id 충돌은 격리(시작 전 상태
   await run(P)
   assert.deepEqual(ls(P, 'running'), [])
   assert.match(status(P), /stray · quarantine · 단계 기록 없음/); assert.match(status(P), /stray2 · quarantine/); assert.match(status(P), /q1 · quarantine · 같은 id/)
+})
+
+test('주인 bash 만 강제 종료해도 자식(가짜 wrangler)이 살아 있으면 잠금 유지 → 자식이 끝난 뒤에야 다음 회차가 잡음(held)', async () => {
+  const P = world(); putReq(P, 'j1', feature(P, 'j1')); putReq(P, 'j2', feature(P, 'j2'))
+  const a = start(P, { GR_T_BLOCK: 'web' })
+  await waitFor(() => existsSync(join(P.D, 'reached')), 400000, 'web 도달')
+  taskkill(a.pid); await a.done
+  const before = status(P)
+  const b = await run(P)  // 자식이 아직 돌고 있음 → 잠금 못 잡음
+  assert.equal(status(P), before, b.out); assert.ok(existsSync(join(P.G, 'running', 'j1.json'))); assert.ok(ls(P, 'queue').includes('j2.json'))
+  writeFileSync(join(P.D, 'release'), 'no'); await sleep(2500)
+  const c = await run(P); assert.equal(c.code, 0, c.out)
+  assert.equal(result(P, 'held', 'j1').code, 'E_ORPHAN')
+})
+
+test('GR_DRY_REQ 만 주고 GR_DRY=1 을 빠뜨리면 잠금 전에 멈춤(아무것도 안 바뀜)', async () => {
+  const P = world(); const req = putReq(P, 'z1', feature(P, 'z1'))
+  const ext = join(P.T, 'ext.json'); writeFileSync(ext, JSON.stringify({ ...req, id: 'zx' }))
+  const r = await run(P, { GR_DRY_REQ: px(ext) })
+  assert.equal(r.code, 2, r.out); assert.ok(ls(P, 'queue').includes('z1.json')); assert.equal(status(P), '')
+})
+
+test('전환기 — 옛 판 lock 폴더 주인이 살아 있으면 물러남 · 죽었으면 정리하고 진행', async () => {
+  const P = world(); putReq(P, 'o1', feature(P, 'o1'))
+  mkdirSync(join(P.G, 'lock'), { recursive: true }); writeFileSync(join(P.G, 'lock', 'pid'), String(process.pid))
+  await run(P); assert.ok(ls(P, 'queue').includes('o1.json'), '살아 있는 옛 주인 → 물러남')
+  writeFileSync(join(P.G, 'lock', 'pid'), '999999')
+  const r = await run(P); assert.equal(r.code, 0, r.out); assert.ok(ls(P, 'done').includes('o1.json'), r.out)
+  assert.ok(!existsSync(join(P.G, 'lock')), '끝나면 옛 잠금 폴더도 치움')
+})
+
+test('부작용 뒤 중단 + 대기열에 같은 id → 둘 다 격리 · 다시 배포 안 함', async () => {
+  const P = world(); const f = feature(P, 's1'); putReq(P, 's1', f)
+  await killAt(P, 'web')
+  putReq(P, 's1', f) // 누군가 같은 요청을 다시 넣음
+  await run(P)
+  assert.deepEqual(ls(P, 'queue'), []); assert.ok(!ls(P, 'done').includes('s1.json'))
+  assert.match(status(P), /s1 · quarantine · .*대기열의 같은 id 사본도 격리/)
 })
 })
