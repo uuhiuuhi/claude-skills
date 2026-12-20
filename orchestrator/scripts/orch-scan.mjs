@@ -289,7 +289,7 @@ export function readNeedsHumanLocal(path, { now = Date.now(), project = null } =
 }
 
 // ── 편성기 관측(E0 의 human-gates.log.jsonl) ───────────────────────────────────
-/** 유효 관측 = rehearsal:false ∧ validation 'ok' ∧ keylessErrors 0 (PLAN 12절 N7).
+/** 유효 관측 = rehearsal:false ∧ validation 'ok' ∧ keylessErrors 0 ∧ batches 숫자 (PLAN 12절 N7 · E0 형식 메모).
  *  칸 이름 = E0 의 writeHumanGates 기록(at·runId·rehearsal·validation('ok'|'fail'|'missing')·validationErrors·keylessErrors·batches·picked·excluded). */
 export function validObservation(o) {
   if (!o || typeof o !== 'object') return { ok: false, why: '줄이 객체가 아님' }
@@ -297,6 +297,7 @@ export function validObservation(o) {
   if (o.validation !== 'ok') return { ok: false, why: `validation ${o.validation === undefined ? '칸 없음' : `「${o.validation}」`}` }
   if (typeof o.keylessErrors !== 'number') return { ok: false, why: '키 없는 오류 수 모름' } // null 을 0 으로 읽지 않는다
   if (o.keylessErrors !== 0) return { ok: false, why: `키 없는 오류 ${o.keylessErrors}` }
+  if (typeof o.batches !== 'number') return { ok: false, why: '배치 수 모름(대기열 파일 못 읽음)' } // E0 형식 메모: batches null = 유효 관측 아님
   if (!Number.isFinite(Date.parse(o.at))) return { ok: false, why: 'at 없음' }
   return { ok: true }
 }

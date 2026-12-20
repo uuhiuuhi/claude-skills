@@ -71,7 +71,7 @@
 
 ## O2 결과 — 상태 수집 스크립트 `orch-scan.mjs` (12-20 · 갈래 auto/2026-12-20-orch-o2)
 - **만든 것**: `orchestrator/projects.json`(세 프로젝트 clone↔state 짝 · 원격 저장소 · 반영 방식 명시 · 환경변수 무시) + `orchestrator/scripts/orch-scan.mjs`(LLM 0 · 파일 쓰기 0 · 결과 JSON 표준 출력 1건 · git 은 log/show/rev-list/rev-parse/ls-remote/merge-base/cat-file/config 만) + `orch-scan.test.mjs`(가짜 상태 폴더 8종 · 시험 17개 전부 통과).
-- **수집 항목**: 감시자 판정(같은 회차 진단·판정 짝 · 판정 줄 90분 = 감시자 멈춤) ↔ 현황판(dev-status) 참고 지표 분리 · 날짜별 done 차이 · 종류별 손 넘김(틈 적용 feed/engine/ledger/unblock/other · 러너일감 요청서 · 깃러너 손 기록) · 편성 관측(E0 `human-gates.log.jsonl` 의 `rehearsal:false ∧ validation:ok ∧ keylessErrors===0` 줄만 · 미래 시각·runId 중복 제외 · 스냅샷은 runId 가 유효 일지에 있을 때만 판정용) · needs-human · 깃러너 대기열 · 러너일감 대기열(일반·orch·rejected·frozen) · 회고 대기(엔진 `epicsDueForRetro`·`retroConfig` 그대로 import) · 반영 상태(운영선/main-merge/깃러너 창) · 경보 경로. 자료 부족은 0 이 아니라 `{unknown:true, why}` 로 내고 `unknowns` 목록에 모은다.
+- **수집 항목**: 감시자 판정(같은 회차 진단·판정 짝 · 판정 줄 90분 = 감시자 멈춤) ↔ 현황판(dev-status) 참고 지표 분리 · 날짜별 done 차이 · 종류별 손 넘김(틈 적용 feed/engine/ledger/unblock/other · 러너일감 요청서 · 깃러너 손 기록) · 편성 관측(E0 `human-gates.log.jsonl` 의 `rehearsal:false ∧ validation:ok ∧ keylessErrors===0 ∧ batches 숫자` 줄만 — E0 형식 메모와 대조 · 미래 시각·runId 중복 제외 · 스냅샷은 runId 가 유효 일지에 있을 때만 판정용) · needs-human · 깃러너 대기열 · 러너일감 대기열(일반·orch·rejected·frozen) · 회고 대기(엔진 `epicsDueForRetro`·`retroConfig` 그대로 import) · 반영 상태(운영선/main-merge/깃러너 창) · 경보 경로. 자료 부족은 0 이 아니라 `{unknown:true, why}` 로 내고 `unknowns` 목록에 모은다.
 - **실제 1회 실행(12-20 15시대 · 현황판 포함 약 5분 · `--no-devstatus` 약 46초)** — research-inside D 재현:
 
 | 항목 | Baroos | BarosOne | BarosBid | D 와 |
