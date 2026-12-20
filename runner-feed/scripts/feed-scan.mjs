@@ -7,13 +7,14 @@
 //
 // 이 파일은 프로젝트 파일을 **쓰지 않는다**. `--out <폴더>` 를 주면 그 폴더에만 report.md · request.json 을 쓴다
 // (폴더가 프로젝트 저장소 안이면 거부). 요청서를 러너 대기열에 넣는 것은 SKILL.md 절차(사람·러너 창 확인 뒤)다.
+// 요청서 양식 = v2(runner-feed/request/2 · references/REQUEST-FORM.md) — 넣기 전 `request-lib.mjs validate` 통과 필수.
 //
 // 이미 있는 기능은 러너 엔진(batch-24-multiAG/engine)의 것을 그대로 쓴다:
 //   parseSprint(상태표) · parallelHazardsExtended(File List 겹침) · parseDependsOn(선행) · needsHuman/buildQuestion/renderQuestion(사람 질문)
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, relative, isAbsolute } from 'node:path'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync, realpathSync } from 'node:fs'
+import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 
@@ -24,8 +25,11 @@ const { parseSprint } = await eng('story-ledger.mjs')
 const { parallelHazardsExtended } = await eng('conflicts.mjs')
 const { parseDependsOn } = await eng('plan-dag.mjs')
 const { needsHuman, buildQuestion, renderQuestion, pendingKeys } = await eng('decisions.mjs')
+const { SCHEMA_V2, retroFingerprint, sprintStatuses, isDone, lfLines } = await import(pathToFileURL(join(HERE, 'request-lib.mjs')).href)
 
-export const REQUEST_SCHEMA = 'runner-feed/request/1'
+// v2(2026-12-20 · E2): 받는 쪽 검사기 = request-lib.mjs validate · 기준 = 40자리 커밋(작업 트리 기준 금지)
+// · 「기준 커밋 판 후보」와 「지금 사람 게이트」를 따로 읽어 대조한다(PLAN 10절 N10).
+export const REQUEST_SCHEMA = SCHEMA_V2
 
 // ── 미룬 작업 원장 ───────────────────────────────────────────────────────────
 const isItem = (l) => /^- /.test(l)
@@ -88,7 +92,8 @@ export function openRetroActions(text) {
     if (/^\S/.test(l) && !/^```/.test(l)) break
     if (/^```/.test(l)) break
     const s = /^\s*-\s*epic:\s*(\d+)/.exec(l)
-    if (s) { cur = { epic: Number(s[1]) }; out.push(cur); continue }
+    // actionNo = 그 에픽 안 조치 순번(닫힌 것 포함 · 재검사 기준)
+    if (s) { cur = { epic: Number(s[1]), actionNo: out.filter((x) => x.epic === Number(s[1])).length + 1 }; out.push(cur); continue }
     const kv = /^\s+(action|owner|status):\s*"?(.*?)"?\s*$/.exec(l)
     if (kv && cur) cur[kv[1]] = kv[2]
   }
@@ -98,9 +103,10 @@ export function openRetroActions(text) {
 /** 상태표 주석에 사람 몫(👤 · 결정 대기 · 이연 · 승인 대기)이 적힌, 아직 안 끝난 스토리. */
 export function humanHeldStories(sprintText) {
   const out = []
-  for (const l of String(sprintText ?? '').split('\n')) {
+  for (const l of lfLines(sprintText)) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review)\s+#(.*)$/.exec(l)
-    if (m && /👤|결정 대기|이연|승인 대기|사람 게이트|사람 몫|⏸\s*사람\(/.test(m[3])) out.push({ key: m[1], why: m[3].replace(/[*`]/g, '').trim().slice(0, 160) })
+    const note = m ? m[3].replace(/⏸\s*단계\s*B\([^)]*\)/g, '') : '' // ② 단계 B 표식 안의 👤 는 사람 몫이 아니다(단계 A 가 돈다 · astra M7)
+    if (m && /👤|결정 대기|이연|승인 대기|사람 게이트|사람 몫|⏸\s*사람\(/.test(note)) out.push({ key: m[1], why: m[3].replace(/[*`]/g, '').trim().slice(0, 160) })
   }
   return out
 }
@@ -144,14 +150,16 @@ export function pickCandidates({ items, baseItems = [], now, base = new Map(), c
     const v = humanVerdict(x)
     if (v.ask) { human.push({ item: x, verdict: v, why }); continue }
     const hold = new Set()
-    const srcSt = x.story ? now.get(x.story)?.status : null
-    if (x.story && srcSt && srcSt !== 'done') hold.add(x.story)
+    // 출처 스토리는 기준 판 상태와 관계없이 늘 doneGate — 받는 쪽이 **지금** 상태표에서 정확히 done 인지 다시 본다
+    // (done-pending·짧은 키 중복·기준 뒤 되돌림을 생성기가 done 으로 오인해 조건을 지우지 않게 · astra H4)
+    if (x.story && now.has(x.story)) hold.add(x.story)
     const others = active.filter((s) => shortOf(s.key) !== x.story)
     for (const s of others) {
       const r = parallelHazardsExtended([x.files, s.files], { rules: [] })
       if (!r.parallelOk) hold.add(shortOf(s.key))
     }
-    candidates.push({ line: x.line, head: x.head, story: x.story, severity: x.severity, fiveCat: x.fiveCat, files: x.files, why, holdUntilDone: [...hold].sort() })
+    // doneGate = 출처 스토리·같은 파일 스토리가 「실제 done」 이 될 때까지 등재하지 않는다(v1 holdUntilDone 의 뜻 그대로 · full 모드 review 충족과 무관)
+    candidates.push({ line: x.line, head: x.head, story: x.story, severity: x.severity, fiveCat: x.fiveCat, files: x.files, why, doneGate: [...hold].sort() })
   }
   return { candidates, human }
 }
@@ -190,41 +198,131 @@ export function loadAdapter(path) {
   return a
 }
 
-export function scan({ adapter, at = null, since = null, carry = [] }) {
-  const rd = reader(adapter.repo, at)
-  const rdBase = since ? reader(adapter.repo, since) : null
-  const sprint = rd(adapter.sprintStatus) ?? ''
+/** 커밋 이름 → 40자리(읽기만). 못 찾으면 null. */
+export function resolveCommit(repo, ref) {
+  const git = (...a) => execFileSync('git', ['--no-optional-locks', '-C', repo, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  try {
+    // 러너 클론이 git 저장소가 아니면 상위 폴더 저장소의 HEAD 를 잘못 집는다 — 저장소 뿌리가 그 폴더일 때만
+    if (resolve(git('rev-parse', '--show-toplevel')).toLowerCase() !== resolve(repo).toLowerCase()) return null
+    return git('rev-parse', '--verify', '--quiet', `${ref}^{commit}`) || null
+  } catch { return null }
+}
+function dirtyFiles(repo, rels) {
+  try { return execFileSync('git', ['--no-optional-locks', '-C', repo, 'status', '--porcelain', '--', ...rels.filter(Boolean)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').filter(Boolean).map((l) => l.slice(3)) } catch { return [] }
+}
+
+/**
+ * 기준 커밋 판 후보 ↔ 지금 사람 게이트 대조(PLAN 10절 N10). 기준 커밋을 지정해도 그 뒤에 걸린 사람 게이트를 놓치지 않는다.
+ *  출처 스토리나 doneGate 선행이 **지금** 사람 몫이면 후보에 waitsOnHuman 표시(빼지 않는다 — 사람 몫 판정 글자 규칙이 넓어
+ *  후보를 놓치지 않게 · 묶는 창이 보고 정한다). blocked = 그중 출처 스토리 자체가 사람 몫인 후보(보고용).
+ * @param gateKeys human-gates.json 의 지금 게이트 키(② 단계 B 는 단계 A 가 돌므로 넣지 않는다)
+ */
+/** 상태표에서 사람 몫으로 멈춘 짧은 키 — 주석 글자(👤·결정 대기 등) + 편성기 판정(③ ⏸사람(…) · 옛 「⏸ 러너 편성 제외」 optOut · sol M4). */
+export function humanHeldKeys(sprintText) {
+  const rows = parseSprint(String(sprintText ?? '')).filter((r) => r.status !== 'done' && (r.optOut || r.gates?.human?.length))
+  return new Set([...humanHeldStories(sprintText).map((x) => shortOf(x.key)), ...rows.map((r) => shortOf(r.key))])
+}
+
+export function gateCheck({ candidates = [], basisSprint = '', nowSprint = '', gateKeys = [], basisGateKeys = [] }) {
+  const heldAt = new Set([...humanHeldKeys(basisSprint), ...basisGateKeys.map(shortOf)])
+  const heldNow = new Set([...humanHeldKeys(nowSprint), ...gateKeys.map(shortOf)])
+  const kept = candidates.map((c) => {
+    const waits = [...new Set([...(c.story && heldNow.has(c.story) ? [c.story] : []), ...(c.doneGate ?? []).filter((k) => heldNow.has(k))])]
+    return waits.length ? { ...c, waitsOnHuman: waits } : c
+  })
+  return {
+    candidates: kept, blocked: kept.filter((c) => c.story && c.waitsOnHuman?.includes(c.story)).map((c) => c.line),
+    newGates: [...heldNow].filter((k) => !heldAt.has(k)).sort(),
+    clearedGates: [...heldAt].filter((k) => !heldNow.has(k)).sort(),
+  }
+}
+
+/** 대기열(와 형제 held/) 요청서들의 스토리 원장 줄(v1·v2 공통 ledgerLines) — 읽기만. */
+export function requestedLines(queueDir) {
+  const lines = new Set()
+  if (!queueDir) return { lines }
+  try {
+    for (const dir of [queueDir, join(dirname(queueDir), 'held')]) {
+      if (!existsSync(dir)) continue
+      for (const f of readdirSync(dir).filter((x) => x.endsWith('.json'))) {
+        const r = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+        for (const s of Array.isArray(r?.stories) ? r.stories : []) for (const n of Array.isArray(s?.ledgerLines) ? s.ledgerLines : []) if (Number.isInteger(n)) lines.add(n)
+      }
+    }
+  } catch (e) { return { lines, error: `대기열 요청서를 못 읽었다(${e.message.slice(0, 80)}) — 중복 요청 표시가 불완전` } }
+  return { lines }
+}
+
+export function scan({ adapter, at = null, since = null, carry = [], now: clock = new Date() }) {
+  // v2: 기준은 언제나 40자리 커밋 — --at 이 없으면 러너 클론 HEAD(작업 트리 판으로 후보를 만들지 않는다)
+  const atSha = resolveCommit(adapter.repo, at ?? 'HEAD')
+  if (!atSha) throw new Error(`기준 커밋을 못 정함(${at ?? 'HEAD'}) — v2 는 작업 트리를 기준으로 쓰지 않는다`)
+  const sinceSha = since ? resolveCommit(adapter.repo, since) : null
+  if (since && !sinceSha) throw new Error(`지난번 커밋을 못 찾음(${since})`)
+  // 기준 입력은 저장소 상대 경로만 — 절대 경로면 커밋 판 대신 디스크(작업 트리)를 읽게 된다(sol M5)
+  for (const k of ['sprintStatus', 'deferredWork', 'storiesDir', 'epics', 'decisionsInbox']) if (adapter[k] && isAbsolute(adapter[k])) throw new Error(`어댑터 ${k} 는 저장소 상대 경로여야 한다(${adapter[k]})`)
+  const rd = reader(adapter.repo, atSha)
+  const rdBase = sinceSha ? reader(adapter.repo, sinceSha) : null
+  const rdNow = reader(adapter.repo, null) // 지금 판 — 사람 게이트 대조에만(읽기만)
+  const sprint = rd(adapter.sprintStatus)
+  if (sprint == null) throw new Error(`기준 커밋 ${atSha.slice(0, 12)} 에 상태표(${adapter.sprintStatus})가 없다`)
   const now = statusMap(sprint)
   const base = rdBase ? statusMap(rdBase(adapter.sprintStatus) ?? '') : new Map()
-  const items = parseLedger(rd(adapter.deferredWork) ?? '')
+  const ledgerText = rd(adapter.deferredWork)
+  if (ledgerText == null) throw new Error(`기준 커밋 ${atSha.slice(0, 12)} 에 원장(${adapter.deferredWork})이 없다`)
+  const items = parseLedger(ledgerText)
   const baseItems = rdBase ? parseLedger(rdBase(adapter.deferredWork) ?? '') : []
-  const active = parseSprint(sprint).filter((r) => r.status !== 'done').map((r) => {
+  const strict = sprintStatuses(sprint)
+  const active = parseSprint(sprint).filter((r) => !isDone(strict.get(shortOf(r.key)))).map((r) => { // 엄격 판정(done-pending 은 아직 도는 것 · astra H4)
     const t = rd(`${adapter.storiesDir}/${r.key}.md`)
     return { key: r.key, files: fileListOf(t), deps: parseDependsOn(t ?? '') }
   })
-  const { candidates, human } = pickCandidates({ items, baseItems, now, base, carry, active })
+  const picked = pickCandidates({ items, baseItems, now, base, carry, active })
+  // 지금 사람 게이트 — 기준 커밋과 **따로** 읽는다(종전엔 --at 을 주면 게이트를 통째로 안 읽었다)
   let gates = []
-  try { gates = adapter.humanGates && existsSync(adapter.humanGates) && !at ? (JSON.parse(readFileSync(adapter.humanGates, 'utf8')).humanGates ?? []) : [] } catch { gates = [] }
-  const queued = queuedCount(sprint)
-  const pending = [
-    ...(adapter.decisionsInbox ? pendingKeys(rd(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(sprint).map((x) => x.key) }) : []),
-    ...humanHeldStories(sprint),
-  ]
+  let gatesError = null
+  try { gates = adapter.humanGates && existsSync(adapter.humanGates) ? (JSON.parse(readFileSync(adapter.humanGates, 'utf8')).humanGates ?? []) : [] } catch (e) { gatesError = `human-gates.json 을 못 읽었다(${e.message.slice(0, 80)}) — 사람 게이트 대조가 불완전` }
+  if (!Array.isArray(gates)) { gatesError = 'human-gates.json 의 humanGates 가 배열이 아니다 — 사람 게이트 대조가 불완전'; gates = [] }
+  const nowSprint = rdNow(adapter.sprintStatus) ?? sprint
+  const openNow = adapter.decisionsInbox ? pendingKeys(rdNow(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(nowSprint).map((x) => x.key) }) : []
+  const openAt = adapter.decisionsInbox ? pendingKeys(rd(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(sprint).map((x) => x.key) }) : []
+  const storyKey = (p) => (p.key && p.key !== '(프로젝트 전체)' ? [p.key] : [])
+  const gc = gateCheck({
+    candidates: picked.candidates, basisSprint: sprint, nowSprint,
+    gateKeys: [...gates.filter((g) => g.cls !== 2 && g.key).map((g) => g.key), ...openNow.flatMap(storyKey)],
+    basisGateKeys: openAt.flatMap(storyKey),
+  })
+  // 이미 낸 요청(대기열·보류)에 든 원장 줄 — 새 요청에 다시 넣지 않게 표시(astra M10 · 빼지는 않는다)
+  const requested = requestedLines(adapter.requestQueue)
+  for (const c of gc.candidates) if (requested.lines.has(c.line)) c.alreadyRequested = true
+  const queued = queuedCount(nowSprint)
+  const pending = [...openNow, ...humanHeldStories(nowSprint)]
+  const dirty = dirtyFiles(adapter.repo, [adapter.sprintStatus, adapter.deferredWork])
+  // 회고 조치(원장 줄 없음) — 흡수 직전 재검사 조건(문서·조치 번호·담당·지문)을 함께 남긴다(11절 N10 · 형식 통일은 E4)
+  const openActions = openRetroActions(sprint).map((a) => {
+    const owner = /^(runner|러너)$/i.test(String(a.owner ?? '').trim()) ? 'runner' : String(a.owner ?? '')
+    return { ...a, owner, recheck: { doc: adapter.sprintStatus, epic: a.epic, actionNo: a.actionNo, owner, fingerprint: retroFingerprint({ ...a, owner }) } }
+  })
   return {
-    basis: { repo: adapter.repo, at: at ?? 'working-tree', since },
+    basis: { repo: adapter.repo, at: atSha, since: sinceSha, gatesAt: clock.toISOString() },
+    warnings: [...(dirty.length ? [`작업 트리에 기준 커밋 뒤 미커밋 변경: ${dirty.join(', ')} — 후보는 기준 커밋 판으로 읽었다`] : []), ...(gatesError ? [gatesError] : []), ...(requested.error ? [requested.error] : [])],
     queued, idle: queued > (adapter.maxQueued ?? 8),
     ledger: { total: items.length, open: items.filter((x) => x.open).length },
-    candidates, human, gates, pending,
-    retro: { awaiting: epicsAwaitingRetro(sprint), openActions: openRetroActions(sprint) },
+    candidates: gc.candidates, human: picked.human, gates, pending,
+    gateCheck: { blocked: gc.blocked, newGates: gc.newGates, clearedGates: gc.clearedGates, complete: !gatesError },
+    retro: { awaiting: epicsAwaitingRetro(sprint), openActions },
   }
 }
 
 export function renderReport(r, { project = '' } = {}) {
   const ht = humanTable(r.human, r.gates, r.pending)
-  const row = (c) => `| L${c.line} | ${c.story ?? '-'} | ${c.severity ?? '-'}${c.fiveCat ? ' · 5범주' : ''} | ${c.why.join(' · ')} | ${c.holdUntilDone.length ? `${c.holdUntilDone.join(', ')} done 뒤` : '지금'} | ${c.head.replace(/\|/g, '/').slice(0, 90)} |`
+  const row = (c) => `| L${c.line} | ${c.story ?? '-'} | ${c.severity ?? '-'}${c.fiveCat ? ' · 5범주' : ''} | ${c.why.join(' · ')} | ${c.doneGate.length ? `${c.doneGate.join(', ')} done 뒤` : '지금'}${c.waitsOnHuman?.length ? ` (⚠ ${c.waitsOnHuman.join(', ')} 사람 몫)` : ''}${c.alreadyRequested ? ' (이미 요청서에 있음 — 다시 넣지 않음)' : ''} | ${c.head.replace(/\|/g, '/').slice(0, 90)} |`
+  const g = r.gateCheck ?? { blocked: [], newGates: [], clearedGates: [] }
   return [
-    `# 러너일감 후보 — ${project} (${r.basis.at}${r.basis.since ? ` · 지난번 ${r.basis.since}` : ''})`,
+    `# 러너일감 후보 — ${project} (기준 ${String(r.basis.at).slice(0, 12)}${r.basis.since ? ` · 지난번 ${String(r.basis.since).slice(0, 12)}` : ''} · 사람 게이트 읽은 때 ${r.basis.gatesAt ?? '-'})`,
     '',
+    ...(r.warnings ?? []).map((w) => `- ⚠ ${w}`),
+    `- 사람 게이트 대조: 지금 새로 걸림 ${g.newGates.join(', ') || '없음'} · 풀림 ${g.clearedGates.join(', ') || '없음'} · 출처 스토리가 지금 사람 몫인 후보 ${g.blocked.length}건${g.blocked.length ? `(${g.blocked.map((l) => 'L' + l).join(', ')} — 후보 표에 ⚠)` : ''}`,
     `- 러너 대기 일감 ${r.queued}건${r.idle ? ' — **상한을 넘어 이번엔 쉰다**(새 요청서 안 냄)' : ''}`,
     `- 원장 열린 줄 ${r.ledger.open} / 전체 ${r.ledger.total} · 후보 ${r.candidates.length} · 사람 판단 ${r.human.length + (r.pending?.length ?? 0)}`,
     `- 회고 대기 에픽: ${r.retro.awaiting.join(', ') || '없음'} · 열린 회고 조치 ${r.retro.openActions.length}건`,
@@ -242,21 +340,30 @@ export function renderReport(r, { project = '' } = {}) {
   ].join('\n')
 }
 
+/** v2 요청서 초안 — stories 는 창이 후보를 묶어 채운다(SKILL.md 4절). 낼 때 `request-lib.mjs validate` 통과 필수. */
 export function buildRequest(r, { project, id, now = new Date() }) {
+  const humanQuestions = humanTable(r.human, r.gates, r.pending).questions.map((q) => ({ title: q.title, category: q.category, fingerprint: q.fingerprint, ...(q.story ? { story: q.story } : {}) }))
   return {
-    schema: REQUEST_SCHEMA, id, project, createdAt: now.toISOString(), requester: 'runner-feed',
-    basis: r.basis,
-    stories: [],   // SKILL.md 4절: 창이 후보를 묶어 채운다(제목·원장 줄·선행·File List 예상)
-    candidates: r.candidates,
-    retroActions: r.retro.openActions,
-    humanQuestions: humanTable(r.human, r.gates, r.pending).questions.map((q) => ({ title: q.title, category: q.category, fingerprint: q.fingerprint, story: q.story })),
-    applyBy: 'runner-window', // 상태표·원장·에픽 순서는 러너 창만 고친다
+    schema: REQUEST_SCHEMA, id, project, origin: 'runner-feed', purpose: 'feed', createdAt: now.toISOString(),
+    basis: { repo: r.basis.repo, at: r.basis.at, ...(r.basis.since ? { since: r.basis.since } : {}), ...(r.basis.gatesAt ? { gatesAt: r.basis.gatesAt } : {}) },
+    stories: [],
+    ...(humanQuestions.length ? { humanQuestions } : {}),
+    // 참고 — 자동 흡수 대상 아님(묶기 전 원본 후보 · 회고 조치와 재검사 조건 · 게이트 대조)
+    reference: { candidates: r.candidates, retroActions: r.retro.openActions, gateCheck: r.gateCheck ?? null },
   }
 }
 
+/** 실제 경로(가장 가까운 있는 부모를 realpath · 연결 폴더 포함) 기준 — `..scratch` 같은 이름을 밖으로 오인하지 않게(astra M9). */
+function realish(p) {
+  let cur = resolve(p)
+  const rest = []
+  while (!existsSync(cur) && dirname(cur) !== cur) { rest.unshift(basename(cur)); cur = dirname(cur) }
+  try { cur = realpathSync.native(cur) } catch {}
+  return join(cur, ...rest)
+}
 function insideRepo(dir, repo) {
-  const rel = relative(resolve(repo), resolve(dir))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  const rel = relative(realish(repo), realish(dir)).toLowerCase()
+  return rel === '' || !(rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || isAbsolute(rel))
 }
 
 function args(argv) {
@@ -281,13 +388,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const adapter = loadAdapter(o.adapter)
   const carryPath = o.carryFile ?? adapter.carryFile
   const carry = carryPath && existsSync(carryPath) ? readFileSync(carryPath, 'utf8').split('\n').map((s) => s.trim()).filter((s) => s && !s.startsWith('#')) : []
-  const r = scan({ adapter, at: o.at ?? null, since: o.since ?? null, carry })
+  let r
+  try { r = scan({ adapter, at: o.at ?? null, since: o.since ?? null, carry }) } catch (e) { console.error(`멈춤: ${e.message}`); process.exit(4) }
   const report = renderReport(r, { project: adapter.project })
   if (o.out) {
     if (insideRepo(o.out, adapter.repo)) { console.error('거부: 출력 폴더가 프로젝트 저장소 안이다 — 러너일감은 프로젝트에 쓰지 않는다'); process.exit(3) }
     mkdirSync(o.out, { recursive: true })
     writeFileSync(join(o.out, 'report.md'), report)
-    writeFileSync(join(o.out, 'request.json'), JSON.stringify(buildRequest(r, { project: adapter.project, id: o.id ?? `feed-${new Date().toISOString().slice(0, 10)}` }), null, 2))
+    writeFileSync(join(o.out, 'request.json'), JSON.stringify(buildRequest(r, { project: adapter.project, id: o.id ?? `feed-${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}` /* 초 단위 고유(같은 날 두 장이 같은 id 로 멱등 판정에 섞이지 않게 · sol H6) */ }), null, 2))
   }
   console.log(o.json ? JSON.stringify(r, null, 2) : report)
 }
