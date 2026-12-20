@@ -68,3 +68,10 @@
 - ✅ **Q2 = 받음**(12-20 14:03 · 👤 PC 잠금 중 예약 창 푸시 → 휴대폰 수신 · 👤 「받음」) — 경보 경로 유지 · 재설계 불필요.
 - ✅ auto 권한(👤 직접 친 차례 생성) = 저장됨 · 실행 창 auto 로 승인 없이 끝까지 감 → O5 방식 실증.
 - **다음 단위**: O1·O2·E0·E1·E2 동시 착수 가능 · O4 이후도 휴대폰 조건 충족(계획 순서대로).
+
+## O1 결과 — needs-human 읽기 계약 + 검사기 (12-20 · 갈래 auto/2026-12-20-orch-o1)
+- 산출물: `orchestrator/scripts/needs-human-lib.mjs`(LLM 0 · 의존성 0 · 읽기 전용 · `readNeedsHuman(path,{now,prev,project})` · `snapshotNeedsHuman(결과)` — 반환 모양은 파일 머리 주석) · 시험 `needs-human-lib.test.mjs` 25건 녹색(`node --test` · Node 24 실행 · Node 20 실행은 안 함 — 20 이후 문법 미사용).
+- **계약 원문 대조**: `origin/auto/2026-12-20-nonstop-floor` 는 원격에 **아직 없음**(12-20 fetch 확인) → 같은 저장소 로컬 갈래의 작업 폴더(`.claude/worktrees/2026-12-20-nonstop-floor-2be613`, 커밋 전 변경)를 읽기만 해서 대조. `batch-24-multiAG/ops/README.md` 「사람 필요 표시 파일 계약」 · `runner-rules.mjs` `needsHumanFile()` · `watchdog.mjs` 쓰기부 = DECISIONS 회신과 **일치**(머리 4칸 · 항목 8칸 · id = project:kind:since · 매 회차 통째 쓰기 · 지우지 않음). 실제 `needsHumanFile()` 출력 3종(경보 · 되살리기 실패 · 정상)을 검사기로 읽어 모두 계약대로 판정(active·active·empty · 위반 0).
+- 대조에서 더 본 것: 감시자가 예약 상태를 못 읽는 회차(watchdog.mjs 「판정 보류」)와 리허설(DRY)도 파일을 안 써 `writtenAt` 이 멈춤 → 차이 1 과 같은 길(unchanged → 90분 뒤 stale)로 잡힘 · 계약은 「모르는 kind 도 ask 를 그대로 알림」이라 검사기는 kind 를 제한하지 않음 · severity 는 계약에 `high` 만 있어 검사기는 `low/medium/high/critical` 밖이면 형식 위반(조용히 묻지 않음).
+- 판정 규칙(🔵 · 되돌리는 법 = 이 파일 수정): 비교 기준 = **마지막으로 믿을 만했던 관측**(형식 정상 ∧ writtenAt 이 기준보다 새것) · 읽기 오류·시각 역행·같은 시각 다른 항목 회차는 기준을 안 바꿈 · 읽기 오류 회차에서 처음 본 항목은 다음 정상 회차에 다시 「새 항목」(재알림 막기는 O4 상한 몫) · 파일 소실은 이후 회차에도 `vanished` 유지 · 다른 파일의 기준을 넘기면 비교 거부 · `writtenAt` 10분 넘게 미래 = 형식 위반.
+- **sol 6.2 교차 검토 1회**: 판정 「수정 후 채택」 · 지적 6건(high 3: 객체 값에서 검사기 예외 · 읽기 오류 회차의 부분 목록이 기준을 덮음 · 시각 역행 연속 시 옛 파일로 해결 판정 / medium 3: 연속 소실 때 vanished 사라짐 · 다른 파일 기준 비교 · 없는 날짜·잘못된 now) → **6건 전부 반영 + 각각 회귀 시험** · 재검토는 안 함(토큰 규칙 · 묶음당 sol 1회). 약 1.6만 토큰. 첫 실행은 codex 가 입력 통로를 기다려 10분 멈춤 → `< /dev/null` 로 재실행(다음 창 참고).
