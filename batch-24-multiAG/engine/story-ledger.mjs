@@ -172,7 +172,9 @@ export function parseSprint(text) {
 /** epics.md 에서 해당 스토리 절 추출 — 키 4-1-... → 헤더 '### Story 4.1:' */
 export function epicSection(epicsText, key) {
   const [a, b] = key.split('-')
-  const re = new RegExp('^### Story ' + a + '\\.' + b + ':[^\\n]*\\n([\\s\\S]*?)(?=\\n### Story |\\n## |(?![\\s\\S]))', 'm') // 끝 절은 파일 끝까지(2026-12-19 BarosOne ④)
+  // 제목 뒤 쌍점 또는 공백(2026-12-20 BarosBid 실사고 — 「### Story 2.21 제목」 꼴이라 절이 늘 빈칸 → 이연·목업·선행 규칙이 전부 무시됐다).
+  // 「2.2」 가 「2.21」 에 걸리지 않게 번호 바로 뒤 글자를 본다.
+  const re = new RegExp('^### Story ' + a + '\\.' + b + '(?::|[ \\t])[^\\n]*\\n([\\s\\S]*?)(?=\\n### Story |\\n## |(?![\\s\\S]))', 'm') // 끝 절은 파일 끝까지(2026-12-19 BarosOne ④)
   return re.exec(epicsText)?.[1] ?? ''
 }
 

@@ -240,6 +240,9 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     const overLimit = () => streak >= 2 && replansOf(r.key) >= autoCfg.maxReplansPerStory
     const limitWhy = () => '자율 한계 — 사람 질문 필요(무진전 ' + streak + '회 · replan ' + replansOf(r.key) + '회)'
     if (text === null) {
+      // (2026-12-20 BarosBid) 스토리 md 가 없는 신규는 epics 「선행」 줄이 유일한 근거 — 검증기(미해결 선행·배치 순서)로 넘긴다.
+      // 상태표에 없는 번호는 넣지 않는다(지운 스토리·오기가 영구 봉쇄가 되지 않게).
+      depsOf.set(r.key, parseDependsOn(section, { epics: true }).filter((k) => knownShort.has(k)))
       const mp = mockupPlan(section, r.key)
       if (mp.block) return exclude(r.key, mp.block), null
       if (overLimit()) return gateOut(r.key, 'question', limitWhy())
@@ -306,6 +309,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
 
   // 사람 게이트 3분류(2026-12-15): ③ 제외 + human-gates · ① 선행이 끝날 때까지만 제외(사람 불필요) · ② 단계 A 만 편성 + 단계 B human-gates
   const satisfiedShort = new Set(depSatisfiedKeys.map(shortOf))
+  const knownShort = new Set(allRows.map((r) => shortOf(r.key)))
   const judge = (r) => {
     const g = r.gates
     if (r.optOut && !g?.human?.length) return gateOut(r.key, 'gate', 'sprint-status ⏸ 러너 편성 제외 주석 — 대화형 창 전담', 3)

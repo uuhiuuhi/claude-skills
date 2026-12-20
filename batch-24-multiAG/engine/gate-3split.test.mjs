@@ -150,3 +150,47 @@ describe('epics 「(⏸ 같은 파일)」 기다림 글귀', () => {
     assert.match(r.ex('2-2-b').why, /이연 확정 문언/)
   })
 })
+
+// (2026-12-20 BarosBid 실사고) 스토리 md 가 아직 없는 신규(backlog)는 epics 「**선행**」 줄을 아무도 안 읽어
+// 3-1(선행 2.5·2.9 미완) · 2-20(선행 2.6 BLOCKED) · 2-21(선행 2.14) 이 편성됐다. BarosBid epics 는 쌍점 없는 굵은 라벨.
+describe('신규 착수는 epics 선행 줄을 지킨다', () => {
+  const EP = (dep) => ['## Epic 2', '### Story 2.1: 앞', '앞 일', '### Story 2.6: 다른 앞', '일', '## Epic 3', '### Story 3.1: 뒤', dep + ' **FR** 16', '## 끝'].join('\n') + '\n'
+  const S = (s21, s26) => ({ '2-1-a': s21, '2-6-f': s26, '3-1-c': 'backlog' })
+  // 선행이 같은 계획 앞 배치에서 회수되면 검증기가 종전대로 허용한다(dep-same-plan) — 여기선 선행이 사람 몫에 막혀 못 도는 경우.
+  it('쌍점 없는 굵은 라벨 — 선행이 안 끝났으면 뺀다', () => {
+    const r = run(S('done', 'in-progress  # ⏸사람(단계 B 실측)'), FULL, EP('**선행** 2.1, 2.6 · 👤 원 8 회사 PC.'))
+    assert.equal(r.pick('3-1-c'), undefined)
+    assert.match(r.ex('3-1-c').why, /선행 2-6/)
+  })
+  it('쌍점 라벨도 · 선행이 review/done 이면 편성한다(full)', () => {
+    const r = run(S('done', 'review'), FULL, EP('**선행**: 2.1 · 2.6.'))
+    assert.ok(r.pick('3-1-c'), JSON.stringify(r.ex('3-1-c')))
+  })
+  it('상태표에 없는 번호·「없음」은 막지 않는다', () => {
+    assert.ok(run(S('done', 'done'), FULL, EP('**선행** 9.9 · D2 원격 생성 완료.')).pick('3-1-c'))
+    assert.ok(run(S('done', 'done'), FULL, EP('**선행** 없음.')).pick('3-1-c'))
+  })
+})
+describe('선행 줄의 「없음」 은 첫머리일 때만', async () => {
+  const { parseDependsOn } = await import('./plan-dag.mjs')
+  it('줄 중간의 「없음」 이 선행 번호를 지우지 않는다(BarosBid 3.4)', () => {
+    assert.deepEqual(parseDependsOn('- **선행**: 1.4(qa) · 2.8(민간 · D3 바로 SSO · 다리 방식 없음) · 👤 원 6'), ['1-4', '2-8'])
+    assert.deepEqual(parseDependsOn('선행: 없음'), [])
+    assert.deepEqual(parseDependsOn('**선행**: **없음**(독립)'), [])
+    assert.deepEqual(parseDependsOn('**선행** 없음.', { epics: true }), [])
+  })
+})
+describe('epics 제목은 쌍점 없이 공백이어도 절을 찾는다(BarosBid 「### Story 2.21 제목」)', async () => {
+  const { epicSection } = await import('./story-ledger.mjs')
+  const ep = '## Epic 2\n### Story 2.2 짧은\n가\n### Story 2.21 꼬리\n**선행** 2.14.\n### Story 2.3: 쌍점\n나\n'
+  it('공백 제목 · 쌍점 제목 · 2.2 가 2.21 에 걸리지 않음', () => {
+    assert.equal(epicSection(ep, '2-21-a').trim(), '**선행** 2.14.')
+    assert.equal(epicSection(ep, '2-2-a').trim(), '가')
+    assert.equal(epicSection(ep, '2-3-a').trim(), '나')
+  })
+  it('편성기: 공백 제목의 선행도 지킨다', () => {
+    const r = run({ '2-14-n': 'in-progress  # ⏸사람(단계 B)', '2-21-a': 'backlog' }, FULL, ep)
+    assert.equal(r.pick('2-21-a'), undefined)
+    assert.match(r.ex('2-21-a').why, /선행 2-14/)
+  })
+})

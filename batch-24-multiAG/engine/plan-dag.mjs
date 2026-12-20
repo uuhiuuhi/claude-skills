@@ -41,13 +41,18 @@ const KEY_IN_TEXT_RE = /(?<![\d.-])(\d{1,3})[-.](\d{1,3})(?![\d.]|-\d)/g // 2026
 const SENTENCE_END_RE = /\.(?=\s|$)|。|;/
 
 /** "선행: 2.1, 11-3" → ['2-1','11-3'] (짧은 키 = epic-번호). 없으면 []. */
-export function parseDependsOn(md) {
+// epics 의 굵은 라벨은 쌍점이 없을 수 있다(BarosBid 「**선행** 2.5, 2.9 · 👤 …」 · 2026-12-20). epics = true 는 신규 착수 판정에만 쓴다 —
+// 스토리 md 까지 넓히면 이미 착수한 스토리(사람이 일부러 연 1.11 등)가 갑자기 빠진다.
+const EPIC_DEP_LINE_RE = /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)(?:[*_]{0,2}\s*[:：]|\*\*[ \t]+)\s*(.+)$/gim
+export function parseDependsOn(md, { epics = false } = {}) {
   const text = String(md ?? '')
   const out = []
-  DEP_LINE_RE.lastIndex = 0
-  for (const m of text.matchAll(DEP_LINE_RE)) {
+  const re = epics ? EPIC_DEP_LINE_RE : DEP_LINE_RE
+  re.lastIndex = 0
+  for (const m of text.matchAll(re)) {
     const body = m[1].split(SENTENCE_END_RE)[0]
-    if (/없음|none|N\/A/i.test(body)) continue
+    // 「없음」은 줄 첫머리일 때만(2026-12-20 BarosBid 3.4 — 「… 다리 방식 없음 …」 이 섞여 선행 1.4·2.8 줄이 통째로 버려졌다).
+    if (/^[\s*_]*(?:없음|none|N\/A)(?![A-Za-z])/i.test(body)) continue
     for (const k of body.matchAll(KEY_IN_TEXT_RE)) out.push(`${k[1]}-${k[2]}`)
   }
   return [...new Set(out)]
