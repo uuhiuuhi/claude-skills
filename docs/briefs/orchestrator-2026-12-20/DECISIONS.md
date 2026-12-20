@@ -68,3 +68,25 @@
 - ✅ **Q2 = 받음**(12-20 14:03 · 👤 PC 잠금 중 예약 창 푸시 → 휴대폰 수신 · 👤 「받음」) — 경보 경로 유지 · 재설계 불필요.
 - ✅ auto 권한(👤 직접 친 차례 생성) = 저장됨 · 실행 창 auto 로 승인 없이 끝까지 감 → O5 방식 실증.
 - **다음 단위**: O1·O2·E0·E1·E2 동시 착수 가능 · O4 이후도 휴대폰 조건 충족(계획 순서대로).
+
+## E2 러너일감 요청서 v2 결과 (12-20 · 갈래 auto/2026-12-20-orch-e2 · 커밋 8dd44f3 → 766d5ce → 1da2a9b)
+- **만든 것**: 받는 쪽 검사기 `runner-feed/scripts/request-lib.mjs`(validate · dispose(v1 처분·변환) · plan(등재 계획) · 아무 파일도 안 씀) + 생성기 `feed-scan.mjs` v2 전환(40자리 기준 커밋 판 후보 · 지금 판 사람 게이트 대조 N10 · 회고 조치 재검사 조건 `recheck{doc,epic,actionNo,owner,fingerprint}` · 이미 낸 요청서의 원장 줄 표시) · `REQUEST-FORM.md` v2 전면 · `SKILL.md` v0.2. 시험 61/61(엔진 편성기 `plan()` 을 full/guarded × 선행 in-progress/review/done 으로 실제 실행해 doneGate·dependsOn 확인 포함).
+- **실제 대기열 4건 처분(읽기만 · 옮기지 않음)**:
+
+| 파일 | 처분 | 까닭 |
+|---|---|---|
+| Baroos `queue/20261218-1330-feed.json`(v1 · 스토리 9 · 질문 1) | 보류 → held/ | 기준이 `508ae127…(+working-tree)` — 작업 트리가 섞임. 다시 내면 [0][1][4] 등재 · [2][3][5]~[8] 선행 done 대기 |
+| BarosOne `queue/20261219-answers-feed.json`(v1 · 스토리 3 · 답 9) | v1 변환 후 받음 | 짧은 커밋 b73b32d9 → 40자리 확인 · createdAt→파일 시각 · holdUntilDone→doneGate · ⏸ 제거. 지금 상태표 기준 [0] 21-1·22-7 done 대기 · [1][2] 에픽 지정 필요(need-key) |
+| BarosOne `queue/20261220-1128-answers-feed.json`(v1 · 스토리 1 · 답 9) | v1 변환 후 받음 | 274e2da1 → 40자리 · 원장 줄 없는 스토리 → 답 a4 근거(answerRef · 러너 창 손 반영) · need-key |
+| BarosBid `20261220-1110-feed-answers.json`(답 10 · 작업 중 러너 창이 done/ 으로 옮김) | 보류 | basis 칸 없음(form→schema · requester 없음 · project 소문자) |
+
+- **교차 검토**: sol 6.2 = high 6 · medium 10 · low 1 → 전부 반영(766d5ce). astra 6.3 = high 8 · medium 10 · low 2 → 전부 반영(1da2a9b) · **열린 high 0**.
+- 🔵 결정(추천안으로 진행 · 되돌리는 법 = 해당 줄 코드 되돌림):
+  - v1 `holdUntilDone` → `doneGate`(보수적 — 「done 뒤」 뜻 유지). 타입이 틀리면 조건을 잃지 않게 보류.
+  - 생성기는 출처 스토리를 기준 판에 done 이어도 **늘 doneGate 에 남긴다** — 받는 쪽이 지금 상태표로 정확한 done 을 다시 본다(done-pending·짧은 키 중복·되돌림 대비).
+  - 사람 몫 출처 후보는 빼지 않고 `waitsOnHuman` ⚠ 표시(글자 규칙이 넓어 놓치지 않게 · 묶는 창이 정함).
+  - `reference` 안쪽은 모양을 강제하지 않고 승인 칸(경로·배열·결합문자 변형 포함)·크기만 검사.
+  - 총괄(queue-orch/) 요청은 answers·retro 금지 · 출처는 폴더(대소문자 무시)로만.
+  - 멱등 꼬리표 `러너일감 <id>#<순번>:<지문8>`(스토리 칸 전체 + 이어진 답) · 다르면 conflict.
+  - `plan` 은 `--project`·`--epics` 필수 · 회고 재검사는 doc·열린 조치·처리 이력 모두 필요.
+- **E4·러너 창이 알 것**: 넘김 메모 = 공유 메모 폴더 `E2-request-v2.md`. 러너 창(뒤에 E3)이 할 일 — BarosOne 옛 `queue/done/` → `done/` 이동 · Baroos 1218 요청은 러너일감이 40자리 기준으로 다시 냄 · 등재는 `plan` 출력(상태표 줄 + epics 절)을 그대로 붙인다.
