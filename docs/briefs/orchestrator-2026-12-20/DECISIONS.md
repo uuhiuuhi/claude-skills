@@ -68,3 +68,24 @@
 - ✅ **Q2 = 받음**(12-20 14:03 · 👤 PC 잠금 중 예약 창 푸시 → 휴대폰 수신 · 👤 「받음」) — 경보 경로 유지 · 재설계 불필요.
 - ✅ auto 권한(👤 직접 친 차례 생성) = 저장됨 · 실행 창 auto 로 승인 없이 끝까지 감 → O5 방식 실증.
 - **다음 단위**: O1·O2·E0·E1·E2 동시 착수 가능 · O4 이후도 휴대폰 조건 충족(계획 순서대로).
+
+## O2 결과 — 상태 수집 스크립트 `orch-scan.mjs` (12-20 · 갈래 auto/2026-12-20-orch-o2)
+- **만든 것**: `orchestrator/projects.json`(세 프로젝트 clone↔state 짝 · 원격 저장소 · 반영 방식 명시 · 환경변수 무시) + `orchestrator/scripts/orch-scan.mjs`(LLM 0 · 파일 쓰기 0 · 결과 JSON 표준 출력 1건 · git 은 log/show/rev-list/rev-parse/ls-remote/merge-base/cat-file/config 만) + `orch-scan.test.mjs`(가짜 상태 폴더 8종 · 시험 17개 전부 통과).
+- **수집 항목**: 감시자 판정(같은 회차 진단·판정 짝 · 판정 줄 90분 = 감시자 멈춤) ↔ 현황판(dev-status) 참고 지표 분리 · 날짜별 done 차이 · 종류별 손 넘김(틈 적용 feed/engine/ledger/unblock/other · 러너일감 요청서 · 깃러너 손 기록) · 편성 관측(E0 `human-gates.log.jsonl` 의 `rehearsal:false ∧ validation:ok ∧ keylessErrors===0` 줄만 · 미래 시각·runId 중복 제외 · 스냅샷은 runId 가 유효 일지에 있을 때만 판정용) · needs-human · 깃러너 대기열 · 러너일감 대기열(일반·orch·rejected·frozen) · 회고 대기(엔진 `epicsDueForRetro`·`retroConfig` 그대로 import) · 반영 상태(운영선/main-merge/깃러너 창) · 경보 경로. 자료 부족은 0 이 아니라 `{unknown:true, why}` 로 내고 `unknowns` 목록에 모은다.
+- **실제 1회 실행(12-20 15시대 · 현황판 포함 약 5분 · `--no-devstatus` 약 46초)** — research-inside D 재현:
+
+| 항목 | Baroos | BarosOne | BarosBid | D 와 |
+|---|---|---|---|---|
+| 날짜별 done 차이 12-13~20 | 2,10,11,11,4,0,2,0 (평균 5.7) | 4,3,1,2,4,2,0,0 (2.3) | 1,0,0,2,4,0,0,0 (1.0) | 일치 |
+| 남은 스토리 | 38 (review 6·진행 4·backlog 28) | 37 | ready 60·backlog 9·진행 9·review 4 | 일치 |
+| 회고 대기 | 0 | 11 (1,3,4,7,8,9,13,14,15,16,19) | 0 | 일치 |
+| 틈 적용 7일 | 20 | 13 | 21 | BarosOne·BarosBid 일치 · Baroos 는 D 32 — 엔진 장부 자동 커밋을 빼고 센 기준 차이(포함 시 36) |
+| 러너일감 요청서 7일 | 3 | 6 | 4 | D(12-10 이후) 와 기간 차이 |
+| 반영 | 원격 main = 깃러너 기록 커밋(부모 = 배포 c5d449277) · 대기열 0 | 러너 끝이 main 보다 11커밋 앞 · main-merge 마지막 성공 12-18 19:54 이후 실패 23회 | 러너 끝이 main 보다 270커밋 앞 · 깃러너 대기 0 | 일치 |
+| 감시자 판정 | ok | ok (현황판은 stale 103분 — 구분 예시) | ok | — |
+| needs-human · 편성 관측 · 경보 경로 | 모름(생산자 미설치 · E0 기록 전 · O4 전) | 같음 | 같음 | 예상대로 |
+
+- **sol 6.2 검토 1회**(gpt-6.2-sol · 바뀐 파일 경로만) = 「수정 후 채택」 · 지적 17건(high 7 · medium 9 · low 1) — **전부 반영**: 자식 프로세스 환경 허용 목록 + git 자동 쓰기 끄기(GIT_OPTIONAL_LOCKS=0 · fsmonitor·untrackedCache·gc·maintenance·trace2 끔 · 부분 클론 자동 가져오기 금지) · 짝 검증 필수 칸/origin 정확 대조/`--show-toplevel`/release 경로가 상태 폴더 안 · 비밀 이름·폴더 확장(.netrc·id_*·keys.json·.ssh 등) + 짝 통과 폴더 밖(링크 포함) 읽기 거부 · 현황판 stateDir 대조 · 편성 미래/24시간/그날 마지막 관측/스냅샷 runId · 못 읽는 대기열 = 모름 · 회고 꺼짐·장부 이상·스토리 0 · 일지를 기간 전부 덮을 때까지 읽기 · SHA 40개씩 묶음 · 빈 과거 상태표 = 모름 · 윗경계 · 틈 일지 전부 필수 · 감시자 회차 짝 · BarosBid `running` 조회 · 시험 보강(새 프로세스 + AUTO_* 미리 넣기 · 현황판 성공 단언 · 리허설 스냅샷 · 읽기 뿌리 밖) · `--now`/`--days` 검사(잘못이면 코드 2).
+- **남긴 것(잔여)**: 「파일을 실제로 열었는지」 운영체제 추적 시험은 범위 밖(이름·뿌리 검사 + 결과에 미끼 없음으로 대신) · git 자격 증명 도우미 동작은 `credential.interactive=never`·프롬프트 끔까지만 · BarosBid 깃러너엔 `running` 폴더가 아직 없어 「모름」으로 나옴(폴더가 생기면 자동으로 셈).
+- **합칠 자리**: needs-human 읽기는 `readNeedsHumanLocal()` 한 함수 뒤(주석 「O1 합칠 때 바꿀 자리」) — O1 의 `needs-human-lib.mjs` 가 들어오면 `readNeedsHuman(path,{now,prev,project})` 호출로 바꾼다. E0 기록 칸 이름(`runId·rehearsal·validation·keylessErrors·picked…`)은 E0 작업 판과 맞춤.
+- **운용 메모**: 원격 main 조회(ls-remote)는 동시에 부르면 빈 결과가 나와 한 곳씩 차례로 + 2회 재시도 · 현황판은 프로젝트당 약 1분 반이라 O3/O4 의 경보 판정엔 `--no-devstatus` 권장(현황판 지표는 보고용).
