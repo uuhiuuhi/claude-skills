@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { classifyRunning, hadSideEffect, judgeEvidence, readLedger, recover, RELEASE_LOG, retryHeld, retryRefusal, sha256, writePhase, writeSideEffect } from './gitrunner-state.mjs'
+import { classifyRunning, evidence, hadSideEffect, judgeEvidence, sideEffectGate, readLedger, recover, RELEASE_LOG, retryHeld, retryRefusal, sha256, writePhase, writeSideEffect } from './gitrunner-state.mjs'
 
 const C40 = 'a'.repeat(40)
 function mkG() {
@@ -231,9 +231,53 @@ test('재투입 — 검사와 이동 사이에 요청서가 바뀌면 격리 · 
   assert.equal(r[0].retried, false); assert.deepEqual(files(G, 'queue'), []); assert.ok(files(G, 'quarantine').some((f) => f.endsWith('sw.json')))
   const G2 = mkG(); putHeld(G2, 'mv')
   assert.throws(() => retryHeld(G2, { after: (s) => { if (s === 'moved') throw new Error('죽음') } }))
-  assert.deepEqual(files(G2, 'queue'), ['mv.json']); assert.ok(files(G2, 'held').includes('mv.result.json'))
+  // astra E1 #2: 지문 확인 전에는 대기열에 보이지 않는다(retrying/ 에 있음)
+  assert.deepEqual(files(G2, 'queue'), []); assert.deepEqual(files(G2, 'retrying'), ['mv.json']); assert.ok(files(G2, 'held').includes('mv.result.json'))
   retryHeld(G2)
+  assert.deepEqual(files(G2, 'queue'), ['mv.json']); assert.deepEqual(files(G2, 'retrying'), [])
   assert.deepEqual(files(G2, 'held'), []); assert.ok(files(G2, 'retried').some((f) => f.endsWith('result.json')))
+})
+
+// ── astra E1 검토 반영
+test('재투입 — 확인 칸(retrying/)에 남은 것: 원장 지문 일치면 공개 · 바뀌었으면 격리 · 정리 뒤 공개 전 종료도 마무리', () => {
+  const G = mkG(); putHeld(G, 'rt')
+  assert.throws(() => retryHeld(G, { after: (s) => { if (s === 'moved') throw new Error('죽음') } }))
+  writeFileSync(join(G, 'retrying', 'rt.json'), JSON.stringify(REQ('rt', { summary: '바꿔치기' }))) // 확인 칸에서 누가 바꿈
+  const r = retryHeld(G)
+  assert.equal(r[0].retried, false); assert.deepEqual(files(G, 'queue'), []); assert.ok(files(G, 'quarantine').some((f) => f.endsWith('rt.json')))
+  assert.match(status(G), /rt · quarantine · 재투입 확인 칸/)
+  const G2 = mkG(); putHeld(G2, 'cl')
+  assert.throws(() => retryHeld(G2, { after: (s) => { if (s === 'cleaned') throw new Error('죽음') } }))
+  assert.deepEqual(files(G2, 'queue'), []); assert.deepEqual(files(G2, 'held'), [])
+  retryHeld(G2); assert.deepEqual(files(G2, 'queue'), ['cl.json'])
+})
+
+test('집기 전 부작용 이력 검사 — 이력 없음 통과 · 이력 있으면 멈춤 · 원장 시각을 sideEffectAck 로 적은 손 재시도만 통과 · 깨진 원장 = 집지 않음', () => {
+  const G = mkG()
+  assert.equal(sideEffectGate(G, 'g1', REQ('g1')), null)
+  putRunning(G, 'g1', { phase: 'pushing', sideEffect: true })
+  assert.equal(sideEffectGate(G, 'g2', REQ('g2')), null)
+  const at = JSON.parse(readFileSync(join(G, 'side-effect-ledger.jsonl'), 'utf8').trim()).at
+  const g = sideEffectGate(G, 'g1', REQ('g1')); assert.match(g.why, /부작용 이력/); assert.ok(g.why.includes(at)); assert.ok(!g.broken)
+  assert.match(sideEffectGate(G, 'g1', REQ('g1', { sideEffectAck: '다른 값' })).why, /부작용 이력/)
+  assert.equal(sideEffectGate(G, 'g1', REQ('g1', { sideEffectAck: at })), null)
+  writeFileSync(join(G, 'side-effect-ledger.jsonl'), '{"id":"g', { flag: 'a' })
+  assert.equal(sideEffectGate(G, 'g2', REQ('g2')).broken, true)
+  // sideEffectAck 는 승인 칸 — 자동 재투입 대상이 아님
+  const G2 = mkG(); putHeld(G2, 'ak', { req: REQ('ak', { sideEffectAck: at }) }); assert.match(retryHeld(G2)[0].why, /sideEffectAck/)
+})
+
+test('반영 증거 — STATUS 전체 마지막 성공 줄의 요청·H·LH·푸시 여부까지 결과와 대조', () => {
+  const G = mkG()
+  const put = (id, at, r) => writeFileSync(join(G, 'done', `${id}.result.json`), JSON.stringify({ id, result: { status: 'done', at, main: H, logHead: LH, logPushed: 'yes', logParent: H, logFiles: RELEASE_LOG, ...r } }))
+  put('e1', '2026-12-20T01:00:00Z')
+  const line = (id, push = 'yes') => `2026-12-20 10:00:00 · ${id} · done · main ${H} · 기록 ${LH}(푸시 ${push} · 부모 = H) · 배포 x · DB 0\n`
+  writeFileSync(join(G, 'STATUS.log'), line('e1'))
+  assert.match(evidence(G, null).reason, /원격/) // STATUS 는 맞음 → 다음 조건(원격 확인)으로
+  writeFileSync(join(G, 'STATUS.log'), line('e1', 'no'))
+  assert.match(evidence(G, null).reason, /STATUS/) // 푸시 여부 다름
+  writeFileSync(join(G, 'STATUS.log'), line('e1') + line('e2'))
+  assert.match(evidence(G, null).reason, /STATUS/) // 최신 결과(e2)가 깨져 옛 결과(e1)를 고름
 })
 
 test('반영 증거 — STATUS 줄 불일치·푸시 여부 없음·running 읽기 실패·부모 둘 = 판정 불가', () => {

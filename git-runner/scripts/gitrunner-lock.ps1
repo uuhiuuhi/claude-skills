@@ -5,7 +5,9 @@
 # 보조 프로세스만 죽는 경우(주인은 아직 일함) 대비: 잠금 파일 안에 「주인 pid + 시작 시각」을 적고, 다음 실행은 핸들을 잡은 뒤 그 주인이
 # 아직 살아 있으면 아무것도 안 하고 놓는다(OWNER_ALIVE) — 그래서 두 실행이 동시에 일하지 않는다.
 # 출력(한 줄): LOCKED · BUSY(다른 실행이 핸들 쥠) · OWNER_ALIVE <pid>(앞 주인 살아 있음) · NO_OWNER(주인 pid 없음) · NO_JOB(작업 묶음 실패)
-param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$Owner)
+# bash 가 강제 종료된 뒤 남은 자식은 끝날 때까지 기다리고, LimitSec(기본 30분)이 지나면 작업 묶음 전체를 끝낸 뒤 「자식 0」을 확인하고서야 놓는다.
+#   묶음 조회 실패도 「살아 있음」으로 보고 계속 쥔다(astra E1 #3) — 잠금이 남아 멈춘 것은 감시가 보여 주고, 두 실행이 겹치는 것보다 낫다.
+param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][int]$Owner, [int]$LimitSec = 1800)
 $ErrorActionPreference = 'Stop'
 function Say1([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 function StartOf([int]$id) {  # 시작 시각(FileTime) · 못 읽으면 $null · 프로세스 없으면 0
@@ -20,6 +22,7 @@ public static class GrJob {
   [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint acc, bool inh, int pid);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int cls, out ACC info, int len, IntPtr ret);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [StructLayout(LayoutKind.Sequential)] public struct ACC { public long TU, TK, PU, PK; public uint Faults, Total, Active, Terminated; }
   public static IntPtr Job;
@@ -28,6 +31,7 @@ public static class GrJob {
     IntPtr p = OpenProcess(0x0101, false, pid); if (p == IntPtr.Zero) return false;  // PROCESS_SET_QUOTA | PROCESS_TERMINATE
     bool ok = AssignProcessToJobObject(Job, p); CloseHandle(p); return ok;
   }
+  public static bool Kill() { return TerminateJobObject(Job, 1); }
   public static int Active() { ACC a; return QueryInformationJobObject(Job, 1, out a, Marshal.SizeOf(typeof(ACC)), IntPtr.Zero) ? (int)a.Active : -1; }
 }
 '@
@@ -54,8 +58,11 @@ try {
   Say1 'LOCKED'
   $op.WaitForExit()
   # 정상 종료면 bash 의 종료 처리(trap)가 이 프로세스를 먼저 끝내 핸들이 바로 풀린다. 여기까지 왔다 = bash 가 강제 종료됨 →
-  # 남은 자식이 끝날 때까지(상한 30분 · 끝나지 않는 상주 프로세스가 잠금을 영영 쥐지 않게) 잠금 유지
-  $until = (Get-Date).AddMinutes(30)
-  while ([GrJob]::Active() -gt 0 -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
+  # 남은 자식이 끝날 때까지 잠금 유지 · LimitSec 이 지나면 묶음 전체를 끝내고(1분마다 다시) 자식 0 을 확인한 뒤에만 놓는다 · 조회 실패(-1) = 계속 쥠
+  $until = (Get-Date).AddSeconds($LimitSec)
+  while ([GrJob]::Active() -ne 0) {
+    if ((Get-Date) -ge $until) { [void][GrJob]::Kill(); $until = (Get-Date).AddSeconds(60) }
+    Start-Sleep -Milliseconds 500
+  }
 } finally { $fs.Close() }
 exit 0

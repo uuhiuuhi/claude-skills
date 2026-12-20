@@ -68,3 +68,10 @@
 - ✅ **Q2 = 받음**(12-20 14:03 · 👤 PC 잠금 중 예약 창 푸시 → 휴대폰 수신 · 👤 「받음」) — 경보 경로 유지 · 재설계 불필요.
 - ✅ auto 권한(👤 직접 친 차례 생성) = 저장됨 · 실행 창 auto 로 승인 없이 끝까지 감 → O5 방식 실증.
 - **다음 단위**: O1·O2·E0·E1·E2 동시 착수 가능 · O4 이후도 휴대폰 조건 충족(계획 순서대로).
+
+## E1 결과 — 깃러너 단계 기록·감지·보고 (12-20 · 갈래 auto/2026-12-20-orch-e1 · 위험 7 · 노력 high)
+- ✅ **만든 것**(정본 = `git-runner/scripts/`): 잠금 = OS 배타 파일 핸들 보조(`gitrunner-lock.ps1` · 주인 bash + 자식 작업 묶음이 끝날 때까지 · 보조만 죽어도 주인 기록으로 배제) · 단계 기록 `running/<id>.phase.json`(mode real/pre/dry · 각 단계 직전) · 부작용 표식 `running/<id>.side-effect` + 원장 `side-effect-ledger.jsonl` · 잠금 직후 고아 판정(queue/quarantine/held) · held `E_FETCH` 1회 재투입(원장 먼저 · `retrying/` 확인 칸 · 연습 기동은 둘 다 끔) · 집기 전 부작용 이력 검사(`E_SIDE_EFFECT_HISTORY` · 손 재시도 = `sideEffectAck`) · 결과·STATUS 에 H·LH 전체 번호·기록 푸시 여부·LH 부모·바꾼 파일 · 반영 증거 판정 `node gitrunner-state.mjs evidence`(match / undetermined / in-progress / unknown).
+- 🔵 **추천안으로 정한 것**(되돌리는 법 = 해당 줄 되돌리기): ① 옛 판 `lock/` 폴더는 새 판이 만들지도 지우지도 않고, 있으면 물러남(astra #4 · 바꿔치기 절차로 없앰) ② 잠금 상한 30분 뒤엔 해제가 아니라 남은 자식 전부 종료 후 해제(astra #3) ③ 부작용 이력 있는 id 의 손 재시도는 원장 시각을 그대로 적는 `sideEffectAck` 칸(astra #1 · sol #1 의 「손 재시도는 막지 않음」을 명시 확인으로 바꿈) ④ 결과 파일 쓰기 실패면 성공 줄 없이 running/ 에 남겨 다음 회차 고아 판정에 맡김.
+- **검사**: 단위 `gitrunner-state.test.mjs` 21 · 기존 `gitrunner-lib.test.mjs` 18(회귀 없음) · 통합 `gitrunner-e1.itest.mjs`(진짜 gitrunner.sh 를 임시 폴더·가짜 도구·임시 bare origin 으로 · 강제 종료 지점별 · 잠금 상한 시험 포함) 21 — 전부 녹색(astra 반영 뒤 재실행).
+- **교차 검토**: sol(gpt-6.2-sol) 1회 high 4·medium 3 → 전부 반영(`05-review-e1-sol.md`) · astra(gpt-6.3-astra) 1회 high 4·medium 2 → 전부 반영(`05-review-e1-astra.md`) · 열린 high 0(E1 창 판단 · astra 재검토는 지시대로 다시 돌리지 않음).
+- ⏳ **설치 반영 = 깃러너 창 절차**(이 창 몫 아님): 예약 `BaroOS-gitrunner` 끄기 → 돌던 실행 끝·옛 `lock/` 폴더 없음 확인 → `scripts/*`(시험 파일 제외 · 새 파일 `gitrunner-lock.ps1`·`gitrunner-state.mjs` 포함)와 `references/REQUEST-FORM.md` 를 `~/.baroos-auto/gitrunner/` 에 바꿔치기 → 켜기. 반영 뒤 깃러너 창이 알아 둘 것: 부작용 뒤 멈춘 요청을 다시 넣을 땐 멈춤 줄의 원장 시각을 `sideEffectAck` 로 적어야 진행 · 새 칸(`quarantine/` · `recovered/` · `retried/` · `retrying/`)과 `held/<id>.phase`·`.side-effect`·`.retry` 딸린 파일.

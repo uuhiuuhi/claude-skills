@@ -36,17 +36,9 @@ LKP=$!; trap 'kill $LKP 2>/dev/null; rm -f "$LKS"' EXIT
 for _ in $(seq 1 150); do grep -qE '^(LOCKED|BUSY|OWNER_ALIVE|NO_OWNER|NO_JOB)' "$LKS" 2>/dev/null && break; kill -0 $LKP 2>/dev/null || break; sleep 0.2; done
 LKR=$(head -1 "$LKS" 2>/dev/null | tr -d '\r'); rm -f "$LKS"
 [ "$LKR" = LOCKED ] || exit 0
-# ── 전환기 호환(sol E1 #4): 옛 판은 mkdir lock 폴더만 안다 — 새 판도 옛 규칙 그대로 그 폴더를 잡아 옛 판 실행과 서로 배제한다
-#   (새 판끼리는 위 파일 핸들이 먼저 배제 · 모든 설치본이 새 판이 된 뒤 다음 판에서 이 덩어리를 뺀다)
-OLDLK="$G/lock"
-if ! mkdir "$OLDLK" 2>/dev/null; then
-  op=$(cat "$OLDLK/pid" 2>/dev/null)
-  if [ -z "$op" ]; then  # 옛 판이 폴더만 만들고 pid 를 아직 못 쓴 순간일 수 있다 — 10분 안이면 물러남
-    [ $(( $(date +%s) - $(stat -c %Y "$OLDLK" 2>/dev/null || echo 0) )) -lt 600 ] && exit 0
-  elif kill -0 "$op" 2>/dev/null || powershell -NoProfile -Command "if (Get-Process -Id $op -ErrorAction SilentlyContinue) {exit 0} else {exit 1}"; then exit 0; fi
-  say "옛 잠금 폴더 정리(pid ${op:-없음} · 죽음)"; rm -rf "$OLDLK"; mkdir "$OLDLK" || exit 0
-fi
-echo $$ > "$OLDLK/pid"; trap 'rm -rf "$OLDLK"; kill $LKP 2>/dev/null; rm -f "$LKS"' EXIT
+# ── 전환기(sol E1 #4 · astra E1 #4): 옛 판은 mkdir lock 폴더로만 잠근다. 새 판은 그 폴더를 만들지도 지우지도 않는다(남의 폴더를 지우는 경합 없음) —
+#   있으면 옛 판 실행 중이거나 옛 판이 죽으며 남긴 것이므로 물러난다(죽은 것이면 깃러너 창이 지운다 · 바꿔치기 절차 = 예약 끄기 → 옛 실행 끝·폴더 없음 확인 → 교체 → 켜기)
+if [ -d "$G/lock" ]; then say "옛 판 잠금 폴더(lock/ · pid $(cat "$G/lock/pid" 2>/dev/null || echo 없음))가 있어 물러남 — 옛 실행이 끝났는데 남아 있으면 깃러너 창이 지울 것"; exit 0; fi
 # ── 잠금 직후 매번(E1 ⓒⓓ): running/ 고아 판정(real·표식 없음·단계 < pushing 만 queue · 나머지 격리/held) → held 의 E_FETCH 1회 재투입
 #   연습 기동(GR_DRY=1)은 이 경로 자체를 끈다(N2) · 실패해도 이 단계만 건너뛴다(같은 id 덮어쓰기는 아래 집기 검사가 막음)
 if [ "$DRY" != 1 ]; then
@@ -86,6 +78,12 @@ ID=$(basename "$REQ" .json); RUN="$G/running/$ID.json"; PH="$G/running/$ID.phase
 GMODE=real; [ "$PRE" = 1 ] && GMODE=pre; [ "$DRY" = 1 ] && GMODE=dry   # 요청별 실행 모드(E1 · 미리 검사는 잠금 뒤에 정해지므로 기동이 아니라 요청에 적는다)
 # running/ 에 같은 id 의 흔적이 있으면 덮어쓰지 않는다(고아 판정이 못 치운 것 = 깃러너 창 몫)
 if [ -e "$RUN" ] || [ -e "$PH" ] || [ -e "$SE" ]; then say "running/ 에 $ID 흔적이 남아 있어 집지 않음 — 깃러너 창 확인"; exit 0; fi
+# 실제 배포는 집기 전에 이 id 의 부작용 이력을 본다(astra E1 #1) — 이력 있고 깃러너 창 확인(sideEffectAck) 없으면 집은 뒤 바로 held · 원장이 깨졌으면 아무것도 안 집음
+GATE=""
+if [ "$GMODE" = real ]; then
+  GATE=$(node "$ST" gate "$G" "$ID" "$REQ" 2>&1); grc=$?
+  case $grc in 0) GATE="";; 1) ;; *) say "부작용 원장 확인 실패 — $ID 대기열에 그대로 둠: $GATE"; exit 0;; esac
+fi
 # 단계 기록(claimed)을 이동 「전에」 남긴다 — 기록 실패면 대기열에 그대로 두고 끝
 node "$ST" phase "$G" "$ID" "$GMODE" claimed "$REQ" 2>>"$LOG" || { say "단계 기록 실패(claimed) — $ID 대기열에 그대로 둠"; exit 0; }
 if [ "$PRE" = 1 ] || [ "$DRYREQ" = 1 ]; then cp "$REQ" "$RUN"; else mv "$REQ" "$RUN"; fi
@@ -109,16 +107,19 @@ ledger_have() {  # $@ = 마이그레이션 파일 → 운영 장부에 이미 �
 finish() {  # $1 = done|held · $2 = 한 줄 · 나머지 = 키=값
   local st=$1 line=$2; shift 2; local dir=$G/$st; [ "$st" = done ] || dir=$G/held; [ "$DRYREQ" = 1 ] && dir=$G/dry
   [ "$PRE" = 1 ] && [ "$DRYREQ" = 0 ] && { rm -f "$REQ" "$G/precheck/$ID.ok"; line="미리 검사 멈춤 — $line"; }   # 미리 검사에서 걸리면 대기열에서 빼서 멈춤 칸으로(요청 창이 고칠 시간)
-  node "$LIB" result "$RUN" "$RUN.result.json" "$st" "$line" "release=$REL" "mode=$GMODE" "$@"
-  mv "$RUN" "$dir/$ID.json"; mv "$RUN.result.json" "$dir/$ID.result.json"
-  # 단계 기록·부작용 표식도 같은 칸으로(증거 · 같은 id 의 옛 표식은 이번 것으로 바꾼다 · 이름 끝을 .json 으로 안 해 감시 스크립트가 요청서로 안 셈)
-  rm -f "$dir/$ID.side-effect" "$dir/$ID.retry"; mv -f "$PH" "$dir/$ID.phase" 2>/dev/null; [ -f "$SE" ] && mv -f "$SE" "$dir/$ID.side-effect"
+  # 결과 쓰기·이동이 실패하면 성공/멈춤 줄을 남기지 않고 running/ 에 그대로 둔다 — 다음 회차 고아 판정이 단계·표식으로 다시 정한다(astra E1 medium)
+  node "$LIB" result "$RUN" "$RUN.result.json" "$st" "$line" "release=$REL" "mode=$GMODE" "$@" || { say "⚠ $ID 결과 파일 쓰기 실패 — running/ 에 그대로 둠(다음 회차 고아 판정) · 하려던 기록: $st · $line"; exit 1; }
+  mv "$RUN.result.json" "$dir/$ID.result.json" || { say "⚠ $ID 결과 파일 이동 실패 — running/ 에 그대로 둠 · 하려던 기록: $st · $line"; exit 1; }
+  mv "$RUN" "$dir/$ID.json" || { say "⚠ $ID 요청서 이동 실패 — 결과는 $dir 에 있음 · running/ 확인 필요 · $st · $line"; exit 1; }
+  # 단계 기록·부작용 표식도 같은 칸으로(증거 · 옛 표식은 이번 것이 있을 때만 바꾸고 없으면 남긴다 · 이름 끝을 .json 으로 안 해 감시 스크립트가 요청서로 안 셈)
+  rm -f "$dir/$ID.retry"; mv -f "$PH" "$dir/$ID.phase" 2>/dev/null; [ -f "$SE" ] && mv -f "$SE" "$dir/$ID.side-effect"
   # 일시 실패(E_FETCH · 실제 배포)만 재투입 후보 힌트 — 다음 회차 retry 가 지문·원장·승인 칸을 전부 다시 검사한다
   case " $* " in *" code=E_FETCH "*) [ "$st" = held ] && [ "$GMODE" = real ] && [ "$DRYREQ" = 0 ] && : > "$G/held/$ID.retry";; esac
   [ "$DRYREQ" = 1 ] || printf '%s · %s · %s · %s\n' "$(date '+%F %T')" "$ID" "$st" "$line" >> "$G/STATUS.log"
   say "$( [ "$st" = done ] && echo ✅ || echo ⏸ ) $ID — $line"; exit 0
 }
 hold() { finish held "$@"; }
+[ -n "$GATE" ] && hold "$GATE" "code=E_SIDE_EFFECT_HISTORY"
 say "요청 $ID 시작 ($(get requester))"
 V=$(node "$LIB" validate "$RUN") || hold "요청서 칸 문제 — $(echo $V)"
 C=$(get commit); BR=$(get branch)
@@ -464,15 +465,19 @@ TAG="prod/$(date +%Y%m%d-%H%M)-${VER:0:8}"
   echo "- **실제 화면에서 확인할 항목(👤)**: $(get screens | tr '\n' ' ')"
   echo "- 요청: $(get requester) · 실행자: 깃러너 예약 작업(BaroOS-gitrunner · $ID)"
 } >> _bmad-output/implementation-artifacts/RELEASE-LOG.md
-git add _bmad-output/implementation-artifacts/RELEASE-LOG.md
-git -c core.editor=true commit -q -m "docs(release-log): $(date '+%m-%d %H:%M') $ID 운영 반영 ${VER:0:8} (깃러너)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
-LH=$(git rev-parse HEAD); git tag "$TAG" "$H"
-PUSHED=no; for i in 1 2 3; do
-  if git push -q origin "$LH:refs/heads/main" >>"$LOG" 2>&1; then PUSHED=yes; break; fi
-  git fetch -q origin; git rebase -q origin/main >>"$LOG" 2>&1 || { git rebase --abort; break; }; LH=$(git rev-parse HEAD)
-done
+# 기록 커밋이 실패하면(astra E1 medium) 기록 푸시를 하지 않는다 — 그대로 밀면 H 를 다시 올려 「기록 푸시 성공」으로 잘못 남는다
+LH=""; PUSHED=no; git tag "$TAG" "$H"
+if git add _bmad-output/implementation-artifacts/RELEASE-LOG.md && git -c core.editor=true commit -q -m "docs(release-log): $(date '+%m-%d %H:%M') $ID 운영 반영 ${VER:0:8} (깃러너)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" && [ "$(git rev-parse HEAD)" != "$H" ]; then
+  LH=$(git rev-parse HEAD)
+  for i in 1 2 3; do
+    if git push -q origin "$LH:refs/heads/main" >>"$LOG" 2>&1; then PUSHED=yes; break; fi
+    git fetch -q origin; git rebase -q origin/main >>"$LOG" 2>&1 || { git rebase --abort; break; }; LH=$(git rev-parse HEAD)
+  done
+else
+  say "⚠ RELEASE-LOG 기록 커밋 실패 — 기록 푸시 안 함(배포는 끝남 · 원격 main = H 여야 정상)"
+fi
 git push -q origin "refs/tags/$TAG" >>"$LOG" 2>&1
 [ -f "$B/downsync-conflict.json" ] && DS="러너 하향 동기 충돌 해소 요청 있음($B/downsync-conflict.json)" || DS=""
 # 반영 증거 재료(R3-2·R4-1): 배포 커밋 H · 기록 커밋 LH 전체 번호 · LH 의 부모 · LH 가 바꾼 파일(재시도 중 다른 커밋이 끼면 부모 ≠ H)
-LHP=$(git rev-list --parents -n1 "$LH" 2>/dev/null | cut -s -d' ' -f2-); LHF=$(git diff --name-only --no-renames "$LH^" "$LH" 2>/dev/null | paste -sd,)  # 부모 = 공백으로 전부(정확히 H 하나여야) · 이름 바꾸기는 양쪽 경로
-finish done "main $H · 기록 $LH(푸시 $PUSHED · 부모 $( [ "$LHP" = "$H" ] && echo '= H' || echo "≠ H ${LHP:0:9}")) · 배포 ${VER:0:8} · DB $(echo $APPLIED | wc -w)${DS:+ · $DS}" "version=$VER" "main=$H" "tag=$TAG" "bundle=$BUNDLE" "logPushed=$PUSHED" "logHead=$LH" "logParent=$LHP" "logFiles=$LHF"
+LHP=""; LHF=""; [ -n "$LH" ] && { LHP=$(git rev-list --parents -n1 "$LH" 2>/dev/null | cut -s -d' ' -f2-); LHF=$(git diff --name-only --no-renames "$LH^" "$LH" 2>/dev/null | paste -sd,); }  # 부모 = 공백으로 전부(정확히 H 하나여야) · 이름 바꾸기는 양쪽 경로
+finish done "main $H · 기록 ${LH:-커밋 실패}(푸시 $PUSHED$( [ -n "$LH" ] && { [ "$LHP" = "$H" ] && echo ' · 부모 = H' || echo " · 부모 ≠ H ${LHP:0:9}"; })) · 배포 ${VER:0:8} · DB $(echo $APPLIED | wc -w)${DS:+ · $DS}" "version=$VER" "main=$H" "tag=$TAG" "bundle=$BUNDLE" "logPushed=$PUSHED" "logHead=$LH" "logParent=$LHP" "logFiles=$LHF"

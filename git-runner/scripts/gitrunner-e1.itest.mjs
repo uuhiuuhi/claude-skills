@@ -4,7 +4,7 @@
 // 바깥 도구(npm·npx·curl·supabase·sleep·date)는 가짜(stub)로 막는다 — 운영 DB·배포·사이트에 닿지 않는다. origin = 임시 bare 저장소.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
@@ -340,13 +340,50 @@ test('GR_DRY_REQ 만 주고 GR_DRY=1 을 빠뜨리면 잠금 전에 멈춤(아�
   assert.equal(r.code, 2, r.out); assert.ok(ls(P, 'queue').includes('z1.json')); assert.equal(status(P), '')
 })
 
-test('전환기 — 옛 판 lock 폴더 주인이 살아 있으면 물러남 · 죽었으면 정리하고 진행', async () => {
+test('전환기 — 옛 판 lock 폴더가 있으면(주인 살아 있든 죽었든) 물러나고 만들지도 지우지도 않음 · 폴더가 없어지면 진행', async () => {
   const P = world(); putReq(P, 'o1', feature(P, 'o1'))
   mkdirSync(join(P.G, 'lock'), { recursive: true }); writeFileSync(join(P.G, 'lock', 'pid'), String(process.pid))
   await run(P); assert.ok(ls(P, 'queue').includes('o1.json'), '살아 있는 옛 주인 → 물러남')
   writeFileSync(join(P.G, 'lock', 'pid'), '999999')
+  const d = await run(P); assert.ok(ls(P, 'queue').includes('o1.json'), `죽은 주인이어도 자동으로 넘겨받지 않음(astra E1 #4) ${d.out}`)
+  assert.equal(readFileSync(join(P.G, 'lock', 'pid'), 'utf8'), '999999', '남의 폴더를 지우지 않음')
+  rmSync(join(P.G, 'lock'), { recursive: true }) // 깃러너 창이 옛 실행 끝을 확인하고 지움
   const r = await run(P); assert.equal(r.code, 0, r.out); assert.ok(ls(P, 'done').includes('o1.json'), r.out)
-  assert.ok(!existsSync(join(P.G, 'lock')), '끝나면 옛 잠금 폴더도 치움')
+  assert.ok(!existsSync(join(P.G, 'lock')), '새 판은 옛 잠금 폴더를 만들지 않음')
+})
+
+test('부작용 뒤 held 된 요청을 확인 없이 다시 넣으면 held(E_SIDE_EFFECT_HISTORY) · 원장 시각을 sideEffectAck 로 적은 손 재시도만 진행(already → done)', async () => {
+  const P = world(); const f = feature(P, 'h1'); putReq(P, 'h1', f)
+  await killAt(P, 'web')
+  await run(P); assert.equal(result(P, 'held', 'h1').code, 'E_ORPHAN')
+  renameSync(join(P.G, 'held', 'h1.json'), join(P.G, 'queue', 'h1.json')) // 확인 없이 다시 넣음(astra E1 #1)
+  await run(P)
+  const x = result(P, 'held', 'h1'); assert.equal(x.code, 'E_SIDE_EFFECT_HISTORY')
+  const at = JSON.parse(readFileSync(join(P.G, 'side-effect-ledger.jsonl'), 'utf8').trim().split('\n')[0]).at
+  assert.ok(x.line.includes(at), x.line); assert.deepEqual(ls(P, 'queue'), [])
+  putReq(P, 'h1', f, { sideEffectAck: at })
+  const r = await run(P); assert.equal(r.code, 0, r.out)
+  assert.ok(ls(P, 'done').includes('h1.json'), r.out); assert.match(status(P), /h1 · done · /)
+})
+
+test('잠금 보조 — 주인 강제 종료 뒤 자식이 상한(LimitSec)을 넘겨도 안 끝나면 묶음 전체를 끝내고 자식 0 확인 뒤에만 놓음', async () => {
+  const T = mkdtempSync(join(tmpdir(), 'gr-lk-')); const lock = join(T, 'lock.file'); const st = join(T, 'st.txt'); const kid = join(T, 'kid.pid')
+  const script = join(T, 'own.sh')
+  writeFileSync(script, `W=$(cat /proc/$$/winpid)
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "${px(join(HERE, 'gitrunner-lock.ps1'))}")" -Path "$(cygpath -w "${px(lock)}")" -Owner "$W" -LimitSec 8 > "${px(st)}" &
+for i in $(seq 1 300); do grep -q LOCKED "${px(st)}" 2>/dev/null && break; /usr/bin/sleep 0.2; done
+/usr/bin/sleep 600 &
+echo $! > "${px(kid)}"
+wait
+`)
+  const ch = spawn(BASH, [px(script)], { env: { ...process.env, PATH: PATHX }, stdio: 'ignore' })
+  await waitFor(() => existsSync(kid) && readFileSync(kid, 'utf8').trim() !== '', 120000, '자식 시작')
+  assert.match(readFileSync(st, 'utf8'), /LOCKED/)
+  const held = () => { try { closeSync(openSync(lock, 'r+')); return false } catch { return true } }
+  assert.ok(held(), '잠금 쥠')
+  taskkill(ch.pid)
+  await sleep(3000); assert.ok(held(), '상한 전 = 자식이 살아 있어 계속 쥠')
+  await waitFor(() => !held(), 90000, '상한 뒤 묶음 종료 → 놓음')
 })
 
 test('부작용 뒤 중단 + 대기열에 같은 id → 둘 다 격리 · 다시 배포 안 함', async () => {
