@@ -1,0 +1,37 @@
+{
+  "schema": "orch-projects/1",
+  "_readme": "총괄(orchestrator) 이 읽는 세 프로젝트의 명시 경로. orch-scan.mjs 는 환경변수(AUTO_RUNNER_DIR·AUTO_BATCH_STATE_DIR 등)를 보지 않고 이 파일만 믿는다. clone ↔ state 짝은 clone 의 tools/auto/auto.config.json 의 stateDir·project 와 origin 주소로 매번 검증한다(어긋나면 그 프로젝트는 전부 「모름」). 경로는 이 PC 기준 절대 경로.",
+  "orchestratorDir": "C:/Users/user/.orchestrator",
+  "projects": [
+    {
+      "id": "baroos",
+      "name": "Baroos",
+      "clone": "C:/Projects/jng-os-runner",
+      "state": "C:/Users/user/.baroos-auto",
+      "configProject": "BaroOS",
+      "remote": "jngsystem-corp/baro",
+      "gapLogs": ["gap-push.log", "gap-apply.log"],
+      "release": { "mode": "ops-line", "gitrunnerDir": "C:/Users/user/.baroos-auto/gitrunner", "gitrunnerDirs": ["queue", "running", "held"] }
+    },
+    {
+      "id": "barosone",
+      "name": "BarosOne",
+      "clone": "C:/Projects/baros-runner",
+      "state": "C:/Users/user/.baroone-auto",
+      "configProject": "baroone",
+      "remote": "jngsystem-corp/baroone",
+      "gapLogs": ["gap-apply.log"],
+      "release": { "mode": "main-merge", "mainMergeLog": "C:/Users/user/.baroone-auto/main-merge.log" }
+    },
+    {
+      "id": "barosbid",
+      "name": "BarosBid",
+      "clone": "C:/Projects/barosbid-runner",
+      "state": "C:/Users/user/.barosbid-auto",
+      "configProject": "barosbid",
+      "remote": "jngsystem-corp/barosbid",
+      "gapLogs": ["gap-apply.log"],
+      "release": { "mode": "gitrunner-window", "gitrunnerDir": "C:/Users/user/.barosbid-auto/gitrunner", "gitrunnerDirs": ["queue", "waiting", "running", "held"] }
+    }
+  ]
+}

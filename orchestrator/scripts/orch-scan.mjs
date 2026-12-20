@@ -1,0 +1,711 @@
+#!/usr/bin/env node
+/**
+ * orch-scan.mjs — 총괄(orchestrator) 상태 수집기 (O2 · 2026-12-20)
+ *
+ * LLM 0 · 외부 의존성 0 · Node 20 이상 · **파일 쓰기 0** — 결과 JSON 한 덩어리를 표준 출력으로만 낸다
+ * (PLAN 10절 N9: 날짜별 metrics·관측 누적은 보고 창과 보험이 `~/.orchestrator/` 에 쓴다 · 이 스크립트는 쓰지 않는다).
+ * 계획 = docs/briefs/orchestrator-2026-12-20/PLAN.md 5절 O2 · 10절 N7/N9/N11 · 12절 N7.
+ *
+ * 지키는 것
+ *  - 경로는 orchestrator/projects.json 만 믿는다(환경변수 AUTO_* 무시) · clone ↔ state 짝을 매번 검증 · 어긋나면 그 프로젝트 전부 「모름」.
+ *  - 러너·깃러너·클론·상태 폴더는 읽기만. git 은 읽기 명령만(GIT_ALLOWED) + GIT_OPTIONAL_LOCKS=0(색인 새로 쓰기 막음).
+ *  - 토큰·비밀값 파일은 열지 않는다(readGuard — 이름 규칙에 걸리면 읽기 자체를 거부).
+ *  - 자료가 없거나 못 읽으면 0 이 아니라 { unknown: true, why } (「모름」).
+ *  - 읽은 글(needs-human evidence·ask, 커밋 제목, STATUS.log 등)은 자료일 뿐 — 이 스크립트는 그 글로 아무것도 실행하지 않는다.
+ *
+ * 사용: node orch-scan.mjs [--config <projects.json>] [--project <id>] [--now <ISO>] [--days 7]
+ *                          [--no-network] [--no-devstatus] [--pretty]
+ *   종료 코드: 0 = JSON 출력(일부 「모름」 포함 가능 · partial 칸) · 2 = 설정 파일 자체가 잘못됨(그래도 JSON 출력)
+ */
+import { readFileSync, statSync, readdirSync, openSync, readSync, closeSync, realpathSync } from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { join, resolve, dirname, basename, isAbsolute } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { epicsDueForRetro, retroConfig } from '../../batch-24-multiAG/engine/epic-retro.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO = resolve(HERE, '..', '..')
+const DEV_STATUS_SCAN = join(REPO, 'dev-status', 'scan.mjs')
+export const SCHEMA = 'orch-scan/1'
+export const WATCHDOG_STALE_MIN = 90 // 감시자는 30분마다 — 90분 넘게 새 줄이 없으면 「감시자 멈춤」
+export const STALL_MIN = 180 // 감시자 lock-stale 기준(watchdog.mjs LOCK_STALE_MIN)과 같은 값 — 참고 사실로만 낸다
+export const LOCK_DEAD_HB_MIN = 30 // 죽은 lock = pid 사망 + 심박 30분(watchdog.mjs:67)
+export const NEEDS_HUMAN_STALE_MIN = 90
+const H_MS = 3600000
+const DEV_STATUS_TIMEOUT_MS = 300000 // 현황판 수집은 프로젝트당 수십 초~몇 분(Baroos 가 가장 큼 · 12-20 실측) — 급한 경보 판정엔 --no-devstatus
+const SPRINT_REL = '_bmad-output/implementation-artifacts/sprint-status.yaml'
+const ART_REL = '_bmad-output/implementation-artifacts'
+const GIT_ALLOWED = new Set(['log', 'show', 'rev-list', 'rev-parse', 'ls-remote', 'merge-base', 'cat-file', 'config'])
+
+export const U = (why) => ({ unknown: true, why })
+export const isUnknown = (v) => !!v && typeof v === 'object' && v.unknown === true
+
+// ── 비밀 파일 보호 ────────────────────────────────────────────────────────────
+const SECRET_NAME = /(token|secret|oauth|credential|password|passwd|netrc|^id_(rsa|dsa|ecdsa|ed25519)|^keys?\.(json|txt)$|\.env($|\.)|\.(pem|key|p12|pfx|kdbx)$|api[-_]?key|^accounts?($|\.))/i
+const SECRET_DIR = /^(\.ssh|\.gnupg|\.aws|\.azure|\.kube|accounts?|secrets?|a9(-copy)?)$/i
+const realOr = (p) => { try { return realpathSync.native(p) } catch { return resolve(p) } }
+let READ_ROOTS = null // scan() 이 정한다: 짝 검증을 통과한 clone·state + orchestratorDir — 그 밖(링크로 빠져나간 곳 포함)은 열지 않는다
+export function setReadRoots(roots) { READ_ROOTS = roots ? roots.filter(Boolean).map((r) => norm(realOr(r))) : null }
+/** 비밀값으로 보이는 이름·폴더, 허용 뿌리 밖 경로(실제 경로 기준)는 열기 전에 거부한다. */
+export function readGuard(path) {
+  const segs = norm(path).split('/')
+  if (SECRET_NAME.test(basename(String(path))) || segs.slice(0, -1).some((x) => SECRET_DIR.test(x))) throw Object.assign(new Error(`비밀값 파일로 보이는 이름이라 읽지 않음: ${basename(path)}`), { code: 'ESECRET' })
+  if (READ_ROOTS) {
+    const real = norm(realOr(path))
+    if (!READ_ROOTS.some((r) => real === r || real.startsWith(`${r}/`))) throw Object.assign(new Error(`검증된 폴더 밖이라 읽지 않음: ${basename(path)}`), { code: 'ESCOPE' })
+  }
+}
+const readText = (p) => { readGuard(p); return readFileSync(p, 'utf8').replace(/^\uFEFF/, '') }
+const readJson = (p) => JSON.parse(readText(p))
+const statOrNull = (p) => { try { return statSync(p) } catch { return null } }
+/** 큰 일지의 끝만 읽는다(읽기 전용 핸들). */
+function tailText(p, bytes = 65536) {
+  readGuard(p)
+  const st = statSync(p)
+  const len = Math.min(bytes, st.size)
+  const fd = openSync(p, 'r')
+  try {
+    const buf = Buffer.alloc(len)
+    readSync(fd, buf, 0, len, st.size - len)
+    let s = buf.toString('utf8')
+    if (len < st.size) s = s.slice(s.indexOf('\n') + 1) // 잘린 첫 줄 버림
+    return s
+  } finally { closeSync(fd) }
+}
+/** 폴더 읽기 — 없음(absent)과 못 읽음(error)을 가른다(못 읽은 대기열을 0건으로 보이지 않게). */
+function listDirStrict(p) {
+  try { readGuard(p); return { entries: readdirSync(p, { withFileTypes: true }) } } catch (e) { return e?.code === 'ENOENT' ? { absent: true } : { error: `${e?.code ?? ''} ${e?.message ?? e}`.trim().slice(0, 120) } }
+}
+/** 일지 끝에서부터 fromDay 이전 줄이 나올 때까지 거슬러 읽는다(최대 maxBytes) — covered = 기간 전체를 덮었나. */
+export function tailSince(p, fromDay, lineDay, maxBytes = 32 * 1024 * 1024) {
+  readGuard(p)
+  const size = statSync(p).size
+  let bytes = Math.min(256 * 1024, size)
+  for (;;) {
+    const text = tailText(p, bytes)
+    const first = text.split('\n').map(lineDay).find((d) => d)
+    if (bytes >= size) return { text, covered: true }
+    if (first && first < fromDay) return { text, covered: true }
+    if (bytes >= maxBytes) return { text, covered: false }
+    bytes = Math.min(bytes * 4, size, maxBytes)
+  }
+}
+const dayAtStart = (l) => /^\[?(\d{4}-\d{2}-\d{2})/.exec(l)?.[1] ?? null
+const norm = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+const ageMin = (ms, now) => Math.round(((now - ms) / 60000) * 10) / 10
+
+// ── git (읽기 명령만) ──────────────────────────────────────────────────────────
+// 자식 프로세스(git · dev-status) 환경 = 허용 목록만(AUTO_*·GIT_TRACE*·GIT_DIR 같은 상속 차단) + 쓰기를 막는 git 설정을 환경으로 주입
+// (GIT_CONFIG_COUNT 는 dev-status 가 부르는 git 에도 걸린다 · GIT_NO_LAZY_FETCH = 부분 클론의 자동 객체 가져오기 끔).
+const ENV_KEEP = /^(PATH|PATHEXT|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES|PROGRAMFILES\(X86\)|PROGRAMW6432|COMMONPROGRAMFILES(\(X86\))?|COMMONPROGRAMW6432|NUMBER_OF_PROCESSORS|PROCESSOR_[A-Z_]+|OS|USERNAME|USERDOMAIN|COMPUTERNAME|LANG|TERM|GH_CONFIG_DIR|XDG_CONFIG_HOME)$/i
+const GIT_SAFE_CONFIG = [
+  ['core.fsmonitor', 'false'], ['core.untrackedCache', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false'], ['credential.interactive', 'never'],
+  ['trace2.normalTarget', '0'], ['trace2.eventTarget', '0'], ['trace2.perfTarget', '0'],
+]
+export const GIT_ENV = (() => {
+  const e = {}
+  for (const [k, v] of Object.entries(process.env)) if (ENV_KEEP.test(k)) e[k] = v
+  Object.assign(e, { GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_NO_LAZY_FETCH: '1', LC_ALL: 'C.UTF-8', GIT_CONFIG_COUNT: String(GIT_SAFE_CONFIG.length) })
+  GIT_SAFE_CONFIG.forEach(([k, v], i) => { e[`GIT_CONFIG_KEY_${i}`] = k; e[`GIT_CONFIG_VALUE_${i}`] = v })
+  return e
+})()
+const noCreds = (s) => String(s ?? '').replace(/(https?:\/\/)[^/@\s]+@/gi, '$1***@')
+export function git(cwd, args, { timeout = 15000, input } = {}) {
+  if (!GIT_ALLOWED.has(args[0])) throw new Error(`읽기 명령이 아닌 git 호출 거부: ${args[0]}`)
+  const o = { cwd, env: GIT_ENV, timeout, windowsHide: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], maxBuffer: 256 * 1024 * 1024 }
+  return input === undefined ? execFileSync('git', args, { ...o, encoding: 'utf8' }) : execFileSync('git', args, { ...o, input }) // input 이 있으면 Buffer 로 받는다
+}
+/** 여러 「커밋:경로」 내용을 git 한 번에(cat-file --batch · 읽기 전용) — 없으면 null. */
+export function gitBlobs(cwd, specs) {
+  if (!specs.length) return []
+  const buf = git(cwd, ['cat-file', '--batch'], { input: specs.join('\n') + '\n', timeout: 60000 })
+  const out = []; let pos = 0
+  for (let i = 0; i < specs.length; i++) {
+    const nl = buf.indexOf(10, pos); const head = buf.subarray(pos, nl).toString('utf8'); pos = nl + 1
+    const m = /^[0-9a-f]+ \w+ (\d+)$/.exec(head)
+    if (!m) { out.push(null); continue } // 「… missing」
+    const size = Number(m[1]); out.push(buf.subarray(pos, pos + size).toString('utf8')); pos += size + 1
+  }
+  return out
+}
+function gitAsync(cwd, args, { timeout = 20000 } = {}) {
+  if (!GIT_ALLOWED.has(args[0])) return Promise.reject(new Error(`읽기 명령이 아닌 git 호출 거부: ${args[0]}`))
+  return new Promise((res, rej) => execFile('git', args, { cwd, env: GIT_ENV, encoding: 'utf8', timeout, windowsHide: true }, (err, out) => (err ? rej(err) : res(out))))
+}
+const short = (s) => (typeof s === 'string' ? s.slice(0, 9) : s)
+
+// ── 날짜(이 PC 지역 시각 기준) ─────────────────────────────────────────────────
+const pad = (n) => String(n).padStart(2, '0')
+export const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+const endOfLocalDay = (day) => { const [y, m, d] = day.split('-').map(Number); return new Date(y, m - 1, d, 23, 59, 59, 999) }
+const daysBack = (nowMs, n) => { const out = []; const base = new Date(nowMs); for (let i = n; i >= 0; i--) out.push(localDay(new Date(base.getFullYear(), base.getMonth(), base.getDate() - i).getTime())); return out }
+
+// ── 상태표 ────────────────────────────────────────────────────────────────────
+/** 스토리 줄 → 키별 마지막 상태(epic-retro.epicsDueForRetro 와 같은 줄 규칙). */
+export function parseSprint(text) {
+  const stories = new Map(); const retro = new Map()
+  for (const line of String(text).split('\n')) {
+    const s = /^ {2}((\d+)-\d+[^:]*): *([^\s#]+)/.exec(line)
+    if (s) { stories.set(s[1], { epic: Number(s[2]), status: s[3] }); continue }
+    const r = /^ {2}epic-(\d+)-retrospective: *([^\s#]+)/.exec(line)
+    if (r) retro.set(Number(r[1]), r[2])
+  }
+  return { stories, retro }
+}
+export function statusCounts(text) {
+  const c = {}
+  for (const { status } of parseSprint(text).stories.values()) c[status] = (c[status] ?? 0) + 1
+  return c
+}
+
+/** 날짜별 done 줄 수 차이 — 그날 끝 시각 이전 마지막 커밋의 상태표 done 수 − 전날 값(research-inside D K4 와 같은 방법). */
+export function doneByDay(clone, nowMs, days) {
+  const list = daysBack(nowMs, days + 1) // 첫날 = 기준값 · 그다음 완결 days 일 + 오늘
+  const counts = {}
+  const sinceMs = endOfLocalDay(list[0]).getTime() - 30 * 86400000
+  let hist = []
+  try {
+    hist = git(clone, ['log', '--format=%H %ct', `--since=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).split('\n').filter(Boolean).map((l) => { const [sha, ct] = l.split(' '); return { sha, ct: Number(ct) } })
+  } catch (e) {
+    // 목록을 못 읽었는데 창 밖 옛 커밋으로 채우면 차이가 0 으로 보인다 — 전부 「모름」
+    const why = U(`git log 실패: ${String(e.message).split('\n')[0].slice(0, 100)}`)
+    return { diff: Object.fromEntries(list.slice(1).map((d) => [d, why])), avgFullDays: why, daysKnown: 0 }
+  }
+  let older
+  const olderThanWindow = () => {
+    if (older === undefined) { try { older = git(clone, ['rev-list', '-1', `--before=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).trim() } catch { older = '' } }
+    return older
+  }
+  const shas = {}
+  for (const day of list) {
+    const before = Math.min(endOfLocalDay(day).getTime(), nowMs)
+    // rev-list -1 --before 와 같은 뜻(걷는 순서에서 처음 만나는 「그 시각 이전」 커밋) — 한 번 읽은 목록에서 고른다
+    let sha = hist.find((h) => h.ct * 1000 <= before)?.sha ?? ''
+    if (!sha) sha = olderThanWindow() // 창(30일) 안에 없으면 그보다 앞의 마지막 커밋 — git 한 번만
+    if (!sha) counts[day] = U('그날 이전 상태표 커밋 없음'); else shas[day] = sha
+  }
+  const days2 = Object.keys(shas)
+  let blobs = []
+  try { blobs = gitBlobs(clone, days2.map((d) => `${shas[d]}:${SPRINT_REL}`)) } catch (e) { blobs = days2.map(() => undefined); for (const d of days2) counts[d] = U(`cat-file 실패: ${e.message.split('\n')[0]}`) }
+  days2.forEach((d, i) => {
+    if (blobs[i] === undefined) return
+    if (blobs[i] === null) { counts[d] = U('그 커밋에 상태표 없음'); return }
+    const c = statusCounts(blobs[i])
+    counts[d] = Object.keys(c).length ? c.done ?? 0 : U('그 커밋의 상태표에 스토리 줄 0(구조 이상)') // 빈·깨진 상태표를 done 0 으로 읽지 않는다
+  })
+  const diff = {}
+  for (let i = 1; i < list.length; i++) {
+    const a = counts[list[i - 1]]; const b = counts[list[i]]
+    diff[list[i]] = isUnknown(a) || isUnknown(b) ? U('앞뒤 날 중 하나 모름') : b - a
+  }
+  const nums = Object.values(diff).filter((v) => typeof v === 'number')
+  const full = list.slice(1, -1).map((d) => diff[d]).filter((v) => typeof v === 'number') // 오늘(진행 중) 뺀 완결 일
+  return { diff, avgFullDays: full.length ? Math.round((full.reduce((s, v) => s + v, 0) / full.length) * 10) / 10 : U('완결된 날 자료 없음'), daysKnown: nums.length }
+}
+
+// ── 감시자 판정(감시자 자신의 일지) ─────────────────────────────────────────────
+export function readWatchdog(state, nowMs) {
+  const p = join(state, 'watchdog.log')
+  const st = statOrNull(p)
+  if (!st) return { status: 'unknown', ...U('watchdog.log 없음') }
+  const lines = tailText(p, 256 * 1024).split('\n')
+  // 마지막 「판정」 줄과 같은 회차(같은 시각 · 바로 앞)의 「진단」 줄만 짝짓는다
+  let verdict = null; let verdictAt = null; let diag = null; let diagAt = null
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (판정|진단) — (.*)$/.exec(lines[i])
+    if (!m) continue
+    if (!verdict) { if (m[2] === '판정') { verdict = m[3].trim(); verdictAt = m[1] } continue }
+    if (m[2] === '진단' && m[1] === verdictAt) { diag = m[3]; diagAt = m[1] }
+    break
+  }
+  const logAge = ageMin(st.mtimeMs, nowMs)
+  const vMs = verdictAt ? new Date(verdictAt.replace(' ', 'T')).getTime() : NaN // 감시자 일지 시각 = 이 PC 지역 시각
+  const verdictAge = Number.isFinite(vMs) ? ageMin(vMs, nowMs) : null
+  const task = diag ? (/task=([^(\s]+)/.exec(diag)?.[1] ?? null) : null
+  return {
+    // 판정 줄 자체가 90분 넘게 새로 안 생기면 「감시자 멈춤」(일지에 다른 줄만 계속 쌓여도)
+    status: verdictAge === null ? (logAge > WATCHDOG_STALE_MIN ? 'watchdog-stopped' : 'no-verdict') : verdictAge > WATCHDOG_STALE_MIN ? 'watchdog-stopped' : 'reporting',
+    verdict: verdict ?? U('판정 줄 없음'), verdictAt: verdictAt ?? null, verdictAgeMin: verdictAge ?? U('판정 시각 모름'), logAgeMin: logAge,
+    task: task ?? U('같은 회차 진단 줄에 task 없음'),
+    stopNote: diag ? (/\*\*중단\(exit \d+\)\*\*: (.*)$/.exec(diag)?.[1]?.slice(0, 160) ?? null) : null,
+    diagAt,
+  }
+}
+
+// ── 살아 있음 재료(참고 사실 · 판정은 감시자 몫) ─────────────────────────────────
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'unknown'
+  try { process.kill(pid, 0); return true } catch (e) { return e.code === 'ESRCH' ? false : 'unknown' }
+}
+export function readLiveness(state, nowMs, { checkPid = true } = {}) {
+  const out = {}
+  const lockP = join(state, 'runner.lock')
+  if (!statOrNull(lockP)) out.lock = { present: false }
+  else {
+    try {
+      const l = readJson(lockP)
+      const hb = Date.parse(l.hb ?? l.at)
+      const alive = checkPid ? pidAlive(Number(l.pid)) : 'unknown'
+      const hbAge = Number.isFinite(hb) ? ageMin(hb, nowMs) : null
+      out.lock = { present: true, pid: l.pid ?? null, pidAlive: alive, hbAgeMin: hbAge ?? U('심박 시각 없음'), dead: alive === false && hbAge !== null && hbAge > LOCK_DEAD_HB_MIN }
+    } catch (e) { out.lock = { present: true, ...U(`runner.lock 읽기 실패: ${e.message}`) } }
+  }
+  const sl = statOrNull(join(state, 'slots.log'))
+  out.slotsAgeMin = sl ? ageMin(sl.mtimeMs, nowMs) : U('slots.log 없음')
+  out.stalledOver180 = sl ? out.slotsAgeMin > STALL_MIN : U('slots.log 없음')
+  const gp = join(state, 'gap-apply.disabled.json')
+  if (statOrNull(gp)) {
+    try { const g = readJson(gp); const dl = Date.parse(g.deadline); out.gapApply = { phase: g.phase ?? null, at: g.at ?? null, deadline: g.deadline ?? null, overdue: Number.isFinite(dl) ? dl < nowMs : U('deadline 모름') } } catch (e) { out.gapApply = U(`gap-apply.disabled.json 읽기 실패: ${e.message}`) }
+  } else out.gapApply = { phase: 'none' }
+  return out
+}
+
+// ── needs-human 읽기 ─────────────────────────────────────────────────────────
+// 【O1 합칠 때 바꿀 자리】 O1 의 orchestrator/scripts/needs-human-lib.mjs 가 들어오면
+//   이 함수 몸통을 `import { readNeedsHuman } from './needs-human-lib.mjs'` 의
+//   `readNeedsHuman(path, { now, project })` 호출 한 줄로 바꾼다(prev 는 보고 창이 넘길 몫 · orch-scan 은 상태를 저장하지 않으므로 없음).
+//   반환 모양은 O1 결과의 부분집합(status·stale·ageMin·writtenAt·items·errors)으로 맞춰 두어 아래 호출부는 그대로 둔다.
+export function readNeedsHumanLocal(path, { now = Date.now(), project = null } = {}) {
+  const r = { status: null, stale: false, ageMin: null, writtenAt: null, items: [], errors: [] }
+  let raw
+  try { raw = readText(path) } catch (e) {
+    if (e?.code === 'ENOENT') { r.status = 'not-installed'; return r }
+    r.status = 'read-error'; r.errors.push(`읽기 실패: ${e.message}`); return r
+  }
+  let doc
+  try { doc = JSON.parse(raw) } catch (e) { r.status = 'read-error'; r.errors.push(`깨진 JSON: ${e.message}`); return r }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) { r.status = 'read-error'; r.errors.push('최상위가 객체가 아님'); return r }
+  if (doc.schema !== 'needs-human/1') r.errors.push(`schema 「${doc.schema}」`)
+  if (!Array.isArray(doc.items)) r.errors.push('items 가 배열이 아님')
+  const w = Date.parse(doc.writtenAt)
+  if (Number.isFinite(w)) { r.writtenAt = doc.writtenAt; r.ageMin = ageMin(w, now); r.stale = r.ageMin > NEEDS_HUMAN_STALE_MIN } else r.errors.push('writtenAt 없음')
+  for (const x of Array.isArray(doc.items) ? doc.items : []) {
+    if (!x || typeof x.id !== 'string') { r.errors.push('id 없는 항목'); continue }
+    if (project && x.project !== project) { r.errors.push(`항목 project 「${x.project}」 ≠ 「${project}」(경로 짝 어긋남)`); continue }
+    r.items.push({ id: x.id, project: x.project, at: x.at, kind: x.kind, since: x.since, severity: x.severity, evidence: String(x.evidence ?? '').slice(0, 300), ask: String(x.ask ?? '').slice(0, 300) })
+  }
+  r.status = r.errors.length ? 'read-error' : r.items.length ? 'active' : 'empty'
+  return r
+}
+
+// ── 편성기 관측(E0 의 human-gates.log.jsonl) ───────────────────────────────────
+/** 유효 관측 = rehearsal:false ∧ validation 'ok' ∧ keylessErrors 0 ∧ batches 숫자 (PLAN 12절 N7 · E0 형식 메모).
+ *  칸 이름 = E0 의 writeHumanGates 기록(at·runId·rehearsal·validation('ok'|'fail'|'missing')·validationErrors·keylessErrors·batches·picked·excluded). */
+export function validObservation(o) {
+  if (!o || typeof o !== 'object') return { ok: false, why: '줄이 객체가 아님' }
+  if (o.rehearsal !== false) return { ok: false, why: o.rehearsal === true ? '리허설' : 'rehearsal 칸 없음' }
+  if (o.validation !== 'ok') return { ok: false, why: `validation ${o.validation === undefined ? '칸 없음' : `「${o.validation}」`}` }
+  if (typeof o.keylessErrors !== 'number') return { ok: false, why: '키 없는 오류 수 모름' } // null 을 0 으로 읽지 않는다
+  if (o.keylessErrors !== 0) return { ok: false, why: `키 없는 오류 ${o.keylessErrors}` }
+  if (typeof o.batches !== 'number') return { ok: false, why: '배치 수 모름(대기열 파일 못 읽음)' } // E0 형식 메모: batches null = 유효 관측 아님
+  if (!Number.isFinite(Date.parse(o.at))) return { ok: false, why: 'at 없음' }
+  return { ok: true }
+}
+const clsCounts = (excluded) => { const c = {}; for (const e of Array.isArray(excluded) ? excluded : []) { const k = e?.cls === undefined ? '(생략)' : String(e.cls); c[k] = (c[k] ?? 0) + 1 } return c }
+export function readPlannerObs(state, nowMs, days) {
+  const logP = join(state, 'human-gates.log.jsonl')
+  const out = {}
+  if (!statOrNull(logP)) {
+    Object.assign(out, U('human-gates.log.jsonl 없음(E0 기록 전) — 편성 관측 「모름」')); out.status = 'unknown'
+  } else {
+    const since = nowMs - days * 86400000
+    const valid = []; const invalid = {}; let bad = 0
+    const fromDay = localDay(since)
+    const jsonDay = (l) => { const m = /"at":"([^"]+)"/.exec(l); const t = m ? Date.parse(m[1]) : NaN; return Number.isFinite(t) ? localDay(t) : null }
+    const rotated = join(state, 'human-gates.log.1.jsonl') // E0 가 크기 상한에서 한 번 돌려 둔 앞 기록
+    const cur = tailSince(logP, fromDay, jsonDay)
+    let covered = cur.covered; let text = cur.text
+    const curFirst = cur.text.split('\n').map(jsonDay).find(Boolean)
+    if (statOrNull(rotated) && (!curFirst || curFirst >= fromDay)) { const r = tailSince(rotated, fromDay, jsonDay); text = `${r.text}\n${text}`; covered = r.covered }
+    const seen = new Set()
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      let o; try { o = JSON.parse(line) } catch { bad++; continue }
+      const at = Date.parse(o?.at)
+      if (Number.isFinite(at) && at < since) continue
+      if (Number.isFinite(at) && at > nowMs + 10 * 60000) { invalid['미래 시각'] = (invalid['미래 시각'] ?? 0) + 1; continue }
+      const v = validObservation(o)
+      if (!v.ok) { invalid[v.why] = (invalid[v.why] ?? 0) + 1; continue }
+      if (o.runId && seen.has(o.runId)) { invalid['같은 runId 중복'] = (invalid['같은 runId 중복'] ?? 0) + 1; continue }
+      if (o.runId) seen.add(o.runId)
+      valid.push({ at: o.at, runId: o.runId ?? null, picked: o.picked ?? U('picked 없음'), batches: o.batches ?? null, cls: clsCounts(o.excluded) })
+    }
+    valid.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+    const last = valid.at(-1) ?? null
+    let zeroRun = 0
+    for (let i = valid.length - 1; i >= 0 && valid[i].picked === 0; i--) zeroRun++
+    out.status = valid.length ? 'ok' : 'unknown'
+    if (!valid.length) Object.assign(out, U(`최근 ${days}일 유효 관측 0건`))
+    if (!covered) out.coverage = U(`일지가 커서 ${days}일 전체를 못 덮음 — 연속·날짜 집계는 앞부분 누락 가능`)
+    out.validCount = valid.length; out.invalid = invalid; out.unparsable = bad
+    out.last = last ? { ...last, ageMin: ageMin(Date.parse(last.at), nowMs), stale24h: nowMs - Date.parse(last.at) > 24 * H_MS } : null
+    out.consecutivePickedZero = valid.length ? zeroRun : U('유효 관측 없음')
+    // 날짜별 「그날 마지막 유효 관측」이 picked 0 인 날만(같은 날 뒤에 편성이 다시 생겼으면 빼기)
+    const lastOfDay = new Map(); for (const x of valid) lastOfDay.set(localDay(Date.parse(x.at)), x)
+    out.pickedZeroDays = [...lastOfDay].filter(([, x]) => x.picked === 0).map(([d]) => d)
+    out.recent = valid.slice(-6)
+    out._runIds = seen
+  }
+  // 현재 human-gates.json 은 참고만(rehearsal·validation 칸이 없으면 완료·보충 판정에 못 씀 — N7)
+  const hgP = join(state, 'human-gates.json')
+  if (statOrNull(hgP)) {
+    try {
+      const h = readJson(hgP)
+      // 판정에 쓸 수 있는 스냅샷 = 유효 관측 조건 ∧ 같은 runId 가 유효 일지에 있음(리허설이 덮어쓴 스냅샷·일지에 없는 라운드 제외)
+      const inLog = !!(h.runId && out._runIds?.has(h.runId))
+      out.currentSnapshot = { at: h.at ?? null, runId: h.runId ?? null, picked: h.picked ?? null, cls: clsCounts(h.excluded), humanGates: Array.isArray(h.humanGates) ? h.humanGates.length : null, rehearsal: h.rehearsal ?? U('칸 없음'), usableForJudgement: validObservation(h).ok && inLog }
+    } catch (e) { out.currentSnapshot = U(`human-gates.json 읽기 실패: ${e.message}`) }
+  } else out.currentSnapshot = U('human-gates.json 없음')
+  delete out._runIds
+  return out
+}
+
+// ── 회고 대기(엔진 계산 하나로) ─────────────────────────────────────────────────
+export function readRetro(sprintText, retroState, cfg, today) {
+  const { stories, retro } = parseSprint(sprintText)
+  if (!stories.size) return U('상태표에서 스토리 줄 0 — 회고 대기 판정 불가')
+  if (retroState != null && (typeof retroState !== 'object' || Array.isArray(retroState))) return U('epic-retro.json 구조 이상')
+  const due = epicsDueForRetro(sprintText)
+  const { maxAttempts, enabled } = retroConfig(cfg ?? {})
+  const runnable = []; const capped = []; const triedToday = []; const badState = []
+  for (const n of due) {
+    const s = retroState?.[String(n)] ?? {}
+    if (s.attempts !== undefined && !Number.isFinite(s.attempts)) { badState.push(n); continue }
+    if (!enabled) continue // 엔진 설정 retro.enabled=false 면 실행 가능 0(대기 목록 due 에는 남긴다)
+    if ((s.attempts ?? 0) >= maxAttempts) capped.push(n)
+    else if (s.last === today) triedToday.push(n)
+    else runnable.push(n)
+  }
+  const epics = new Map()
+  for (const { epic, status } of stories.values()) { const a = epics.get(epic) ?? []; a.push(status); epics.set(epic, a) }
+  const missingRow = [...epics].filter(([n, st]) => st.length && st.every((x) => x === 'done') && !retro.has(n)).map(([n]) => n).sort((a, b) => a - b)
+  const done = [...retro].filter(([, v]) => v === 'done').map(([n]) => n).sort((a, b) => a - b)
+  const r = { enabled, maxAttempts, due, runnable, capped, triedToday, missingRow, done, waitingTotal: due.length + missingRow.length }
+  if (badState.length) { r.badState = badState; r.runnableNote = U(`에픽 ${badState.join(',')} 의 시도 횟수 기록 이상`) }
+  return r
+}
+
+// ── 러너일감 대기열 ────────────────────────────────────────────────────────────
+/** 폴더의 .json 이름들 — 없음 = { absent } · 못 읽음 = 「모름」 */
+function jsonFilesStrict(dir) {
+  const r = listDirStrict(dir)
+  if (r.absent) return { absent: true, files: [] }
+  if (r.error) return U(`폴더 못 읽음: ${r.error}`)
+  return { files: r.entries.filter((d) => d.isFile() && d.name.endsWith('.json')).map((d) => d.name) }
+}
+export function readFeedQueues(state) {
+  const base = join(state, 'runner-feed')
+  const b = listDirStrict(base)
+  if (b.absent) return U('runner-feed 폴더 없음')
+  if (b.error) return U(`runner-feed 폴더 못 읽음: ${b.error}`)
+  const all = {}
+  for (const [k, rel] of [['queue', 'queue'], ['queueOrch', 'queue-orch'], ['rejected', 'rejected'], ['frozen', 'frozen'], ['done', 'done'], ['queueDone', join('queue', 'done')]]) all[k] = jsonFilesStrict(join(base, rel))
+  const view = (x) => (isUnknown(x) ? x : x.absent ? { exists: false, count: 0 } : { exists: true, count: x.files.length, files: x.files.slice(0, 10) })
+  const sum = (...xs) => (xs.some(isUnknown) ? U('대기열 폴더 중 못 읽은 곳 있음') : xs.reduce((n, x) => n + x.files.length, 0))
+  const out = { queue: view(all.queue), queueOrch: view(all.queueOrch), rejected: view(all.rejected), frozen: view(all.frozen), doneCount: sum(all.done, all.queueDone), pending: sum(all.queue, all.queueOrch) }
+  Object.defineProperty(out, 'all', { value: all, enumerable: false }) // 손 넘김 집계용(출력 JSON 에는 안 나감)
+  return out
+}
+
+// ── 깃러너 · 반영 상태 ──────────────────────────────────────────────────────────
+export function readGitrunnerDirs(dir, names) {
+  const d = listDirStrict(dir)
+  if (d.absent || d.error) return U(`깃러너 폴더 ${d.absent ? '없음' : `못 읽음(${d.error})`}`)
+  const o = {}
+  for (const n of names) { const f = jsonFilesStrict(join(dir, n)); o[n] = isUnknown(f) ? f : f.absent ? U('폴더 없음') : f.files.filter((x) => !/\.result\.json$/.test(x)).length }
+  const st = statOrNull(join(dir, 'STATUS.log'))
+  if (st) {
+    const lines = tailText(join(dir, 'STATUS.log'), 1024 * 1024).split('\n').filter((l) => l.trim())
+    o.statusLast = lines.at(-1)?.slice(0, 200) ?? null
+    const doneLine = [...lines].reverse().find((l) => / · done · main [0-9a-f]{7,}/.test(l) || /✅ .*main 반영/.test(l))
+    o.lastSuccess = doneLine ? { line: doneLine.slice(0, 200), mainShort: / main ([0-9a-f]{7,})/.exec(doneLine)?.[1] ?? /([0-9a-f]{7,})\.\.([0-9a-f]{7,})/.exec(doneLine)?.[2] ?? null } : U('최근 STATUS.log 에 성공 줄 없음')
+  } else { o.statusLast = U('STATUS.log 없음'); o.lastSuccess = U('STATUS.log 없음') }
+  return o
+}
+export function parseMainMerge(text) {
+  const lines = String(text).split('\n').filter((l) => l.trim())
+  let lastOk = null; let failsSince = 0
+  for (const l of lines) { if (/✅/.test(l)) { lastOk = l; failsSince = 0 } else if (/❌/.test(l)) failsSince++ }
+  return { lastSuccess: lastOk ? lastOk.slice(0, 200) : U('성공 줄 없음'), failsSinceSuccess: failsSince, last: lines.at(-1)?.slice(0, 200) ?? null }
+}
+
+// ── 종류별 손 넘김 ─────────────────────────────────────────────────────────────
+export function classifyGapSubject(s) {
+  const t = String(s ?? '')
+  if (/^docs\(feed\)|^\S*\(feed/i.test(t)) return 'feed'
+  if (/^chore\(engine\)|^\S*\(engine/i.test(t)) return 'engine'
+  if (/^docs\(ledger\)/i.test(t)) return 'ledger'
+  if (/일감|feed|등재|register/i.test(t)) return 'feed'
+  if (/차단|해제|unblock|reopen|cap.?reset|보류/i.test(t)) return 'unblock'
+  if (/engine|엔진.*설치|install/i.test(t)) return 'engine'
+  if (/원장|ledger/i.test(t)) return 'ledger'
+  return 'other'
+}
+const GAP_COMMIT = /^(\d{4}-\d{2}-\d{2}) [\d:]+ \[gap-apply[^\]]*\] 커밋 ([0-9a-f]{7,})/
+export function readHandoffs(p, nowMs, days) {
+  const from = daysBack(nowMs, days)[0] // 완결 days 일 + 오늘(research-inside D 의 7일과 같은 창)
+  const out = { windowFrom: from, gapApply: null, feedRequests: null, gitrunnerManual: null }
+  // 틈 적용 커밋(엔진 장부 자동 커밋 제외) — 종류는 커밋 제목으로
+  const today = localDay(nowMs)
+  const shas = []; const missing = []; let uncovered = false
+  for (const name of p.gapLogs ?? []) {
+    const lp = join(p.state, name)
+    if (!statOrNull(lp)) { missing.push(name); continue }
+    const t = tailSince(lp, from, dayAtStart)
+    if (!t.covered) uncovered = true
+    for (const l of t.text.split('\n')) { const m = GAP_COMMIT.exec(l); if (m && m[1] >= from && m[1] <= today) shas.push({ day: m[1], sha: m[2] }) }
+  }
+  if (!(p.gapLogs ?? []).length) out.gapApply = U('projects.json 에 gapLogs 없음')
+  else if (missing.length) out.gapApply = U(`설정한 틈 적용 일지 없음: ${missing.join(', ')}`)
+  else if (uncovered) out.gapApply = U('틈 적용 일지가 커서 기간 전체를 못 덮음')
+  else {
+    const byKind = {}; const byDay = {}
+    const subjects = new Map() // 전체 해시 → 제목
+    const uniq = [...new Set(shas.map((x) => x.sha))]
+    for (let i = 0; i < uniq.length; i += 40) { // 명령줄 길이 한도 대비 묶음 조회 · 실패한 묶음은 제목 모름(unknown-subject)
+      try {
+        const txt = git(p.clone, ['log', '--no-walk=unsorted', '--format=%H %s', ...uniq.slice(i, i + 40)])
+        for (const l of txt.split('\n')) { const k = l.indexOf(' '); if (k > 0) subjects.set(l.slice(0, k), l.slice(k + 1)) }
+      } catch { /* 이 묶음만 모름 */ }
+    }
+    const subjOf = (sha) => { for (const [h, s2] of subjects) if (h.startsWith(sha)) return s2; return undefined }
+    for (const { day, sha } of shas) {
+      const subj = subjOf(sha)
+      const k = subj === undefined ? 'unknown-subject' : classifyGapSubject(subj)
+      byKind[k] = (byKind[k] ?? 0) + 1; byDay[day] = (byDay[day] ?? 0) + 1
+    }
+    out.gapApply = { total: shas.length, byKind, byDay }
+  }
+  // 러너일감 요청서(파일 이름 앞 YYYYMMDD)
+  const f = readFeedQueues(p.state)
+  if (isUnknown(f)) out.feedRequests = f
+  else if (Object.values(f.all).some(isUnknown)) out.feedRequests = U('대기열 폴더 중 못 읽은 곳 있음')
+  else {
+    const names = Object.values(f.all).flatMap((x) => x.files)
+    const fromN = from.replace(/-/g, ''); const toN = today.replace(/-/g, '')
+    out.feedRequests = { count: names.filter((n) => /^(\d{8})/.test(n) && n.slice(0, 8) >= fromN && n.slice(0, 8) <= toN).length }
+  }
+  // 깃러너 STATUS.log 의 손 기록(재투입·창 기록 — 자동 done 줄 제외)
+  const gd = p.release?.gitrunnerDir
+  if (!gd) out.gitrunnerManual = U('이 프로젝트는 깃러너 기록 없음')
+  else if (!statOrNull(join(gd, 'STATUS.log'))) out.gitrunnerManual = U('STATUS.log 없음')
+  else {
+    const t = tailSince(join(gd, 'STATUS.log'), from, dayAtStart)
+    const lines = t.text.split('\n').filter((l) => /^\d{4}-\d{2}-\d{2}/.test(l) && l.slice(0, 10) >= from && l.slice(0, 10) <= today)
+    const manual = lines.filter((l) => /재투입|다시 넣|손으로|창 ·|창 교체|이어받/.test(l))
+    out.gitrunnerManual = t.covered ? { count: manual.length, requeue: manual.filter((l) => /재투입|다시 넣/.test(l)).length } : U('STATUS.log 가 커서 기간 전체를 못 덮음')
+  }
+  return out
+}
+
+// ── 경로 짝 검증 ───────────────────────────────────────────────────────────────
+/** origin 주소 → 「owner/repo」(github.com 만 · 자격 증명 부분 무시) */
+export function repoOf(url) {
+  const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+\/[^/]+?)(?:\.git)?\/?$/i.exec(String(url ?? '').trim())
+  return m ? m[1].toLowerCase() : null
+}
+const inside = (child, parent) => { const c = norm(realOr(child)); const pp = norm(realOr(parent)); return c === pp || c.startsWith(`${pp}/`) }
+export function checkPair(p) {
+  const errs = []
+  for (const k of ['id', 'clone', 'state', 'configProject', 'remote']) if (typeof p?.[k] !== 'string' || !p[k].trim()) errs.push(`projects.json 필수 칸 「${k}」 없음`)
+  if (errs.length) return { ok: false, errors: errs }
+  for (const k of ['clone', 'state']) if (!isAbsolute(p[k])) errs.push(`「${k}」 는 절대 경로여야 함: ${p[k]}`)
+  for (const n of p.gapLogs ?? []) if (typeof n !== 'string' || /[\\/]|\.\./.test(n)) errs.push(`gapLogs 「${n}」 는 상태 폴더 안 파일 이름만`)
+  for (const k of ['gitrunnerDir', 'mainMergeLog']) if (p.release?.[k] && !inside(p.release[k], p.state)) errs.push(`release.${k} 가 상태 폴더 밖: ${p.release[k]}`)
+  if (!statOrNull(p.clone)?.isDirectory()) errs.push(`clone 폴더 없음: ${p.clone}`)
+  if (!statOrNull(p.state)?.isDirectory()) errs.push(`state 폴더 없음: ${p.state}`)
+  if (errs.length) return { ok: false, errors: errs }
+  try { const top = git(p.clone, ['rev-parse', '--show-toplevel']).trim(); if (norm(realOr(top)) !== norm(realOr(p.clone))) errs.push(`clone 이 저장소 맨 위가 아님(실제 맨 위 ${top})`) } catch { errs.push('clone 이 git 저장소가 아님') }
+  let cfg = null
+  try { cfg = readJson(join(p.clone, 'tools', 'auto', 'auto.config.json')) } catch (e) { return { ok: false, errors: [...errs, `clone 설정 읽기 실패: ${e.message}`] } }
+  const cfgState = String(cfg.stateDir ?? '').replace(/^~(?=$|[\\/])/, process.env.USERPROFILE ?? process.env.HOME ?? '~')
+  if (!cfg.stateDir || norm(realOr(cfgState)) !== norm(realOr(p.state))) errs.push(`clone 설정 stateDir 「${cfg.stateDir}」 ≠ projects.json state 「${p.state}」`)
+  if (cfg.project !== p.configProject) errs.push(`clone 설정 project 「${cfg.project}」 ≠ 「${p.configProject}」`)
+  try { const url = git(p.clone, ['config', '--get', 'remote.origin.url']).trim(); if (repoOf(url) !== p.remote.toLowerCase()) errs.push(`origin 「${noCreds(url)}」 ≠ github.com/${p.remote}`) } catch { errs.push('origin 주소 읽기 실패') }
+  return { ok: errs.length === 0, errors: errs, cfg }
+}
+
+// ── 비동기 조각(네트워크·현황판) ────────────────────────────────────────────────
+async function remoteMain(clone, network) {
+  if (!network) return U('--no-network')
+  let last = ''
+  for (let i = 0; i < 2; i++) { // 일시 실패(인증 도우미 경합 등) 대비 1회 다시
+    try { const out = await gitAsync(clone, ['ls-remote', 'origin', 'refs/heads/main'], { timeout: 20000 }); const sha = out.split(/\s/)[0]; if (/^[0-9a-f]{40}$/.test(sha)) return sha; last = `결과에 main 없음(「${out.trim().slice(0, 60)}」)` } catch (e) { last = `실패: ${noCreds(String(e.message).split('\n')[0]).slice(0, 120)}` }
+  }
+  return U(`ls-remote ${last}`)
+}
+function devStatus(clone, enabled, state) {
+  if (!enabled) return Promise.resolve(U('--no-devstatus'))
+  return new Promise((res) => {
+    execFile(process.execPath, [DEV_STATUS_SCAN, '--root', clone], { env: GIT_ENV, encoding: 'utf8', timeout: DEV_STATUS_TIMEOUT_MS, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (err, out) => {
+      if (err) return res(U(err.killed ? `dev-status scan 시간 초과(${DEV_STATUS_TIMEOUT_MS / 1000}초)` : `dev-status scan 실패(exit ${err.code}): ${String(err.message).split('\n').slice(1).join(' ').trim().slice(0, 160)}`))
+      try {
+        const j = JSON.parse(out)
+        // 현황판이 다른 상태 폴더를 읽었으면 이 프로젝트 수치로 쓰지 않는다
+        if (!j.batch?.stateDir || norm(realOr(j.batch.stateDir)) !== norm(realOr(state))) return res(U(`dev-status 가 읽은 상태 폴더 「${j.batch?.stateDir ?? '모름'}」 ≠ 검증된 state`))
+        const r = j.runner ?? {}; const g = j.freshness?.git ?? {}
+        res({
+          note: '현황판 참고 지표(dev-status) — 감시자 판정이 아님',
+          runner: { lock: r.lock ?? null, running: r.running ?? null, stale: r.stale ?? null, ageMin: r.ageMin ?? null, queueSize: r.queueSize ?? null, today: r.today ?? null, batch: r.batch?.label ?? null },
+          git: { branch: g.branch ?? null, head: short(g.head), originMain: short(g.originMain), ahead: g.ahead ?? null, behind: g.behind ?? null, dirty: g.dirty ?? null },
+          drift: Array.isArray(j.drift) ? j.drift.length : null, warnings: Array.isArray(j.warnings) ? j.warnings.length : null,
+          stateDir: j.batch?.stateDir ?? null, error: j.error ?? null,
+        })
+      } catch (e) { res(U(`dev-status JSON 해석 실패: ${e.message}`)) }
+    })
+  })
+}
+
+/** 깃러너 마지막 성공(배포 커밋 H)이 원격 main 과 맞나 — 원격 main = H, 또는 원격 main 이 RELEASE-LOG 기록 커밋(LH)이고
+ *  그 부모 = H ∧ 바꾼 파일이 RELEASE-LOG 뿐(PLAN 11절 R3-2 · 12절 R4-1). 아니면 다른 경로가 main 을 움직인 것 = 「판정 불가」. */
+export function matchReleaseRecord(clone, remote, hShort) {
+  if (remote.startsWith(hShort)) return { match: true, how: '원격 main = 배포 커밋' }
+  try {
+    const [, parent] = git(clone, ['log', '-1', '--format=%H %P', remote]).trim().split(' ')
+    const files = git(clone, ['show', '--name-only', '--format=', remote]).split('\n').filter(Boolean)
+    if (parent?.startsWith(hShort) && files.length && files.every((f) => /RELEASE-LOG/i.test(f))) return { match: true, how: '원격 main = 기록 커밋(부모 = 배포 커밋 · RELEASE-LOG 만 바꿈)' }
+    return { match: false, how: `판정 불가 — 원격 main ${short(remote)} 의 부모 ${short(parent)} ≠ 배포 ${hShort} 또는 기록 밖 파일 변경(다른 경로가 main 을 움직임)` }
+  } catch { return U('원격 main 커밋이 클론에 없어 비교 못 함') }
+}
+
+/** 반영 상태 — 프로젝트별 방식이 다르다(research-inside A1·B). */
+function readRelease(p, remote) {
+  const r = p.release ?? {}
+  let tip = null
+  try { tip = git(p.clone, ['rev-parse', 'HEAD']).trim() } catch { tip = null }
+  const base = { mode: r.mode ?? U('release.mode 없음'), remoteMain: isUnknown(remote) ? remote : short(remote), runnerTip: tip ? short(tip) : U('HEAD 읽기 실패') }
+  // 러너 끝이 원격 main 에 들어 있나 — 원격 main 커밋이 로컬에 없으면 「모름」(fetch 는 쓰기라 하지 않음)
+  if (!isUnknown(remote) && tip) {
+    let have = true
+    try { git(p.clone, ['cat-file', '-e', `${remote}^{commit}`]) } catch { have = false }
+    if (!have) base.tipInRemoteMain = U('원격 main 커밋이 클론에 없음(fetch 안 함)')
+    else {
+      try { git(p.clone, ['merge-base', '--is-ancestor', tip, remote]); base.tipInRemoteMain = true } catch (e) { base.tipInRemoteMain = e.status === 1 ? false : U('merge-base 실패') }
+      try { base.tipAheadOfRemoteMain = Number(git(p.clone, ['rev-list', '--count', `${remote}..${tip}`]).trim()) } catch { base.tipAheadOfRemoteMain = U('rev-list 실패') }
+    }
+  } else base.tipInRemoteMain = U('원격 main 또는 러너 끝 모름')
+  if (r.mode === 'main-merge') {
+    try { base.mainMerge = parseMainMerge(readText(r.mainMergeLog)) } catch (e) { base.mainMerge = U(`main-merge.log 읽기 실패: ${e.message}`) }
+    const to = isUnknown(base.mainMerge?.lastSuccess) ? null : /→ ([0-9a-f]{7,})/.exec(base.mainMerge?.lastSuccess ?? '')?.[1]
+    base.lastSuccessMatchesRemote = to && !isUnknown(remote) ? remote.startsWith(to) : U('비교 재료 모름')
+  } else if (r.mode === 'ops-line') {
+    base.note = '개발선은 main 에 자동으로 합치지 않음(정상 · RELEASE-LINES §0) — 운영선 반영만 본다'
+    base.gitrunner = readGitrunnerDirs(r.gitrunnerDir, r.gitrunnerDirs ?? ['queue', 'running', 'held'])
+    const ls = base.gitrunner?.lastSuccess?.mainShort
+    base.lastSuccessMatchesRemote = ls && !isUnknown(remote) ? matchReleaseRecord(p.clone, remote, ls) : U('비교 재료 모름')
+    delete base.tipInRemoteMain; delete base.tipAheadOfRemoteMain
+  } else if (r.mode === 'gitrunner-window') {
+    base.gitrunner = readGitrunnerDirs(r.gitrunnerDir, r.gitrunnerDirs ?? ['queue', 'waiting', 'held'])
+  }
+  return base
+}
+
+// ── 프로젝트 하나 ──────────────────────────────────────────────────────────────
+const safe = (fn) => { try { return fn() } catch (e) { return U(`수집 실패: ${String(e.message).split('\n')[0].slice(0, 160)}`) } }
+/** remote = 미리 읽은 원격 main(문자열 또는 「모름」) · dev = dev-status 약속(Promise) — scan() 이 순서를 정한다. */
+export async function scanProject(p, { nowMs, days, checkPid = true, remote = U('원격 main 안 읽음'), dev = Promise.resolve(U('dev-status 안 돌림')), pair = null }) {
+  pair = pair ?? safe(() => checkPair(p))
+  if (isUnknown(pair) || !pair.ok) return { id: p.id, name: p.name, pairOk: false, pairErrors: isUnknown(pair) ? [pair.why] : pair.errors, note: '경로 짝 어긋남 — 다른 프로젝트 자료가 섞이지 않게 이 프로젝트는 전부 「모름」' }
+  const today = localDay(nowMs)
+  const release = safe(() => readRelease(p, remote))
+  const sprintText = safe(() => readText(join(p.clone, SPRINT_REL)))
+  const out = {
+    id: p.id, name: p.name, pairOk: true, clone: p.clone, state: p.state,
+    watchdog: safe(() => readWatchdog(p.state, nowMs)),
+    liveness: safe(() => readLiveness(p.state, nowMs, { checkPid })),
+    devStatus: null,
+    stories: isUnknown(sprintText) ? sprintText : statusCounts(sprintText),
+    doneByDay: safe(() => doneByDay(p.clone, nowMs, days)),
+    handoffs: safe(() => readHandoffs(p, nowMs, days)),
+    planner: safe(() => readPlannerObs(p.state, nowMs, days)),
+    needsHuman: safe(() => readNeedsHumanLocal(join(p.state, 'needs-human.json'), { now: nowMs, project: p.configProject ?? null })),
+    feedQueues: safe(() => readFeedQueues(p.state)),
+    retro: isUnknown(sprintText) ? sprintText : safe(() => {
+      let st = null
+      const sp = join(p.state, 'epic-retro.json')
+      if (statOrNull(sp)) st = readJson(sp)
+      return readRetro(sprintText, st, pair.cfg, today)
+    }),
+    release,
+  }
+  out.devStatus = await dev
+  return out
+}
+
+/** 경보 경로 상태(전역) — O4 전에는 대부분 「모름」. */
+export function readAlertPath(orchDir, projects, nowMs) {
+  const out = { needsHumanHeartbeat: {} }
+  for (const p of projects) {
+    if (!p.pairOk) { out.needsHumanHeartbeat[p.id] = U('경로 짝 어긋남'); continue }
+    const n = p.needsHuman
+    out.needsHumanHeartbeat[p.id] = isUnknown(n) ? n : n.status === 'not-installed' ? U('needs-human.json 없음(생산자 미설치)') : { status: n.status, stale: n.stale, ageMin: n.ageMin }
+  }
+  const alerts = join(orchDir, 'alerts.log')
+  if (!statOrNull(alerts)) out.lastReceived = U('alerts.log 없음(O4 전)')
+  else {
+    const lines = tailText(alerts, 256 * 1024).split('\n').filter((l) => /received/.test(l))
+    const last = lines.at(-1)
+    const at = last ? /(\d{4}-\d{2}-\d{2}T[\d:.]+Z|\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?)/.exec(last)?.[1] : null
+    out.lastReceived = at ? { at, ageMin: Number.isFinite(Date.parse(at)) ? ageMin(Date.parse(at), nowMs) : null } : U('received 기록 없음')
+  }
+  const loopP = join(orchDir, 'loop.json')
+  if (!statOrNull(loopP)) out.loop = U('loop.json 없음(O4 전)')
+  else { try { const l = readJson(loopP); const hb = Date.parse(l.hb ?? l.at); out.loop = { owner: l.owner ?? null, gen: l.gen ?? null, hbAgeMin: Number.isFinite(hb) ? ageMin(hb, nowMs) : U('심박 모름') } } catch (e) { out.loop = U(`loop.json 읽기 실패: ${e.message}`) } }
+  return out
+}
+
+/** 결과 안의 「모름」 위치 목록(보고 창이 빠르게 훑게). */
+export function listUnknowns(obj, path = '', acc = []) {
+  if (isUnknown(obj)) { acc.push(`${path}: ${obj.why}`); return acc }
+  if (obj && typeof obj === 'object') for (const [k, v] of Object.entries(obj)) listUnknowns(v, path ? `${path}.${k}` : k, acc)
+  return acc
+}
+
+export async function scan({ configPath = join(HERE, '..', 'projects.json'), only = null, nowMs = Date.now(), days = 7, network = true, devstatus = true, checkPid = true } = {}) {
+  const res = { schema: SCHEMA, generatedAt: new Date().toISOString(), now: Number.isFinite(nowMs) ? new Date(nowMs).toISOString() : null, days, config: configPath, writes: 0, projects: [], partial: false }
+  if (!Number.isFinite(nowMs)) { res.configError = '--now 시각을 읽지 못함'; res.partial = true; return { res, code: 2 } }
+  if (!Number.isInteger(days) || days < 1 || days > 60) { res.configError = '--days 는 1~60 정수'; res.partial = true; return { res, code: 2 } }
+  let cfg
+  try { setReadRoots(null); cfg = readJson(configPath); if (!Array.isArray(cfg.projects) || !cfg.projects.length) throw new Error('projects 배열이 비었음') } catch (e) {
+    res.configError = `projects.json 읽기 실패: ${e.message}`; res.partial = true; return { res, code: 2 }
+  }
+  const list = cfg.projects.filter((p) => !only || p.id === only)
+  if (only && !list.length) { res.configError = `프로젝트 「${only}」 없음`; res.partial = true; return { res, code: 2 } }
+  // 순서: ① 짝 검증 ② 원격 main 을 한 곳씩 차례로(동시에 부르면 인증 도우미가 빈 결과를 낸 실측 · 12-20) ③ dev-status 는 자식 프로세스로 동시에 ④ 나머지 읽기
+  const orchDir = cfg.orchestratorDir ?? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.orchestrator')
+  setReadRoots(list.map((p) => (typeof p?.clone === 'string' ? p.clone : null))) // 짝 검증 중엔 clone 설정 파일만 읽는다
+  const pairs = list.map((p) => safe(() => checkPair(p)))
+  setReadRoots([...list.filter((_, i) => !isUnknown(pairs[i]) && pairs[i].ok).flatMap((p) => [p.clone, p.state]), orchDir])
+  const remotes = []
+  for (let i = 0; i < list.length; i++) remotes.push(!isUnknown(pairs[i]) && pairs[i].ok ? await remoteMain(list[i].clone, network) : U('경로 짝 어긋남'))
+  const devs = list.map((p, i) => (!isUnknown(pairs[i]) && pairs[i].ok ? devStatus(p.clone, devstatus, p.state) : Promise.resolve(U('경로 짝 어긋남'))))
+  res.projects = []
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i]
+    res.projects.push(await scanProject(p, { nowMs, days, checkPid, remote: remotes[i], dev: devs[i], pair: pairs[i] }).catch((e) => ({ id: p.id, name: p.name, ...U(`프로젝트 수집 실패: ${e.message}`) })))
+  }
+  res.alertPath = safe(() => readAlertPath(orchDir, res.projects, nowMs))
+  setReadRoots(null)
+  res.unknowns = listUnknowns({ projects: Object.fromEntries(res.projects.map((p) => [p.id, p])), alertPath: res.alertPath })
+  res.partial = res.unknowns.length > 0 || res.projects.some((p) => p.pairOk === false)
+  return { res, code: 0 }
+}
+
+// ── 명령줄 ────────────────────────────────────────────────────────────────────
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const a = process.argv.slice(2)
+  const val = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined }
+  const nowArg = val('--now')
+  const opts = {
+    configPath: val('--config') ? resolve(val('--config')) : undefined,
+    only: val('--project') ?? null,
+    nowMs: nowArg ? Date.parse(nowArg) : Date.now(),
+    days: val('--days') === undefined ? 7 : Number(val('--days')),
+    network: !a.includes('--no-network'),
+    devstatus: !a.includes('--no-devstatus'),
+  }
+  if (opts.configPath === undefined) delete opts.configPath
+  const { res, code } = await scan(opts)
+  process.stdout.write(JSON.stringify(res, null, a.includes('--pretty') ? 2 : 0) + '\n')
+  process.exitCode = code
+}

@@ -75,3 +75,24 @@
 - 대조에서 더 본 것: 감시자가 예약 상태를 못 읽는 회차(watchdog.mjs 「판정 보류」)와 리허설(DRY)도 파일을 안 써 `writtenAt` 이 멈춤 → 차이 1 과 같은 길(unchanged → 90분 뒤 stale)로 잡힘 · 계약은 「모르는 kind 도 ask 를 그대로 알림」이라 검사기는 kind 를 제한하지 않음 · severity 는 계약에 `high` 만 있어 검사기는 `low/medium/high/critical` 밖이면 형식 위반(조용히 묻지 않음).
 - 판정 규칙(🔵 · 되돌리는 법 = 이 파일 수정): 비교 기준 = **마지막으로 믿을 만했던 관측**(형식 정상 ∧ writtenAt 이 기준보다 새것) · 읽기 오류·시각 역행·같은 시각 다른 항목 회차는 기준을 안 바꿈 · 읽기 오류 회차에서 처음 본 항목은 다음 정상 회차에 다시 「새 항목」(재알림 막기는 O4 상한 몫) · 파일 소실은 이후 회차에도 `vanished` 유지 · 다른 파일의 기준을 넘기면 비교 거부 · `writtenAt` 10분 넘게 미래 = 형식 위반.
 - **sol 6.2 교차 검토 1회**: 판정 「수정 후 채택」 · 지적 6건(high 3: 객체 값에서 검사기 예외 · 읽기 오류 회차의 부분 목록이 기준을 덮음 · 시각 역행 연속 시 옛 파일로 해결 판정 / medium 3: 연속 소실 때 vanished 사라짐 · 다른 파일 기준 비교 · 없는 날짜·잘못된 now) → **6건 전부 반영 + 각각 회귀 시험** · 재검토는 안 함(토큰 규칙 · 묶음당 sol 1회). 약 1.6만 토큰. 첫 실행은 codex 가 입력 통로를 기다려 10분 멈춤 → `< /dev/null` 로 재실행(다음 창 참고).
+
+## O2 결과 — 상태 수집 스크립트 `orch-scan.mjs` (12-20 · 갈래 auto/2026-12-20-orch-o2)
+- **만든 것**: `orchestrator/projects.json`(세 프로젝트 clone↔state 짝 · 원격 저장소 · 반영 방식 명시 · 환경변수 무시) + `orchestrator/scripts/orch-scan.mjs`(LLM 0 · 파일 쓰기 0 · 결과 JSON 표준 출력 1건 · git 은 log/show/rev-list/rev-parse/ls-remote/merge-base/cat-file/config 만) + `orch-scan.test.mjs`(가짜 상태 폴더 8종 · 시험 17개 전부 통과).
+- **수집 항목**: 감시자 판정(같은 회차 진단·판정 짝 · 판정 줄 90분 = 감시자 멈춤) ↔ 현황판(dev-status) 참고 지표 분리 · 날짜별 done 차이 · 종류별 손 넘김(틈 적용 feed/engine/ledger/unblock/other · 러너일감 요청서 · 깃러너 손 기록) · 편성 관측(E0 `human-gates.log.jsonl` 의 `rehearsal:false ∧ validation:ok ∧ keylessErrors===0 ∧ batches 숫자` 줄만 — E0 형식 메모와 대조 · 미래 시각·runId 중복 제외 · 스냅샷은 runId 가 유효 일지에 있을 때만 판정용) · needs-human · 깃러너 대기열 · 러너일감 대기열(일반·orch·rejected·frozen) · 회고 대기(엔진 `epicsDueForRetro`·`retroConfig` 그대로 import) · 반영 상태(운영선/main-merge/깃러너 창) · 경보 경로. 자료 부족은 0 이 아니라 `{unknown:true, why}` 로 내고 `unknowns` 목록에 모은다.
+- **실제 1회 실행(12-20 15시대 · 현황판 포함 약 5분 · `--no-devstatus` 약 46초)** — research-inside D 재현:
+
+| 항목 | Baroos | BarosOne | BarosBid | D 와 |
+|---|---|---|---|---|
+| 날짜별 done 차이 12-13~20 | 2,10,11,11,4,0,2,0 (평균 5.7) | 4,3,1,2,4,2,0,0 (2.3) | 1,0,0,2,4,0,0,0 (1.0) | 일치 |
+| 남은 스토리 | 38 (review 6·진행 4·backlog 28) | 37 | ready 60·backlog 9·진행 9·review 4 | 일치 |
+| 회고 대기 | 0 | 11 (1,3,4,7,8,9,13,14,15,16,19) | 0 | 일치 |
+| 틈 적용 7일 | 20 | 13 | 21 | BarosOne·BarosBid 일치 · Baroos 는 D 32 — 엔진 장부 자동 커밋을 빼고 센 기준 차이(포함 시 36) |
+| 러너일감 요청서 7일 | 3 | 6 | 4 | D(12-10 이후) 와 기간 차이 |
+| 반영 | 원격 main = 깃러너 기록 커밋(부모 = 배포 c5d449277) · 대기열 0 | 러너 끝이 main 보다 11커밋 앞 · main-merge 마지막 성공 12-18 19:54 이후 실패 23회 | 러너 끝이 main 보다 270커밋 앞 · 깃러너 대기 0 | 일치 |
+| 감시자 판정 | ok | ok (현황판은 stale 103분 — 구분 예시) | ok | — |
+| needs-human · 편성 관측 · 경보 경로 | 모름(생산자 미설치 · E0 기록 전 · O4 전) | 같음 | 같음 | 예상대로 |
+
+- **sol 6.2 검토 1회**(gpt-6.2-sol · 바뀐 파일 경로만) = 「수정 후 채택」 · 지적 17건(high 7 · medium 9 · low 1) — **전부 반영**: 자식 프로세스 환경 허용 목록 + git 자동 쓰기 끄기(GIT_OPTIONAL_LOCKS=0 · fsmonitor·untrackedCache·gc·maintenance·trace2 끔 · 부분 클론 자동 가져오기 금지) · 짝 검증 필수 칸/origin 정확 대조/`--show-toplevel`/release 경로가 상태 폴더 안 · 비밀 이름·폴더 확장(.netrc·id_*·keys.json·.ssh 등) + 짝 통과 폴더 밖(링크 포함) 읽기 거부 · 현황판 stateDir 대조 · 편성 미래/24시간/그날 마지막 관측/스냅샷 runId · 못 읽는 대기열 = 모름 · 회고 꺼짐·장부 이상·스토리 0 · 일지를 기간 전부 덮을 때까지 읽기 · SHA 40개씩 묶음 · 빈 과거 상태표 = 모름 · 윗경계 · 틈 일지 전부 필수 · 감시자 회차 짝 · BarosBid `running` 조회 · 시험 보강(새 프로세스 + AUTO_* 미리 넣기 · 현황판 성공 단언 · 리허설 스냅샷 · 읽기 뿌리 밖) · `--now`/`--days` 검사(잘못이면 코드 2).
+- **남긴 것(잔여)**: 「파일을 실제로 열었는지」 운영체제 추적 시험은 범위 밖(이름·뿌리 검사 + 결과에 미끼 없음으로 대신) · git 자격 증명 도우미 동작은 `credential.interactive=never`·프롬프트 끔까지만 · BarosBid 깃러너엔 `running` 폴더가 아직 없어 「모름」으로 나옴(폴더가 생기면 자동으로 셈).
+- **합칠 자리**: needs-human 읽기는 `readNeedsHumanLocal()` 한 함수 뒤(주석 「O1 합칠 때 바꿀 자리」) — O1 의 `needs-human-lib.mjs` 가 들어오면 `readNeedsHuman(path,{now,prev,project})` 호출로 바꾼다. E0 기록 칸 이름(`runId·rehearsal·validation·keylessErrors·picked…`)은 E0 작업 판과 맞춤.
+- **운용 메모**: 원격 main 조회(ls-remote)는 동시에 부르면 빈 결과가 나와 한 곳씩 차례로 + 2회 재시도 · 현황판은 프로젝트당 약 1분 반이라 O3/O4 의 경보 판정엔 `--no-devstatus` 권장(현황판 지표는 보고용).
