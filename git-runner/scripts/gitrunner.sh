@@ -10,12 +10,15 @@
 #   판정만 연습(👤 2026-11-29 C안 확인용 · 대기열·held/·STATUS.log 무변경): GR_DRY=1 GR_DRY_REQ=<요청서 파일> [GR_DRY_MAIN=<그때 main>]
 #     [GR_DRY_LEDGER_EMPTY=1 = 운영 장부에 아직 없다고 보고 판정] [GR_DRY_FAKE_WIDEN=<운영 읽기 결과 파일> = 목록 넓히기 실측 대신 그 파일]
 #     → 검사(③)는 건너뛰고 결과는 dry/<id>.result.json
+# E1(총괄 관리자 계획 · 2026-12-20): 잠금 = OS 배타 파일 핸들(gitrunner-lock.ps1) · 단계 기록 running/<id>.phase.json(각 단계 직전 · mode real/pre/dry)
+#   · 부작용 진입 표식 running/<id>.side-effect(첫 main 푸시 시도 또는 already 경로의 운영 변경 직전 · 단조) · 잠금 직후 running/ 고아 판정·held E_FETCH 1회 재투입
+#   (gitrunner-state.mjs · 연습 GR_DRY=1 기동은 둘 다 끔) · 성공 결과에 배포 커밋 H·기록 커밋 LH 전체 번호 + LH 부모·바꾼 파일
 set -uo pipefail
 export PATH="/c/nvm4w/nodejs:$PATH"
 B=/c/Users/user/.baroos-auto; G=$B/gitrunner; M=/c/Projects/jng-os; W=/c/Projects/jng-os-gitrunner
 PROD=eubtqkueostvgmvschfa; DEV=dahsgpporxvdstqayqla; SITE=https://baro.jngsystem.co.kr
 SB="/c/Users/user/.baroos-auto/bin/supabase.exe"  # 11-17: npx 임시 폴더가 지워져 멈춤 → 고정 폴더 복사본(3.1.0 · 앱 제어 허용판)
-LIB="$G/gitrunner-lib.mjs"; DRY=${GR_DRY:-0}
+LIB="$G/gitrunner-lib.mjs"; ST="$G/gitrunner-state.mjs"; DRY=${GR_DRY:-0}
 DRYREQ=0; [ "$DRY" = 1 ] && [ -n "${GR_DRY_REQ:-}" ] && DRYREQ=1
 PRE=0  # 미리 검사 표시(아래 배포 안 하는 시간에만 1) — 바깥 환경값을 물려받지 않는다(sol r1)
 SEND_EF="outbox-dispatch marketing-publish"  # 👤 11-12: 발송 담당 서버 기능 — 👤 11-29 C안: 알림 이름표 줄 더하기만이면 자동 · 발송 논리가 바뀌면 👤 업무 확인(절대 제약 1)
@@ -23,14 +26,28 @@ mkdir -p "$G/queue" "$G/running" "$G/done" "$G/held" "$G/logs" "$G/dry"
 LOG="$G/logs/gitrunner-$(date +%Y%m%d).log"
 say() { echo "$(date '+%F %T') [깃러너] $*" | tee -a "$LOG"; }
 
-# ── 잠금(동시에 하나만) — mkdir 은 원자적. 주인 pid 가 죽었으면 넘겨받는다
-LK="$G/lock"
-if ! mkdir "$LK" 2>/dev/null; then
-  op=$(cat "$LK/pid" 2>/dev/null); if [ -n "$op" ] && ! kill -0 "$op" 2>/dev/null && ! powershell -NoProfile -Command "if (Get-Process -Id $op -ErrorAction SilentlyContinue) {exit 0} else {exit 1}"; then
-    say "죽은 잠금(pid $op) 넘겨받음"; rm -rf "$LK"; mkdir "$LK" || exit 0
-  else exit 0; fi
+# ── 잠금(동시에 하나만 · E1 = PLAN 12절 #3) — 보조 프로세스가 lock.file 을 공유 없음으로 쥐고 이 bash 가 끝날 때까지 유지.
+#   프로세스가 죽으면 OS 가 핸들을 푼다(넘겨받기 경로 없음) · 못 잡으면 이 회차는 그냥 끝 · 보조만 죽으면 다음 실행이 파일 안 주인 기록을 보고 물러난다
+WINPID=$(cat /proc/$$/winpid 2>/dev/null); LKP=""; LKS="$G/lock.st.$$"
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(cygpath -w "$G/gitrunner-lock.ps1")" -Path "$(cygpath -w "$G/lock.file")" -Owner "${WINPID:-0}" > "$LKS" 2>/dev/null &
+LKP=$!; trap 'kill $LKP 2>/dev/null; rm -f "$LKS"' EXIT
+for _ in $(seq 1 150); do grep -qE '^(LOCKED|BUSY|OWNER_ALIVE|NO_OWNER)' "$LKS" 2>/dev/null && break; kill -0 $LKP 2>/dev/null || break; sleep 0.2; done
+LKR=$(head -1 "$LKS" 2>/dev/null | tr -d '\r'); rm -f "$LKS"
+[ "$LKR" = LOCKED ] || exit 0
+# 옛 판(mkdir lock 폴더) 실행이 아직 돌고 있으면 물러난다 — 바꿔치기 직후 한 번만 의미 있음
+if [ -d "$G/lock" ]; then
+  op=$(cat "$G/lock/pid" 2>/dev/null)
+  if [ -n "$op" ] && { kill -0 "$op" 2>/dev/null || powershell -NoProfile -Command "if (Get-Process -Id $op -ErrorAction SilentlyContinue) {exit 0} else {exit 1}"; }; then exit 0; fi
+  rm -rf "$G/lock"
 fi
-echo $$ > "$LK/pid"; trap 'rm -rf "$LK"' EXIT
+# ── 잠금 직후 매번(E1 ⓒⓓ): running/ 고아 판정(real·표식 없음·단계 < pushing 만 queue · 나머지 격리/held) → held 의 E_FETCH 1회 재투입
+#   연습 기동(GR_DRY=1)은 이 경로 자체를 끈다(N2) · 실패해도 이 단계만 건너뛴다(같은 id 덮어쓰기는 아래 집기 검사가 막음)
+if [ "$DRY" != 1 ]; then
+  RO=$(node "$ST" recover "$G" "$W" 2>&1) || say "고아 판정 실패 — 이번 회차는 건너뜀: $(echo "$RO" | tail -1)"
+  [ -n "$RO" ] && say "고아 판정: $(echo "$RO" | tr '\n' ' ')"
+  RO=$(node "$ST" retry "$G" 2>&1) || say "held 재투입 판정 실패 — 이번 회차는 건너뜀: $(echo "$RO" | tail -1)"
+  [ -n "$RO" ] && say "held 재투입 판정: $(echo "$RO" | tr '\n' ' ')"
+fi
 
 # ── 처리 순서(👤 2026-11-13): 배포 뒤 대화 창이 후속 작업을 기다리는 요청("waitingFollowUp": "<무엇을 기다리나>")을 먼저 · 그 안과 나머지는 이름 순서
 qlist() { local q; for q in $(ls "$G/queue"/*.json 2>/dev/null | sort); do [ -n "$(node "$LIB" get "$q" waitingFollowUp 2>/dev/null)" ] && echo "$q"; done
@@ -58,8 +75,16 @@ if [ "$DRYREQ" = 0 ] && [ "${QUIET_HOURS:-1}" = 1 ] && [ $FREE_DAY = 0 ] && { { 
   [ -n "$REQ" ] || exit 0   # 대기열에 그대로 둔다 — 시간이 끝나면 다음 1분 실행이 집어 간다
 fi
 PRE=${PRE:-0}; mkdir -p "$G/precheck"
-ID=$(basename "$REQ" .json); RUN="$G/running/$ID.json"
+ID=$(basename "$REQ" .json); RUN="$G/running/$ID.json"; PH="$G/running/$ID.phase.json"; SE="$G/running/$ID.side-effect"
+GMODE=real; [ "$PRE" = 1 ] && GMODE=pre; [ "$DRY" = 1 ] && GMODE=dry   # 요청별 실행 모드(E1 · 미리 검사는 잠금 뒤에 정해지므로 기동이 아니라 요청에 적는다)
+# running/ 에 같은 id 의 흔적이 있으면 덮어쓰지 않는다(고아 판정이 못 치운 것 = 깃러너 창 몫)
+if [ -e "$RUN" ] || [ -e "$PH" ] || [ -e "$SE" ]; then say "running/ 에 $ID 흔적이 남아 있어 집지 않음 — 깃러너 창 확인"; exit 0; fi
+# 단계 기록(claimed)을 이동 「전에」 남긴다 — 기록 실패면 대기열에 그대로 두고 끝
+node "$ST" phase "$G" "$ID" "$GMODE" claimed "$REQ" 2>>"$LOG" || { say "단계 기록 실패(claimed) — $ID 대기열에 그대로 둠"; exit 0; }
 if [ "$PRE" = 1 ] || [ "$DRYREQ" = 1 ]; then cp "$REQ" "$RUN"; else mv "$REQ" "$RUN"; fi
+# 단계 기록(각 단계 「직전」) · 부작용 진입 표식 — 둘 다 쓰기 실패면 그 단계 전에 멈춤
+ph() { node "$ST" phase "$G" "$ID" "$GMODE" "$1" 2>>"$LOG" || hold "단계 기록 실패($1) — 그 단계 전에 멈춤" "code=E_PHASE"; }
+se() { node "$ST" side-effect "$G" "$ID" "$1" 2>>"$LOG" || hold "부작용 진입 표식 쓰기 실패 — $1 전에 멈춤" "code=E_MARKER"; }
 REL="$B/archive/release-$(date +%Y-%m-%d)-gitrunner-$ID"; mkdir -p "$REL"; cp "$RUN" "$REL/request.json"
 get() { node "$LIB" get "$RUN" "$1"; }
 prod_ro() { timeout 180 env -u SUPABASE_ACCESS_TOKEN "$SB" db query --linked -o json --read-only --project-ref $PROD "$1" 2>&1; }  # 운영 DB 읽기 전용
@@ -77,8 +102,12 @@ ledger_have() {  # $@ = 마이그레이션 파일 → 운영 장부에 이미 �
 finish() {  # $1 = done|held · $2 = 한 줄 · 나머지 = 키=값
   local st=$1 line=$2; shift 2; local dir=$G/$st; [ "$st" = done ] || dir=$G/held; [ "$DRYREQ" = 1 ] && dir=$G/dry
   [ "$PRE" = 1 ] && [ "$DRYREQ" = 0 ] && { rm -f "$REQ" "$G/precheck/$ID.ok"; line="미리 검사 멈춤 — $line"; }   # 미리 검사에서 걸리면 대기열에서 빼서 멈춤 칸으로(요청 창이 고칠 시간)
-  node "$LIB" result "$RUN" "$RUN.result.json" "$st" "$line" "release=$REL" "$@"
+  node "$LIB" result "$RUN" "$RUN.result.json" "$st" "$line" "release=$REL" "mode=$GMODE" "$@"
   mv "$RUN" "$dir/$ID.json"; mv "$RUN.result.json" "$dir/$ID.result.json"
+  # 단계 기록·부작용 표식도 같은 칸으로(증거 · 같은 id 의 옛 표식은 이번 것으로 바꾼다 · 이름 끝을 .json 으로 안 해 감시 스크립트가 요청서로 안 셈)
+  rm -f "$dir/$ID.side-effect" "$dir/$ID.retry"; mv -f "$PH" "$dir/$ID.phase" 2>/dev/null; [ -f "$SE" ] && mv -f "$SE" "$dir/$ID.side-effect"
+  # 일시 실패(E_FETCH · 실제 배포)만 재투입 후보 힌트 — 다음 회차 retry 가 지문·원장·승인 칸을 전부 다시 검사한다
+  case " $* " in *" code=E_FETCH "*) [ "$st" = held ] && [ "$GMODE" = real ] && [ "$DRYREQ" = 0 ] && : > "$G/held/$ID.retry";; esac
   [ "$DRYREQ" = 1 ] || printf '%s · %s · %s · %s\n' "$(date '+%F %T')" "$ID" "$st" "$line" >> "$G/STATUS.log"
   say "$( [ "$st" = done ] && echo ✅ || echo ⏸ ) $ID — $line"; exit 0
 }
@@ -88,13 +117,15 @@ V=$(node "$LIB" validate "$RUN") || hold "요청서 칸 문제 — $(echo $V)"
 C=$(get commit); BR=$(get branch)
 
 cd "$W" || hold "작업 폴더 $W 없음"
-git fetch -q origin 2>>"$LOG" || hold "origin 가져오기 실패"
+ph fetched
+git fetch -q origin 2>>"$LOG" || hold "origin 가져오기 실패" "code=E_FETCH"
 git cat-file -e "$C^{commit}" 2>/dev/null || git fetch -q origin "$BR" 2>>"$LOG"
 git cat-file -e "$C^{commit}" 2>/dev/null || hold "요청 커밋 ${C:0:9} 을 찾지 못함(본선 저장소에도 origin/$BR 에도 없음)"
 
 tries=0
 while :; do
   tries=$((tries+1)); [ $tries -le 3 ] || hold "main 이 계속 움직여 3번 다 푸시 거절됨"
+  ph merged   # 푸시 거절 뒤 다시 합치면 단계는 뒤로 간다(N1) — 복구 판단은 단계가 아니라 부작용 표식으로
   git reset -q --hard; git clean -q -fd -e node_modules -e .env.production -e .env.local -e public/manual
   OM=$(git rev-parse origin/main); [ "$DRYREQ" = 1 ] && [ -n "${GR_DRY_MAIN:-}" ] && OM=$(git rev-parse "$GR_DRY_MAIN")
   git checkout -q --detach "$OM" || hold "main 판으로 옮기기 실패"
@@ -276,6 +307,7 @@ while :; do
     if [ -n "$BOK" ]; then say "👤 업무 확인 받음($BIZOK) —$ASK$EFASK"; else say "👤 업무 확인 — 옛 승인 칸으로 진행($DBOK) —$ASK$EFASK"; fi
   fi
   # ── ③ 합친 판 검사(요청 창이 이미 전체 검사를 했으므로 여기선 합친 결과가 깨지지 않았는지만)
+  ph checked
   TREE=$(git rev-parse "$H^{tree}"); PC="$G/precheck/$ID.ok"
   if [ "$PRE" != 1 ] && [ -f "$PC" ] && [ "$(cat "$PC")" = "$OM $C $TREE" ]; then
     say "미리 검사 재사용 — main ${OM:0:9} 이후 안 바뀜 · 합친 결과 같음"
@@ -302,22 +334,26 @@ $TA"
     say "검사 GREEN — 타입·eslint·시험 $(echo "$T" | wc -l)파일"
   fi
   if [ "$PRE" = 1 ]; then
-    echo "$OM $C $TREE" > "$PC"; rm -f "$RUN"
+    echo "$OM $C $TREE" > "$PC"; rm -f "$RUN" "$PH"
     printf '%s · %s · 미리 검사 GREEN · main %s · 합치기 %s · 배포는 시간 되면\n' "$(date '+%F %T')" "$ID" "${OM:0:9}" "$MODE" >> "$G/STATUS.log"
     say "미리 검사 GREEN $ID — 배포 가능 시간에 main 이 그대로면 검사 없이 바로 반영"; exit 0
   fi
   [ "$DRY" = 1 ] && finish held "연습(GR_DRY=1) — 합치기 $MODE ${H:0:9} · 새 DB $(echo $NEWM | wc -w) · 여기서 멈춤"
   # ── ④ main 푸시(먼저) — 거절되면 main 이 움직인 것 → 처음부터 다시
   if [ "$MODE" != already ]; then
+    ph pushing; se "main 푸시 시도"   # 첫 시도 직전에 표식(재시도·재합치기 중에도 안 지움 · N1)
     if git push -q origin "$H:refs/heads/main" >>"$LOG" 2>&1; then break; fi
     say "main 푸시 거절(움직임) — 다시 합침($tries)"; git fetch -q origin; continue
   fi
   break
 done
+# 이미 main 에 있는 배포(already)는 푸시가 없다 — 운영 DB·서버 기능·화면 진입 직전에 같은 표식(R3-1)
+[ "$MODE" = already ] && { ph pushing; se "already — 운영 DB·서버 기능·화면 진입"; }
 RM=$(git ls-remote origin refs/heads/main | cut -f1); [ "$RM" = "$H" ] || [ "$MODE" = already ] || hold "main 푸시 실측 불일치(${RM:0:9} ≠ ${H:0:9})"
 say "main = ${H:0:9}(실측)"
 
 # ── ⑤ 운영 DB 덧셈 적용(새 마이그레이션 중 운영 장부에 없는 것만)
+ph db
 APPLIED=""
 if [ -n "$NEWM" ]; then
   VERS=$(for f in $NEWM; do basename "$f" | cut -d_ -f1; done)
@@ -363,6 +399,7 @@ if [ -n "$NEWM" ]; then
 fi
 
 # ── ⑤-2 Edge Function 배포(② 판정 통과 — 자동 조건 · 👤 업무 확인 · 옛 efApproved · 합친 main 판 그대로 · DB 다음 · 화면 전) — 익명 POST 401/403 실측
+ph ef
 if [ -n "${EF// /}" ] && [ -n "$EFOK" ]; then
   for f in $EF; do
     PC=fail; timeout 600 env -u SUPABASE_ACCESS_TOKEN "$SB" functions deploy "$f" --project-ref $PROD --use-api --yes >> "$REL/ef-deploy.log" 2>&1       && PC=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "https://$PROD.supabase.co/functions/v1/$f")
@@ -383,6 +420,7 @@ if [ -n "${EF// /}" ] && [ -n "$EFOK" ]; then
 fi
 
 # ── ⑥ 화면 배포(main 판 그대로)
+ph web
 cp "$M/.env.production" .env.production || hold "운영 공개값 파일 복사 실패 — main·DB 는 반영됨"
 rm -rf public/manual; cp -r "$M/public/manual" public/manual 2>/dev/null || hold "설명서(public/manual) 복사 실패"
 node tools/deploy/preflight.mjs production > "$REL/preflight.log" 2>&1 || hold "preflight RED — 배포 안 함($REL/preflight.log)"
@@ -395,6 +433,7 @@ env -u CF_API_TOKEN -u CLOUDFLARE_API_TOKEN npx wrangler deploy --env production
 VER=$(grep -oE 'Current Version ID: [0-9a-f-]+' "$REL/deploy.log" | awk '{print $4}')
 BUNDLE=$(basename "$(ls dist/assets/index-*.js | head -1)")
 # ── ⑦ 실측(번들 해시 · 조각 200 · 설명서 크기·장 표식) — RED 면 직전 판으로 되돌림
+ph verify
 ok=0; for i in 1 2 3 4 5 6; do sleep 10; LIVE=$(curl -s "$SITE/" | grep -oE 'index-[A-Za-z0-9_-]+[.]js' | head -1); [ "$LIVE" = "$BUNDLE" ] && { ok=1; break; }; done
 CHUNK=$(ls dist/assets/*.js | grep -v index- | head -1 | xargs basename); CODE=$(curl -s -o /dev/null -w '%{http_code}' "$SITE/assets/$CHUNK")
 curl -sL -o "$REL/manual-live.html" "$SITE/manual/"; MSZ=$(stat -c %s "$REL/manual-live.html" 2>/dev/null || echo 0); MID=$(grep -c 'id="attendance"' "$REL/manual-live.html" 2>/dev/null); MID=${MID:-0}; [ "$MID" -ge 1 ] && MID=1 || MID=0
@@ -405,6 +444,7 @@ fi
 say "배포 ${VER:0:8} · 번들 $BUNDLE · 조각 200 · 설명서 ${MSZ}B"
 
 # ── ⑧ RELEASE-LOG + 운영 판 태그 → main 푸시(실패해도 배포는 끝난 것 — 결과에 적는다)
+ph recorded
 TAG="prod/$(date +%Y%m%d-%H%M)-${VER:0:8}"
 {
   echo ""
@@ -426,4 +466,6 @@ PUSHED=no; for i in 1 2 3; do
 done
 git push -q origin "refs/tags/$TAG" >>"$LOG" 2>&1
 [ -f "$B/downsync-conflict.json" ] && DS="러너 하향 동기 충돌 해소 요청 있음($B/downsync-conflict.json)" || DS=""
-finish done "main ${H:0:9} · 배포 ${VER:0:8} · DB $(echo $APPLIED | wc -w) · 기록 푸시 $PUSHED${DS:+ · $DS}" "version=$VER" "main=$H" "tag=$TAG" "bundle=$BUNDLE" "logPushed=$PUSHED"
+# 반영 증거 재료(R3-2·R4-1): 배포 커밋 H · 기록 커밋 LH 전체 번호 · LH 의 부모 · LH 가 바꾼 파일(재시도 중 다른 커밋이 끼면 부모 ≠ H)
+LHP=$(git rev-parse -q --verify "$LH^" 2>/dev/null); LHF=$(git diff --name-only "$LH^" "$LH" 2>/dev/null | paste -sd,)
+finish done "main $H · 기록 $LH(푸시 $PUSHED · 부모 $( [ "$LHP" = "$H" ] && echo '= H' || echo "≠ H ${LHP:0:9}")) · 배포 ${VER:0:8} · DB $(echo $APPLIED | wc -w)${DS:+ · $DS}" "version=$VER" "main=$H" "tag=$TAG" "bundle=$BUNDLE" "logPushed=$PUSHED" "logHead=$LH" "logParent=$LHP" "logFiles=$LHF"
