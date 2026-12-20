@@ -10,9 +10,11 @@ description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서�
 ## 구성 (scripts/)
 | 파일 | 하는 일 |
 |---|---|
-| `gitrunner.sh` | 본체. 잠금(mkdir · 죽은 pid 넘겨받기) → 대기열 1건 → 합치기·판정·검사 → main 푸시 → 운영 DB 덧셈 → 빌드·배포 → 실측 → 기록. 연습 = `GR_DRY=1`(푸시·DB·배포 끔) |
+| `gitrunner.sh` | 본체. 잠금(OS 배타 파일 핸들 · E1) → 고아 판정·held 재투입 → 대기열 1건 → 합치기·판정·검사 → main 푸시 → 운영 DB 덧셈 → 빌드·배포 → 실측 → 기록. 연습 = `GR_DRY=1`(푸시·DB·배포 끔 · 고아 판정·재투입도 끔) |
+| `gitrunner-lock.ps1` | 잠금 보조(E1). `lock.file` 을 공유 없음으로 쥐고 주인 bash 가 끝날 때까지 유지 · 파일 안에 주인 pid+시작 시각 → 보조만 죽어도 다음 실행이 물러남 |
+| `gitrunner-state.mjs` | 단계 기록(`phase`) · 부작용 진입 표식(`side-effect`) · 고아 판정(`recover`) · held 재투입(`retry`) · 반영 증거(`evidence` · 읽기만) — 시험 `gitrunner-state.test.mjs`(단위) · `gitrunner-e1.itest.mjs`(진짜 gitrunner.sh 를 임시 폴더·가짜 도구로) |
 | `gitrunner-lib.mjs` | 요청서 검사(`validate`) · 칸 읽기(`get`) · 교체되는 함수/뷰·유일 색인 찾기(`replaced`) · 운영 적용 묶음 만들기(`build-apply` = 한 트랜잭션 · 이미 적용 가드 · 장부 기록) · 결과 파일(`result`) · C안 판정(`db-plan`·`widen-sql`·`widen-check`·`label-only`·`unique-plan`·`count-of` · 시험 `gitrunner-lib.test.mjs` = `node --test`) |
-| `run-gitrunner-hidden.ps1` | 예약 작업 실행기. 대기열이 비면 bash 도 띄우지 않고 끝 |
+| `run-gitrunner-hidden.ps1` | 예약 작업 실행기. 할 일(대기열 · running/ 에 남은 것 · held/*.retry)이 없으면 bash 도 띄우지 않고 끝 |
 | `register-gitrunner-task.ps1` | 예약 작업 등록(1분 반복 · IgnoreNew) — **사람이 한 번 실행**(대화 창 자동 실행 모드는 지속 실행 등록을 막는다) |
 | `references/REQUEST-FORM.md` | 요청서 양식·제출법·결과 위치 — 요청하는 창에 이 파일을 알려 준다 |
 
@@ -31,8 +33,18 @@ description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서�
 9. **실측**: 서빙 번들 = 빌드 번들 · 조각 200 · `/manual/` 크기 >100KB + 장 표식(200 만으론 SPA 대체라 무의미). RED = 직전 판 `wrangler rollback`.
 10. **기록**: RELEASE-LOG 한 절 + 태그 `prod/<날짜-시각>-<판>` → main 푸시. 결과 = `done/` · `held/` · `STATUS.log`.
 
+## 단계 기록·고아 복구·재투입·반영 증거 (E1 · 2026-12-20 · 총괄 관리자 계획 PLAN 5절 E1 + 10~12절)
+- **잠금**: 폴더(`mkdir lock`) 대신 보조 프로세스가 쥔 배타 파일 핸들(`lock.file`). 프로세스가 죽으면 OS 가 풀어 주므로 「죽은 잠금 넘겨받기」가 없다 · 못 잡으면 그 회차는 그냥 끝. bash 가 강제 종료돼도 그 자식(wrangler·supabase 등)이 끝날 때까지 쥐고, 30분이 지나면 남은 자식을 모두 끝낸 뒤 「자식 0」을 확인하고서야 놓는다(조회 실패도 계속 쥠). 옛 판 `lock/` 폴더가 있으면 주인이 살았든 죽었든 물러나고 만들지도 지우지도 않는다 — 남아 있으면 깃러너 창이 옛 실행 끝을 확인하고 지운다.
+- **단계 기록** `running/<id>.phase.json`: `mode`(real 실제 · pre 미리 검사 · dry 연습) · 단계 claimed → fetched → merged → checked → pushing → db → ef → web → verify → recorded 를 **각 단계 직전**에 원자적으로 씀(claimed 는 대기열에서 옮기기 전 · 요청 지문 `reqHash` 포함). 쓰기 실패 = 그 단계 전에 held(`E_PHASE`).
+- **부작용 진입 표식** `running/<id>.side-effect`: 첫 main 푸시 시도 직전(already 경로는 운영 DB·서버 기능·화면 진입 직전) · 재시도·재합치기에도 안 지움 · 쓰기 실패 = held(`E_MARKER`).
+- **고아 판정**(잠금 직후 매번 · 연습 기동 제외): real ∧ 표식 없음 ∧ 단계 < pushing ∧ 지문 일치 ∧ 같은 id 없음 → `queue/` 로 복구 · pre/dry·결과 파일·기록 없음·지문 다름·같은 id 충돌 → `quarantine/`(사유 `*.why.txt`) · 표식 있음 또는 단계 ≥ pushing → `held/`(`code: E_ORPHAN` + 단계 기록 + 원격 main SHA). 결과는 STATUS.log 한 줄.
+- **부작용 이력 검사**(실제 배포로 집기 전): 같은 id 가 `side-effect-ledger.jsonl` 에 있으면(앞서 main 푸시·운영 변경에 들어간 적 있음) 집은 뒤 바로 held(`E_SIDE_EFFECT_HISTORY`) — 멈춤 줄에 원장 시각이 적힌다. **손 재시도** = 깃러너 창이 원격 main·운영 상태를 확인한 뒤 요청서에 `"sideEffectAck": "<그 원장 시각>"` 을 적어 다시 넣는다(이 칸은 승인 칸이라 자동 재투입 대상이 아님). 원장이 깨졌으면 아무것도 집지 않는다.
+- **held 자동 재투입**(1회): 구조화 오류 `E_FETCH`(origin 가져오기 실패 · 부작용 전) ∧ 결과·단계 기록 모두 real ∧ 지문·결과 사본 일치 ∧ 승인·기술 확인 칸(신·구 + `sideEffectAck` 10개) 없음 ∧ `retry-ledger.jsonl` 에 같은 id+커밋+지문 없음 → 원장 먼저 기록(fsync) → `retrying/`(대기열 밖 확인 칸)에서 지문 재확인 → `queue/` 로 공개. 중간에 죽어 `retrying/` 에 남으면 다음 회차가 원장 지문과 대조해 공개하거나 격리. 재실행은 판정을 처음부터. 나머지 held·격리는 깃러너 창이 손으로(총괄은 읽어 보고만).
+- **반영 증거**: 성공 결과에 `main`(배포 커밋 H) · `logHead`(RELEASE-LOG 기록 커밋 LH) 전체 번호 · `logPushed` · `logParent` · `logFiles`, STATUS.log 성공 줄에도 H·LH 전체 번호. `node gitrunner-state.mjs evidence <G> <작업폴더>` = 원격 main 이 LH(기록 푸시 성공 · LH 부모 = H · 바꾼 파일 = RELEASE-LOG 만) 또는 H(기록 푸시 실패)면 `match` · 아니면 `undetermined`(판정 불가) · running/ 미완료가 있으면 `in-progress`.
+- held·done 칸의 딸린 파일 이름은 `.json` 으로 끝나지 않는다(`<id>.phase` · `<id>.side-effect` · `<id>.retry`) — 감시 스크립트가 요청서로 세지 않게.
+
 ## 설치 (BaroOS 기준 · 다른 프로젝트는 스크립트 맨 위 값만 바꾼다)
-1. `scripts/*` 를 `~/.baroos-auto/gitrunner/` 에 복사, `references/REQUEST-FORM.md` 도 같은 폴더에.
+1. `scripts/*`(시험 파일 제외 · `gitrunner-lock.ps1`·`gitrunner-state.mjs` 포함) 를 `~/.baroos-auto/gitrunner/` 에 복사, `references/REQUEST-FORM.md` 도 같은 폴더에. 실행 중 덮어쓰기 금지 — 깃러너 창의 바꿔치기 절차: 예약 작업 끄기 → 돌던 실행 끝·옛 `lock/` 폴더 없음 확인(남았으면 주인 죽음 확인 뒤 지움) → 교체 → 켜기. 옛 판 폴더가 남아 있으면 새 판은 일하지 않는다.
 2. 작업 폴더: `git -C <본선> worktree add --detach <W> origin/main` → `npm ci`. (`gitrunner.sh` 의 `M`·`W`·`PROD`·`DEV`·`SITE`·`SB` 값)
 3. 사람이 한 번: `powershell -NoProfile -ExecutionPolicy Bypass -File ~/.baroos-auto/gitrunner/register-gitrunner-task.ps1`
 4. 연습: 시험 요청서를 넣고 `GR_DRY=1 bash gitrunner.sh` → `held/` 에 「연습」 결과.
