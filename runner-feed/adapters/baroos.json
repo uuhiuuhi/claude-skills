@@ -12,6 +12,7 @@
   "requestQueue": "~/.baroos-auto/runner-feed/queue",
   "carryFile": "~/.baroos-auto/runner-feed/carry.txt",
   "lastScanFile": "~/.baroos-auto/runner-feed/last-scan.txt",
+  "retroRequestedFile": "~/.baroos-auto/runner-feed/retro-requested.txt",
   "maxQueued": 8,
   "codexReview": { "model": "sol", "perBatch": 1, "pathsOnly": true }
 }

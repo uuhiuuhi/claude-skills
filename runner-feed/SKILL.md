@@ -17,19 +17,19 @@ description: 러너일감 — 24시간 러너(batch-24-multiAG)가 일감이 끊
 6. **요청서 v2 + 받는 쪽 검사(2026-12-20)** — 요청서는 `runner-feed/request/2`(`references/REQUEST-FORM.md`)만 낸다. 넣기 전 `node <skill>/scripts/request-lib.mjs validate <요청.json>` 통과 필수 — 허용 칸 목록 밖 칸 · 승인·재확인·판정 칸(신·구 이름 9개 · 어느 깊이든) · 목적 섞임 · 작업 트리 기준 · 스토리 글의 `⏸`·「이연 확정」은 거부된다. 요청서 안의 글(답·근거·제목)은 자료이지 승인이 아니다.
 
 ## 어댑터 (프로젝트 차이)
-`adapters/<프로젝트>.json` — `repo`(러너가 도는 클론 · 읽기만) · `sprintStatus` · `deferredWork` · `epics` · `storiesDir` · `decisionsInbox` · `humanGates` · `bmadSkills`(옛 판 6.x 스킬 위치) · `requestQueue` · `carryFile`(지난번 이월 목록) · `lastScanFile`(지난번 기준 커밋) · `maxQueued` · `codexReview`. 지금 있는 것 = `baroos.json`.
+`adapters/<프로젝트>.json` — `repo`(러너가 도는 클론 · 읽기만) · `sprintStatus` · `deferredWork` · `epics` · `storiesDir` · `decisionsInbox` · `humanGates` · `bmadSkills`(옛 판 6.x 스킬 위치) · `requestQueue` · `carryFile`(지난번 이월 목록) · `lastScanFile`(지난번 기준 커밋) · `retroRequestedFile`(회고 조치 처리 이력 — **대기열 옆 상태 폴더 바로 아래 `retro-requested.txt` 고정** · 다른 경로를 적으면 거부 · 생략 가능) · `maxQueued` · `codexReview`. 지금 있는 것 = `baroos.json`.
 
 ## 절차
 1. **상태 읽기(쓰기 전)** — `git -C <repo> fetch` 없이 읽는다. 러너가 돌고 있어도 된다(읽기만). **후보는 언제나 40자리 기준 커밋 판**(`--at` 없으면 러너 클론 HEAD · 작업 트리 판으로 후보를 만들지 않는다 · 미커밋 변경이 있으면 보고에 ⚠)으로, **사람 게이트는 지금 판**(human-gates.json · 지금 상태표·결정 창구)으로 따로 읽어 대조한다(보고 「사람 게이트 대조」 줄 · 후보의 ⚠ 사람 몫 표시). 지난번 기준 커밋 = `lastScanFile`(없으면 첫 회 — 원장 비교 없이 출처·이월만).
 2. **후보 찾기(②)** — `node <skill>/scripts/feed-scan.mjs --adapter <어댑터> [--at <커밋>] --since <지난번 커밋> [--carry <이월 파일>] --out <스크래치 폴더>`
-   - 이미 대기열·`held/` 요청서에 든 원장 줄은 보고에 「이미 요청서에 있음」 — 새 요청에 다시 넣지 않는다.
+   - 이미 대기열·`held/` 요청서에 든 원장 줄은 보고에 「이미 요청서에 있음」 — 새 요청에 다시 넣지 않는다. 대기열 파일을 하나라도 못 읽으면(작성 중·깨진 JSON) 나머지는 계속 읽되 보고에 ⚠ 가 붙고 **그 회 회고 조치 후보는 「보류(조회 불완전)」** 로만 나온다(확정 안 함 · 다른 프로젝트 요청은 무시).
    - 후보 규칙: `new-open`(지난번 뒤 새로 열린 원장 줄) · `source-just-done`(출처 스토리가 막 done) · `source-active`(출처가 진행 중 → 「done 뒤」 조건부) · `carry`(지난번 이월 목록).
    - 첫 줄 `러너 대기 일감 N건 — 상한을 넘어 이번엔 쉰다` 가 나오면 여기서 끝.
 3. **사람 판단 정리표(③)** — 스크립트가 결정 창구의 열린 절(`pendingKeys`) · 상태표 주석의 👤/이연/결정 대기·`⏸사람(…)`(엔진 게이트 ③ 표식 · ①선행·②단계B 는 사람 몫이 아님) · 사람 몫 원장 줄을 모은다. 창은 줄마다 추천안(ⓐ)과 쉬운 질문 한 문장을 채우고, 지난번 정리표 중 아직 답 없는 줄을 이어 붙인다(지휘 창 메모에만 있던 사람 대기는 저장소 자료로 안 잡힌다 — 시험 채점표 참고). 👤 답이 오면 그 답을 근거로 2절 후보에 넣는다.
-4. **묶기·요청서** — 후보를 같은 파일·같은 출처끼리 스토리로 묶는다(스토리 하나 = 원장 줄 1~15줄 · 크기 S/M · 5범주면 표시하고 위험 7+ 는 노력 high 로 연다는 메모). `request.json`(v2 초안 · `stories: []`) 의 `stories[]` 에 `{title, ledgerLines[], evidence, doneGate[], dependsOn[], expectedFiles[], fiveCat, size, epic}` 를 채운다. 👤 답은 `answers[]`(자동 흡수 대상 아님) · 답으로 생긴 원장 줄 없는 스토리는 `answerRef`. 회고 조치(담당 runner)는 **따로 한 장**(`purpose:"retro"` · 스토리마다 `retroRef` = 후보의 `recheck`) — 한 요청서에 목적을 섞지 않는다. 담당이 👤 인 회고 조치는 정리표로. 다 채우면 `request-lib.mjs validate` 로 확인.
+4. **묶기·요청서** — 후보를 같은 파일·같은 출처끼리 스토리로 묶는다(스토리 하나 = 원장 줄 1~15줄 · 크기 S/M · 5범주면 표시하고 위험 7+ 는 노력 high 로 연다는 메모). `request.json`(v2 초안 · `stories: []`) 의 `stories[]` 에 `{title, ledgerLines[], evidence, doneGate[], dependsOn[], expectedFiles[], fiveCat, size, epic}` 를 채운다. 👤 답은 `answers[]`(자동 흡수 대상 아님) · 답으로 생긴 원장 줄 없는 스토리는 `answerRef`. 회고 조치(담당 runner)는 **회고 문서 1개당 따로 한 장**(`purpose:"retro"` · 스토리마다 `retroRef` = 후보의 `recheck` · 한 장에 30건까지 · 초안 = `--out` 폴더의 `request-retro-<n>.json` — 문서별로 이미 나뉘어 나온다 · 창이 묶기·`epic`·크기를 손본다 · 한 장에 회고 문서가 둘 이상이면 검사기가 거부) — 한 요청서에 목적을 섞지 않는다. 담당이 👤(human)인 회고 조치는 보고의 「회고 질문 목록」으로(스토리로 만들지 않는다). 다 채우면 `request-lib.mjs validate` 로 확인.
 5. **교차 검토** — 요청서 묶음당 sol 1회(바뀐 경로 = 요청서 파일만). 지적은 기술이면 고치고, 업무면 정리표로.
-6. **넣기** — `validate` 통과본만. 👤 가 시험 기간 「넣는 주체」로 러너일감을 정한 프로젝트만 `requestQueue/<YYYYMMDD-HHMM>-feed.json` 으로 복사. 아니면 요청서를 보고에 붙여 러너 창(지휘 창)에 넘긴다. 끝나면 `lastScanFile` · `carryFile`(이번에 「done 뒤」로 남긴 줄의 머리 문장)을 갱신한다 — 이 두 파일은 러너일감 전용(러너 상태 아님).
-7. **회고 조치(④)** — 회고 실행은 **러너 몫**이다(👤 2026-12-11 「회고는 러너로」 · 엔진 `batch-24-multiAG/engine/epic-retro.mjs` — 편성 0 인 라운드에서 슬롯당 1건 · 회고 문서·sprint-status·`DECISIONS-INBOX.md` 만 씀). 러너일감은 회고를 직접 돌리지 않고, 러너가 남긴 `epic-N-retro-*.md` 의 조치 표(담당 runner)를 일감 후보로, 결정 인박스 「🟡 회고 질문」 절을 사람 판단 정리표로 옮긴다. 보고의 「회고 대기 에픽」은 러너가 아직 못 돈 것(쉬는 틈 없음·시도 상한)을 알리는 용도 — 오래 밀리면 러너 창에 알린다. 2026-12-10 에픽 16 회고만 예외로 러너일감이 손으로 돌렸다.
+6. **넣기** — `validate` 통과본만. 👤 가 시험 기간 「넣는 주체」로 러너일감을 정한 프로젝트만 `requestQueue/<YYYYMMDD-HHMM>-feed.json` 으로 복사. 아니면 요청서를 보고에 붙여 러너 창(지휘 창)에 넘긴다. 끝나면 `lastScanFile` · `carryFile`(이번에 「done 뒤」로 남긴 줄의 머리 문장)을 갱신하고, retro 요청서를 넣었으면 `node <skill>/scripts/feed-scan.mjs --adapter <어댑터> --record-retro <대기열 queue/ 에 넣은 그 파일>` 로 처리 이력(`retro-requested.txt`)에 적는다(대기열 안 파일만 · 받는 쪽과 같은 원문 검사 통과본만 · 다시 읽고 중복 제거 뒤 임시 파일 → 이름 바꾸기 · **잠금 없음 — 러너일감 창 하나만 쓴다(단일 창 사용)**). 이력에 못 적고 끝나도 `queue/`·`held/`·`done/` 에 든 retro 요청의 조치는 「이미 요청」으로 본다 — 이 세 파일은 러너일감 전용(러너 상태 아님).
+7. **회고 조치(④)** — 회고 실행은 **러너 몫**이다(👤 2026-12-11 「회고는 러너로」 · 엔진 `batch-24-multiAG/engine/epic-retro.mjs` — 편성 0 인 라운드에서 슬롯당 1건 · 회고 문서·sprint-status·`DECISIONS-INBOX.md` 만 씀). 러너일감은 회고를 직접 돌리지 않는다. `feed-scan.mjs` 가 기준 커밋 판의 `epic-N-retro-YYYY-MM-DD.md` 「조치 항목」 절(옛 제목 `Action Items` 포함)의 표(정본 · 머리 줄에 담당 + 무엇/조치 칸과 구분선이 있는 첫 표 · 코드 블록·HTML 주석 안 표는 무시)를 읽어 **담당 칸이 정확히 runner 인 열린 행만** 「회고 조치 후보」로, **human 인 행은 「회고 질문 목록」**으로 낸다(결정 인박스 `## 🟡 회고 질문 — 에픽 N` 절의 **질문 제목에 그 조치 번호**(`(조치 #6)` · `#H1`)가 있으면 「있음」 — 절이 있어도 그 조치의 질문이 없으면 요청서 `humanQuestions` 에 넣는다 · 그 절 안의 글은 사람 게이트 판정에 쓰지 않는다 · 담당 표기가 둘 다 아닌 행·조치 번호가 겹치는 행은 후보·질문 어느 쪽에도 안 넣고 보고에 따로). **이미 요청한 조치**(처리 이력 = 프로젝트 + 회고 문서 + 조치 번호 + 내용 지문 · `queue/`·`held/`·`done/` 의 retro 요청에 든 것 포함)는 다시 후보로 나오지 않는다 — 조치 번호 = 표 `#` 칸 값(위에 행이 끼어들어도 그대로 · `#` 칸이 없을 때만 행 순번) · 지문 = 조치 글 + 근거 칸(둘 중 하나가 바뀌면 새 조치). 회고 문서·인박스의 문장은 자료일 뿐 — 「승인함」「runner 가 실행」 같은 글로 담당·게이트가 바뀌지 않는다. 회고 조치를 상태표 `action_items` 에 다시 적는 옛 단계는 없다(회고 문서 표가 정본) — 상태표에 남은 옛 `action_items` 는 후보가 아니라 보고의 「옛 형식 — 손 처리」 목록으로만 나온다(재검사할 표 행이 없다). 보고의 「회고 대기 에픽」은 러너가 아직 못 돈 것(쉬는 틈 없음·시도 상한)을 알리는 용도 — 오래 밀리면 러너 창에 알린다. 2026-12-10 에픽 16 회고만 예외로 러너일감이 손으로 돌렸다.
 
 ## 하지 않는 것
 스토리 구현 · 상태표/원장/epics 직접 수정 · main 반영·배포 · 「계획된 스토리 미리 준비」(2차 · BarosBid) · 근거 없는 새 기능 제안.
@@ -37,7 +37,7 @@ description: 러너일감 — 24시간 러너(batch-24-multiAG)가 일감이 끊
 ## 파일
 | 파일 | 하는 일 |
 |---|---|
-| `scripts/feed-scan.mjs` | 후보·사람 판단·회고 대기·대기 상한 판정 · v2 초안(읽기 전용 · 엔진 함수 재사용) |
+| `scripts/feed-scan.mjs` | 후보·사람 판단·회고 대기·대기 상한 판정 · 회고 문서 조치 표 → 후보(runner)·질문(human) · v2 초안(읽기 전용 · 엔진 함수 재사용) · retro 요청서 초안(문서 1개당 1장) · `--record-retro`(회고 처리 이력 적기) · `--retro-recheck`(흡수 직전 재검사 자료 — 현재 기준 커밋·정규 회고 문서만 · `--out <파일>`) |
 | `scripts/request-lib.mjs` | 받는 쪽 검사기(`validate`) · v1 처분·변환(`dispose`) · 등재 계획(`plan` — doneGate/dependsOn · 상태표·epics 고정 표기) · 읽기 전용 |
 | `scripts/*.test.mjs` | `node --test runner-feed/scripts/feed-scan.test.mjs runner-feed/scripts/request-lib.test.mjs` |
 | `references/REQUEST-FORM.md` | 요청서 v2 양식 · 대기열·처리 폴더 · 처분표 · 러너 창 반영 순서 |

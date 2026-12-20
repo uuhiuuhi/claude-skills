@@ -254,6 +254,9 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   if (Array.isArray(stories) && nStories === 0 && nOther === 0) bad.push('빈 요청 — stories·answers·humanQuestions 가 모두 비었다')
   if (channel === 'orch' && Array.isArray(stories) && nStories === 0) bad.push('총괄 요청은 스토리 1건 이상')
   if (req.purpose === 'retro' && nStories === 0) bad.push('retro 목적 요청은 스토리 1건 이상')
+  // retro 요청서 = 회고 문서 1개당 1장 — 받는 쪽 plan 은 문서 한 개씩만 재검사한다(둘 이상이면 다른 쪽이 invalid 로 보류된다 · sol)
+  const retroDocs = req.purpose === 'retro' && Array.isArray(stories) ? [...new Set(stories.map((s) => (isObj(s) && isObj(s.retroRef) ? s.retroRef.doc : null)).filter((d) => typeof d === 'string'))] : []
+  if (retroDocs.length > 1) bad.push(`retro 목적 요청서는 회고 문서 1개당 1장(문서 ${retroDocs.length}개가 섞였다 — 문서별로 나눠 낸다)`)
   return { ok: bad.length === 0, errors: bad, manual: bad.length === 0 && nStories === 0 }
 }
 
@@ -626,7 +629,9 @@ export function absorbPlan(req, sprintText, { keys = [], retro = null, epicsText
 }
 
 // ── 회고 조치 재검사(원장 줄이 없는 근거 · 11절 N10) ──────────────────────────
-export const retroFingerprint = ({ epic, actionNo, action, owner }) => fingerprint(`${epic}|${actionNo}|${String(action ?? '').trim()}|${String(owner ?? '').trim()}`)
+const oneSpace = (s) => String(s ?? '').replace(/\s+/g, ' ').trim()
+/** 지문 = 에픽 · 조치 번호 · 조치 글 · 담당 + **근거 칸**(작업 대상을 정하는 칸 — 조치 글이 같아도 근거가 다른 대상을 가리키면 다른 조치 · sol M133). 공백은 정규화. 근거 칸이 없는 옛 자료는 앞 네 칸만. */
+export const retroFingerprint = ({ epic, actionNo, action, owner, evidence }) => fingerprint(`${epic}|${actionNo}|${oneSpace(action)}|${oneSpace(owner)}${oneSpace(evidence) ? `|${oneSpace(evidence)}` : ''}`)
 /**
  * @param actions 지금 회고 문서에서 읽은 조치 [{epic, actionNo, action, owner}]
  * @param opts.doc 그 조치 목록을 읽은 문서 경로(ref.doc 와 같아야 함) · opts.requested 처리 이력 'doc#epic#no#지문'

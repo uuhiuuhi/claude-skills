@@ -14,6 +14,8 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 | `rejected/` | 〃 | 거부(사유) — 승인 칸 · 혼합 · 빈 요청 · 검사 실패 |
 | `frozen/` | E3 | 권한 단계가 내려가 멈춘 총괄 요청(👤 재승인 전 흡수 안 함) |
 
+같은 자리의 파일 `retro-requested.txt` = **회고 조치 처리 이력**(러너일감 전용 · **이 자리·이 이름 고정** — 어댑터 `retroRequestedFile` 에 다른 경로를 적으면 거부 · 링크면 거부) — 한 줄 = `프로젝트<탭>회고 문서#에픽#조치 번호#내용 지문<탭>요청 id<탭>시각`. retro 요청서를 `queue/` 에 넣은 뒤 `node runner-feed/scripts/feed-scan.mjs --adapter <어댑터> --record-retro <queue/ 안 그 파일>` 이 적는다(**`queue/` 에 실제로 든 파일만** · 받는 쪽과 같은 원문 검사(`dispose` — 중복 칸 포함) 통과한 retro 목적만 · 다시 읽고 (프로젝트·키) 중복을 뺀 전체를 임시 파일에 쓴 뒤 이름 바꾸기로 교체 · 잠금 없음 — 러너일감 창 하나만 쓴다). 이력 **또는 `queue/`·`held/`·`done/` 의 retro 요청**에 있는 조치는 다음 스캔에서 후보로 다시 나오지 않는다(이력 기록 전에 끊겨도 재등장·중복 흡수 없음). 대기열 파일을 하나라도 못 읽으면 그 회 회고 조치 후보는 「보류(조회 불완전)」.
+
 ## 모양
 ```json
 {
@@ -62,7 +64,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 | `humanQuestions[]` | | `title` 필수 · `category·fingerprint·story·ledgerLine·recommend` |
 | `reference{}` | | 참고(자동 흡수 대상 아님) — `candidates·retroActions·retroPending·gateCheck·notForRunner·carry·carryUpdate·techNotes·techSurveys·engineItems·answersTo·note·crossReview·converted` |
 
-**스토리 칸**: `title`(200자 · 줄바꿈 없음) · `evidence` 필수 · `ledgerLines`(1~15줄) · `doneGate`·`dependsOn`(짧은 키 `에픽-번호` 배열 · 각 1~3자리 = 엔진 두 파서가 함께 읽는 모양 · 같은 키를 둘 다 적으면 거부) · `expectedFiles` · `fiveCat` · `size`(S/M) · `epic`(키 배정용) · `notes` · `retroRef{doc,epic,actionNo,owner:"runner",fingerprint}`(retro 목적만 · 흡수 직전 재검사 = 같은 문서 ∧ (에픽·조치 번호) 행 존재 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청) · `answerRef`(answers[].id). `project` = `Baroos`·`BarosOne`·`BarosBid` 중 하나(받는 쪽 기대 프로젝트와 같아야 함).
+**스토리 칸**: `title`(200자 · 줄바꿈 없음) · `evidence` 필수 · `ledgerLines`(1~15줄) · `doneGate`·`dependsOn`(짧은 키 `에픽-번호` 배열 · 각 1~3자리 = 엔진 두 파서가 함께 읽는 모양 · 같은 키를 둘 다 적으면 거부) · `expectedFiles` · `fiveCat` · `size`(S/M) · `epic`(키 배정용) · `notes` · `retroRef{doc,epic,actionNo,owner:"runner",fingerprint}`(retro 목적만 · `doc` = 회고 문서 저장소 상대 경로 · `actionNo` = 「조치 항목」 표 `#` 칸의 숫자(행이 끼어들어도 안 바뀐다 · `#` 칸이 없는 표만 행 순번 · `H1` 처럼 숫자가 아닌 번호의 행은 retro 스토리로 못 낸다) · `fingerprint` = 에픽·조치 번호·조치 글·담당 + 근거 칸(공백 정규화) · feed-scan 후보의 `recheck` 를 그대로 · **한 요청서의 `retroRef.doc` 는 모두 같은 문서**(회고 문서 1개당 1장 — 둘 이상이면 거부) · 흡수 직전 재검사 = 같은 문서 ∧ (에픽·조치 번호) 행 존재 ∧ 열림 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청(자기 요청 id 가 적은 줄 제외)) · `answerRef`(answers[].id). `project` = `Baroos`·`BarosOne`·`BarosBid` 중 하나(받는 쪽 기대 프로젝트와 같아야 함).
 근거: `feed`·`refill` = `ledgerLines` 또는 `answerRef`(총괄은 `ledgerLines` 필수) · `retro` = `retroRef` 필수.
 **글 금지**: 스토리 글 칸(제목·근거·5범주·메모·예상 파일·회고 문서 경로)에 `⏸` 기호 · 「이연 확정」 · 줄바꿈(`\r`·`\n` 과 U+2028·U+2029·U+0085 등 줄 끝으로 읽히는 글자 모두 — epics 절에 한 줄로 들어간다) — 편성기가 epics 절의 `⏸`·「이연 확정」을 보고 그 스토리를 영구 제외한다(plan-queue 규칙 1). 선행은 아래 두 칸으로만.
 
@@ -78,7 +80,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 - epics 절: `### Story E.N: <제목>` + `- 출처 · 근거 · 원장 줄 · 완료 확인한 앞 스토리 · 선행: 1.3, 2.1 · 예상 File List · 5범주 · 메모` — `⏸`·「이연 확정」 없음.
 - 상태표에 없는 선행 키 = 등재 불가(영원히 안 풀리는 선행을 만들지 않음).
 - 키: 지정 키(`--keys`)·자동 배정(스토리 `epic` 의 다음 빈 번호)·기존 상태표의 번호를 한 집합에서 검사 — 이미 쓰인 번호면 `invalid`.
-- 만들기: `node runner-feed/scripts/request-lib.mjs plan <요청.json> --project <이름> --sprint <sprint-status.yaml> --epics <epics.md> [--keys 1-290,,1-292] [--retro <회고조치.json>]` (`--project`·`--epics` 필수 — 다른 프로젝트 요청 등재 방지 · epics 번호·꼬리표 대조 · `--keys` 빈 자리 = 자동 배정) → 스토리마다 `register`(붙여 넣을 줄)·`wait`·`already`·`conflict`·`invalid`·`need-key`·`need-recheck`(회고 조치인데 `--retro {doc, actions(지금 열린 조치), requested(처리 이력 배열)}` 중 하나라도 없음 · 닫힌 조치·같은 조치 두 번은 `invalid`) · 만든 글이 편성기에 다르게 읽힐 모양이면 `invalid`(읽기만).
+- 만들기: `node runner-feed/scripts/request-lib.mjs plan <요청.json> --project <이름> --sprint <sprint-status.yaml> --epics <epics.md> [--keys 1-290,,1-292] [--retro <회고조치.json>]` (`--project`·`--epics` 필수 — 다른 프로젝트 요청 등재 방지 · epics 번호·꼬리표 대조 · `--keys` 빈 자리 = 자동 배정) → 스토리마다 `register`(붙여 넣을 줄)·`wait`·`already`·`conflict`·`invalid`·`need-key`·`need-recheck`(회고 조치인데 `--retro {doc, actions(지금 열린 조치), requested(처리 이력 배열)}` 중 하나라도 없음 · 닫힌 조치·같은 조치 두 번은 `invalid` · 자료 만들기 = `node runner-feed/scripts/feed-scan.mjs --adapter <어댑터> --retro-recheck <회고 문서 경로> --id <그 요청 id> --out <retro.json>` — 회고 문서 한 개씩 · **`--out` 으로 UTF-8 파일에 받는다**(Windows PowerShell 5.1 의 `> retro.json` 은 UTF-16 으로 저장돼 `plan` 이 못 읽는다) · 문서 경로는 어댑터 `storiesDir` 바로 아래 `epic-N-retro-YYYY-MM-DD.md`(저장소 상대)만 — 절대 경로·`..` 거부 · `--at` 을 주면 러너 클론의 현재 기준 커밋(HEAD)과 같아야 함 · 그 문서에 미커밋 변경이 있거나 대기열을 다 못 읽으면 **보류**(exit 5 · 사유 한 줄)) · 만든 글이 편성기에 다르게 읽힐 모양이면 `invalid`(읽기만).
 
 ## 처분표 (들어온 요청 1건)
 `node runner-feed/scripts/request-lib.mjs dispose <요청.json>… [--resolve]` (읽기만 · `--resolve` = 짧은 기준 번호를 러너 클론에서 확인)
@@ -99,7 +101,7 @@ v1 변환 규칙: `holdUntilDone` → `doneGate`(뜻 그대로) · `humanAnswers
 ## 러너 창이 반영하는 순서 (E3 전까지)
 1. `validate`(경로 = 넣힌 폴더) → 실패면 `rejected/`. v1 이면 `dispose` 로 처분.
 2. `basis.at` 뒤로 원장이 바뀌었으면 후보 줄이 아직 열려 있는지 머리 문장으로 다시 확인(회고 조치는 `retroRef` 의 문서·조치 번호·담당·지문으로).
-3. `plan` 결과대로 등재 — `register` 만 상태표 `backlog` + epics 절 · `wait`(doneGate 미완료)는 대기열에 그대로 · `invalid`·`conflict` 는 사유와 함께 `held/` · `need-recheck` 는 회고 문서를 읽어 `--retro` 로 다시.
+3. `plan` 결과대로 등재 — `register` 만 상태표 `backlog` + epics 절 · `wait`(doneGate 미완료)는 대기열에 그대로 · `invalid`·`conflict` 는 사유와 함께 `held/` · `need-recheck` 는 `feed-scan.mjs --retro-recheck <회고 문서> --id <요청 id> --out <파일>` 출력(현재 기준 커밋 판 문서의 조치 행 + 이미 요청한 조치 = 처리 이력 ∪ `queue/`·`held/`·`done/` 의 다른 retro 요청 · `--id` 의 자기 요청만 뺀다)을 `--retro` 로 주고 다시 — 행이 없어졌거나 담당이 runner 가 아니거나 다른 요청이 이미 낸 조치면 `invalid` · 재검사가 보류(exit 5)면 그 요청은 대기열에 그대로 두고 사유를 보고.
 4. File List 겹침이 새로 생겼으면 그 스토리만 보류.
 5. `answers` → 결정 창구에 「답 받음」 · `humanQuestions` → 결정 창구(같은 지문은 다시 올리지 않음). 사람 답 근거 스토리(`answerRef` · 원장 줄 없음)는 러너 창 손 반영(자동 흡수 대상 아님).
 6. 모든 스토리가 `register`/`already` 면 `done/` · 일부가 `wait` 면 그 요청은 대기열에 남긴다(다음 처리 때 `plan` 이 이미 등재한 것은 `already` 로 건너뛴다) · `doneGate` 대기가 14일을 넘으면 `rejected/` + 보고(PLAN 10절 #8 상한).
