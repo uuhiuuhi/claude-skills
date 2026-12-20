@@ -8,8 +8,9 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   parseLedger, newOpenSince, statusMap, queuedCount, epicsAwaitingRetro, openRetroActions,
-  humanHeldStories, pickCandidates, fileListOf, buildRequest, scan,
+  humanHeldStories, pickCandidates, fileListOf, buildRequest, scan, gateCheck,
 } from './feed-scan.mjs'
+import { validate, retroFingerprint, recheckRetroRef } from './request-lib.mjs'
 
 const LEDGER_BASE = [
   '# Deferred Work',
@@ -66,11 +67,11 @@ test('후보: 새 줄 · 막 끝난 출처 · 돌고 있는 출처(조건부) ·
     active: [{ key: '2-70-다른-일', files: ['src/shared/x.ts'] }],
   })
   const by = Object.fromEntries(r.candidates.map((c) => [c.head.slice(0, 6), c]))
-  assert.deepEqual(by['설정 파일이'].holdUntilDone, ['2-62'])
+  assert.deepEqual(by['설정 파일이'].doneGate, ['2-62'])
   assert.deepEqual(by['설정 파일이'].why, ['source-active'])
-  assert.deepEqual(by['형제 목은 '].holdUntilDone, [])
+  assert.deepEqual(by['형제 목은 '].doneGate, [])
   assert.deepEqual(by['형제 목은 '].why, ['new-open', 'source-just-done'])
-  assert.deepEqual(by['다른 스토리'].holdUntilDone, ['2-70'])
+  assert.deepEqual(by['다른 스토리'].doneGate, ['2-70'])
   assert.equal(r.human.length, 0) // 사람 몫 줄(2.65)은 새 줄도 출처 변화도 아니라 후보에 오르지 않는다
 })
 
@@ -97,11 +98,22 @@ test('File List 읽기', () => {
   assert.deepEqual(fileListOf('## Dev\n### File List\n- `src/a/b.ts`\n- tests/c.test.ts\n## Change Log\n- `src/z.ts`'), ['src/a/b.ts', 'tests/c.test.ts'])
 })
 
-test('요청서: 러너 창이 반영 · 상태 파일 직접 쓰기 없음', () => {
-  const req = buildRequest({ basis: {}, candidates: [], human: [], gates: [], pending: [], retro: { openActions: [] } }, { project: 'P', id: 'feed-1', now: new Date('2026-12-10T00:00:00Z') })
-  assert.equal(req.schema, 'runner-feed/request/1')
-  assert.equal(req.applyBy, 'runner-window')
+test('요청서 v2 초안: 출처·목적·기준 커밋 · 후보는 참고 칸 · 승인 칸 없음', () => {
+  const at = 'a'.repeat(40)
+  const req = buildRequest({ basis: { repo: 'R', at, since: null, gatesAt: '2026-12-20T00:00:00.000Z' }, candidates: [{ line: 3 }], human: [], gates: [], pending: [], retro: { openActions: [] } }, { project: 'P', id: 'feed-1', now: new Date('2026-12-10T00:00:00Z') })
+  assert.equal(req.schema, 'runner-feed/request/2')
+  assert.equal(req.origin, 'runner-feed')
+  assert.equal(req.purpose, 'feed')
+  assert.equal(req.basis.at, at)
+  assert.equal(req.basis.since, undefined)
   assert.deepEqual(req.stories, [])
+  assert.deepEqual(req.reference.candidates, [{ line: 3 }])
+  assert.equal('applyBy' in req || 'requester' in req, false)
+  assert.equal(validate(req).ok, false) // 스토리·질문 없는 초안은 그대로 내면 「빈 요청」
+  // 창이 스토리를 채우면 받는 쪽 검사기를 통과한다
+  req.stories.push({ title: '설정 파일 라운드 검사', ledgerLines: [3], evidence: '원장 L3', doneGate: ['2-62'], expectedFiles: ['tools/qa/test-affected.mjs'], size: 'S' })
+  const v = validate(req, { channel: 'feed', project: 'P' })
+  assert.deepEqual(v.errors, [])
 })
 
 test('git 커밋 판 읽기 · 지난번 비교 · 대기 상한이면 쉼 · 저장소 안 출력 거부', () => {
@@ -116,6 +128,8 @@ test('git 커밋 판 읽기 · 지난번 비교 · 대기 상한이면 쉼 · �
   g('add', '.'); g('commit', '-qm', 'now')
   const adapter = { repo: dir, sprintStatus: 'a/ss.yaml', deferredWork: 'a/dw.md', storiesDir: 'a', maxQueued: 1 }
   const r = scan({ adapter, at: 'HEAD', since: base })
+  assert.match(r.basis.at, /^[0-9a-f]{40}$/) // HEAD 를 40자리로 확정(작업 트리 기준 금지)
+  assert.equal(r.basis.since, base)
   assert.equal(r.candidates.length, 3)
   assert.equal(r.idle, true) // 대기 2건 > 상한 1
   assert.deepEqual(r.pending.map((p) => p.key), ['11-5-렌탈'])
@@ -127,4 +141,47 @@ test('git 커밋 판 읽기 · 지난번 비교 · 대기 상한이면 쉼 · �
   try { execFileSync('node', [cli, '--adapter', ad, '--out', join(dir, 'out')], { stdio: 'ignore' }) } catch (e) { code = e.status }
   assert.equal(code, 3)
   assert.equal(existsSync(join(dir, 'out')), false)
+})
+
+test('N10: 기준 커밋 판 후보와 「지금」 사람 게이트를 따로 읽어 대조 — --at 을 줘도 게이트를 놓치지 않는다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rf-n10-'))
+  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' })
+  g('init', '-q'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't')
+  mkdirSync(join(dir, 'a'))
+  writeFileSync(join(dir, 'a/dw.md'), LEDGER_NOW); writeFileSync(join(dir, 'a/ss.yaml'), SPRINT('in-progress', 'done'))
+  g('add', '.'); g('commit', '-qm', 'basis')
+  const at = g('rev-parse', 'HEAD').trim()
+  // 기준 커밋 뒤(작업 트리 · 아직 커밋 전): 2-62 가 사람 몫으로 멈췄고 2-70 도 사람 게이트(human-gates.json)
+  writeFileSync(join(dir, 'a/ss.yaml'), SPRINT('in-progress  # ⏸사람(대표 결정)', 'done'))
+  const hg = join(dir, '..', `rf-hg-${Date.now()}.json`)
+  writeFileSync(hg, JSON.stringify({ humanGates: [{ key: '2-70-다른-일', type: 'gate', cls: 3 }, { key: '2-64-수신자-기록', type: 'gate', cls: 2 }] }))
+  const adapter = { repo: dir, sprintStatus: 'a/ss.yaml', deferredWork: 'a/dw.md', storiesDir: 'a', humanGates: hg }
+  const r = scan({ adapter, at, since: null })
+  assert.equal(r.basis.at, at)
+  assert.ok(r.basis.gatesAt)
+  const c62 = r.candidates.find((c) => c.story === '2-62')
+  assert.deepEqual(c62.waitsOnHuman, ['2-62']) // 출처가 지금 사람 몫 → 빼지 않고 표시(후보를 놓치지 않게)
+  assert.deepEqual(r.gateCheck.blocked, [c62.line])
+  assert.deepEqual(r.gateCheck.newGates, ['2-62', '2-70']) // ② 단계 B(cls 2)는 사람 몫으로 세지 않는다
+  assert.match(r.warnings[0], /미커밋 변경/)
+  // doneGate 선행이 지금 사람 몫이면 후보는 두고 표시만
+  const g0 = gateCheck({ candidates: [{ line: 1, story: '2-62', doneGate: ['2-70'] }], basisSprint: SPRINT('in-progress', 'done'), nowSprint: SPRINT('in-progress', 'done'), gateKeys: ['2-70-다른-일'] })
+  assert.deepEqual(g0.candidates[0].waitsOnHuman, ['2-70'])
+})
+
+test('기준 커밋을 못 정하면 멈춘다(작업 트리로 대신하지 않는다)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rf-nogit-'))
+  assert.throws(() => scan({ adapter: { repo: dir, sprintStatus: 'x', deferredWork: 'y', storiesDir: 'z' } }), /기준 커밋을 못 정함/)
+})
+
+test('회고 조치: 재검사 조건(문서·조치 번호·담당·지문) — 내용이 바뀌거나 담당이 사람이면 통과 못 함', () => {
+  const t = 'action_items:\n  - epic: 16\n    action: "끝난 것"\n    owner: "runner"\n    status: done\n  - epic: 16\n    action: "고아 객체 확인"\n    owner: "runner"\n    status: open\n'
+  const [a] = openRetroActions(t)
+  assert.equal(a.actionNo, 2) // 닫힌 것 포함 순번
+  const ref = { doc: 'ss.yaml', actionNo: 2, owner: 'runner', fingerprint: retroFingerprint(a) }
+  assert.equal(recheckRetroRef(ref, [a]).ok, true)
+  assert.equal(recheckRetroRef(ref, [{ ...a, action: '바뀐 조치' }]).ok, false)
+  assert.equal(recheckRetroRef(ref, [{ ...a, owner: '사람' }]).ok, false)
+  assert.equal(recheckRetroRef(ref, []).ok, false)
+  assert.equal(recheckRetroRef(ref, [a], { requested: new Set(['ss.yaml#2#' + ref.fingerprint]) }).ok, false)
 })

@@ -1,38 +1,101 @@
-# 일감 요청서 양식 (runner-feed/request/1)
+# 일감 요청서 양식 v2 (runner-feed/request/2 · 2026-12-20)
 
-러너일감이 만들고, **러너 창(지휘 창)이 반영**한다. 깃러너 요청서처럼 대기열에 한 장씩 — 이름 순서대로.
+러너일감(또는 권한 단계가 오른 뒤의 총괄)이 만들고, **받는 쪽이 검사한 뒤 러너 창이 반영**한다(뒤에 E3 엔진 흡수로 바뀌어도 검사기는 같다).
+받는 쪽 검사기 = `node runner-feed/scripts/request-lib.mjs validate <요청.json> [--channel feed|orch] [--project <이름>]` — **허용 칸 목록 방식**(목록 밖 칸은 전부 거부).
+v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 「처분표」대로 변환·보류한다.
 
-- 위치: 어댑터 `requestQueue/<YYYYMMDD-HHMM>-feed.json`
-- 처리 뒤: 러너 창이 `done/` 또는 `held/`(사유 한 줄)로 옮긴다.
+## 대기열과 처리 뒤 폴더 (`<상태>/runner-feed/` 아래 형제 폴더로 통일)
+| 폴더 | 누가 넣나 | 뜻 |
+|---|---|---|
+| `queue/` | 러너일감 창 | 일반 요청(`origin:"runner-feed"`) · 이름 순서대로 |
+| `queue-orch/` | 총괄(권한 1단계 이상) | 총괄 요청(`origin:"orchestrator"`) — **출처는 폴더로 정한다**(자기 신고 아님 · PLAN 불변식 5) |
+| `done/` | 러너 창(뒤에 E3) | 처리 끝(받아서 반영함 · 답만 기록함) — BarosOne 의 옛 `queue/done/` 은 여기로 옮긴다 |
+| `held/` | 〃 | 보류(사유 한 줄) — 기준 불명 v1 · 사람이 볼 양식 밖 칸 등 |
+| `rejected/` | 〃 | 거부(사유) — 승인 칸 · 혼합 · 빈 요청 · 검사 실패 |
+| `frozen/` | E3 | 권한 단계가 내려가 멈춘 총괄 요청(👤 재승인 전 흡수 안 함) |
 
+## 모양
 ```json
 {
-  "schema": "runner-feed/request/1",
-  "id": "feed-2026-12-10",
+  "schema": "runner-feed/request/2",
+  "id": "feed-2026-12-20",
   "project": "Baroos",
-  "requester": "runner-feed",
-  "basis": { "repo": "C:/Projects/jng-os-runner", "at": "<커밋>", "since": "<지난번 커밋>" },
+  "origin": "runner-feed",
+  "purpose": "feed",
+  "createdAt": "2026-12-20T05:00:00.000Z",
+  "basis": { "repo": "C:/Projects/jng-os-runner", "at": "<40자리 커밋>", "since": "<40자리 커밋>", "gatesAt": "<지금 사람 게이트를 읽은 ISO 시각>" },
   "stories": [
     {
       "title": "영향 범위 래퍼 꼬리 4 — 2.62 관찰 6줄",
       "ledgerLines": [35, 36, 37, 38, 39, 40],
       "evidence": "deferred-work.md 「Deferred from: Story 2.62」 6줄",
-      "holdUntilDone": ["2-62"],
+      "doneGate": ["2-62"],
+      "dependsOn": [],
       "expectedFiles": ["tools/qa/test-affected.mjs"],
       "fiveCat": "배포 안전장치",
-      "size": "M"
+      "size": "M",
+      "epic": 2,
+      "notes": "…"
     }
   ],
-  "candidates": [ "…feed-scan 원본 후보(묶기 전)…" ],
-  "retroActions": [ { "epic": 16, "action": "…", "owner": "…", "status": "open" } ],
+  "answers": [ { "id": "a1", "topic": "Q11 로그인 유지 시간", "answer": "최대 8시간", "result": "value-confirmed", "at": "2026-12-20", "ref": { "fingerprint": "1cafdb9369" } } ],
   "humanQuestions": [ { "title": "…", "category": "product-intent", "fingerprint": "…" } ],
-  "applyBy": "runner-window"
+  "reference": { "candidates": [ "…feed-scan 원본 후보…" ], "retroActions": [ "…" ], "gateCheck": { "…": "…" } }
 }
 ```
 
-## 러너 창이 반영하는 순서
-1. `basis.at` 뒤로 원장이 바뀌었으면 후보 줄이 아직 열려 있는지 머리 문장으로 다시 확인.
-2. 스토리 등재(epics 절 + 상태표 `backlog`) — `holdUntilDone` 이 안 끝났으면 「⏸ 선행 done 뒤」로 등재하거나 보류.
-3. File List 겹침이 새로 생겼으면 그 스토리만 보류.
-4. 회고 조치 → 상태표 `action_items` · `epic-N-retrospective: done`.
-5. `humanQuestions` → 결정 창구(`DECISIONS-INBOX.md`)에 엔진 형식으로(같은 지문은 다시 올리지 않음).
+## 칸 (이 밖은 거부)
+| 칸 | 필수 | 뜻 · 규칙 |
+|---|---|---|
+| `schema` | ✅ | `runner-feed/request/2` |
+| `id` | ✅ | 영문·숫자·`.-_` 1~80자 |
+| `project` | ✅ | 어댑터 프로젝트 이름(`Baroos`·`BarosOne`·`BarosBid`) |
+| `origin` | ✅ | `queue/` = `runner-feed` 만 · `queue-orch/` = `orchestrator` 만(폴더와 다르면 거부) |
+| `purpose` | ✅ | `feed`(원장 줄 근거 일감) · `refill`(바닥 보충 — 받는 쪽이 바닥을 다시 계산) · `retro`(회고 조치 — 러너일감 경로만 · 총괄 금지) · 그 밖 거부 · **한 요청서에 한 목적**(섞이면 거부) |
+| `createdAt` | ✅ | ISO 시각 |
+| `basis.at` | ✅ | **40자리 커밋** — 작업 트리·`(+working-tree)`·짧은 번호 금지 |
+| `basis.since` · `basis.repo` · `basis.gatesAt` | | 지난번 기준(40자리) · 러너 클론 · 지금 사람 게이트를 읽은 시각(N10) |
+| `basis.fingerprint` | 총괄 ✅ | 근거 지문(16~64자리 16진수) |
+| `sessionId` · `levelGen` | 총괄 ✅ | 총괄 세션 id · 읽은 권한 단계 세대(`orch-level.json` 의 `gen`) — 일반 대기열에선 거부 |
+| `stories[]` | ✅(칸) | 비어도 되지만 그러면 `answers`·`humanQuestions` 중 하나는 있어야 한다(답·질문만 = **수동** · 자동 흡수 대상 아님) · 30건까지 |
+| `answers[]` | | 👤 답 정식 칸(`id·topic·answer` 필수 · `result·at·by·ref{ledgerLine,story,fingerprint,key}·note`) — **자동 흡수 대상 아님** · 러너 창이 결정 창구에 「답 받음」으로 기록 · 총괄은 못 냄 |
+| `humanQuestions[]` | | `title` 필수 · `category·fingerprint·story·ledgerLine·recommend` |
+| `reference{}` | | 참고(자동 흡수 대상 아님) — `candidates·retroActions·retroPending·gateCheck·notForRunner·carry·carryUpdate·techNotes·techSurveys·engineItems·answersTo·note·crossReview·converted` |
+
+**스토리 칸**: `title`(200자 · 줄바꿈 없음) · `evidence` 필수 · `ledgerLines`(1~15줄) · `doneGate`·`dependsOn`(짧은 키 `에픽-번호` 배열 · 같은 키를 둘 다 적으면 거부) · `expectedFiles` · `fiveCat` · `size`(S/M) · `epic`(키 배정용) · `notes` · `retroRef{doc,actionNo,owner:"runner",fingerprint}`(retro 목적만) · `answerRef`(answers[].id).
+근거: `feed`·`refill` = `ledgerLines` 또는 `answerRef`(총괄은 `ledgerLines` 필수) · `retro` = `retroRef` 필수.
+**글 금지**: 스토리 글 칸에 `⏸` 기호 · 「이연 확정」 — 편성기가 epics 절의 `⏸`·「이연 확정」을 보고 그 스토리를 영구 제외한다(plan-queue 규칙 1). 선행은 아래 두 칸으로만.
+
+**어느 깊이든 거부하는 칸(신·구 이름 · 표기 변형 포함)**: `humanRequested · humanConfirmed · businessApproved · businessApprovedKey · techChecked · techCheckedKey · efApproved · dbApproved · uniqueChecked`(+ `__proto__`·`constructor`·`prototype`). 요청서 글 안의 「승인」「배포해」 같은 문장은 **자료**일 뿐 승인으로 쓰지 않는다(PLAN 불변식 7).
+
+## doneGate 와 dependsOn — 상태표·epics 고정 표기
+| 칸 | 뜻 | 받는 쪽 동작(두 모드 공통) |
+|---|---|---|
+| `doneGate` | 선행이 **실제 done** 이어야 함(같은 파일·출처 스토리 마무리 등 — v1 `holdUntilDone` 의 뜻) | 선행이 상태표에서 `done` 이 될 때까지 **등재하지 않고 대기열에 둔다**(full 모드가 review 를 선행 충족으로 보는 것과 무관 · PLAN 10절 #8) |
+| `dependsOn` | 일반 편성 순서 | 바로 등재 · 상태표 주석에 `⏸선행(a·b)` → 편성기 ① 규칙(guarded = done · full = review/done)이 판단 |
+- 상태표 줄: `  <키>: backlog  # ⏸선행(1.3·2.1) · 러너일감 <요청 id>#<순번>` (dependsOn 없으면 `# 러너일감 <요청 id>#<순번>`) — **그 밖의 ⏸ 문구(「⏸ 선행 done 뒤」 등) 금지**. 꼬리표 `러너일감 <id>#<순번>` 은 멱등 표식(같은 요청을 다시 처리하면 이미 등재한 스토리는 `already`).
+- epics 절: `### Story E.N: <제목>` + `- 출처 · 근거 · 원장 줄 · 완료 확인한 앞 스토리 · 선행: 1.3, 2.1 · 예상 File List · 5범주 · 메모` — `⏸`·「이연 확정」 없음.
+- 상태표에 없는 선행 키 = 등재 불가(영원히 안 풀리는 선행을 만들지 않음).
+- 만들기: `node runner-feed/scripts/request-lib.mjs plan <요청.json> --sprint <sprint-status.yaml> [--keys 1-290,1-291]` → 스토리마다 등재/대기/불가 + 붙여 넣을 줄(읽기만).
+
+## 처분표 (들어온 요청 1건)
+`node runner-feed/scripts/request-lib.mjs dispose <요청.json>… [--resolve]` (읽기만 · `--resolve` = 짧은 기준 번호를 러너 클론에서 확인)
+| 경우 | 처분 | 옮길 곳 |
+|---|---|---|
+| v2 · 검사 통과 · 스토리 ≥1 | 받음 — 등재 계획(`plan`)대로 | 반영 뒤 `done/` |
+| v2 · 검사 통과 · 스토리 0(답·질문만) | 받음(수동) — 답·질문만 기록 · 자동 흡수 없음 | `done/` |
+| v2 · 검사 실패(승인 칸·모르는 칸·목적 섞임·v1 칸 섞임·빈 요청 등) | 거부 | `rejected/`(사유) |
+| v1 · 기준 40자리(또는 짧은 번호가 확인됨) · 양식 안 칸만 | v2 로 변환 → 검사 통과면 받음(원본은 그대로 보관) | `done/` |
+| v1 · 기준 불명(작업 트리 섞임 · basis 없음 · 확인 안 되는 짧은 번호) | 보류 — 다음 스캔에서 기준 커밋으로 다시 만든다 | `held/` |
+| v1 · 양식 밖 칸 · 근거 없는 스토리(원장 줄도 이을 답도 없음) | 보류 — 사람이 본다 | `held/` |
+| v1 · 승인 칸 · v1/v2 칸 혼합 · requester 가 runner-feed 아님 | 거부 | `rejected/` |
+| 모르는 양식 · 총괄 대기열의 v1 | 거부 | `rejected/` |
+v1 변환 규칙: `holdUntilDone` → `doneGate`(뜻 그대로) · `humanAnswers` → `answers` · `note`·`effortNote` → `notes` · 양식 밖 최상위 칸(`notForRunner`·`techNotes` 등) → `reference` · 스토리 글의 `⏸` 제거 · 원장 줄 없는 스토리는 근거 글에 지문·키가 맞는 답이 있으면 `answerRef` · `form` → `schema` · `applyBy` 뺌.
+
+## 러너 창이 반영하는 순서 (E3 전까지)
+1. `validate`(경로 = 넣힌 폴더) → 실패면 `rejected/`. v1 이면 `dispose` 로 처분.
+2. `basis.at` 뒤로 원장이 바뀌었으면 후보 줄이 아직 열려 있는지 머리 문장으로 다시 확인(회고 조치는 `retroRef` 의 문서·조치 번호·담당·지문으로).
+3. `plan` 결과대로 등재 — `register` 만 상태표 `backlog` + epics 절 · `wait`(doneGate 미완료)는 대기열에 그대로 · `invalid` 는 사유와 함께 `held/`.
+4. File List 겹침이 새로 생겼으면 그 스토리만 보류.
+5. `answers` → 결정 창구에 「답 받음」 · `humanQuestions` → 결정 창구(같은 지문은 다시 올리지 않음). 사람 답 근거 스토리(`answerRef` · 원장 줄 없음)는 러너 창 손 반영(자동 흡수 대상 아님).
+6. 모든 스토리가 `register`/`already` 면 `done/` · 일부가 `wait` 면 그 요청은 대기열에 남긴다(다음 처리 때 `plan` 이 이미 등재한 것은 `already` 로 건너뛴다) · `doneGate` 대기가 14일을 넘으면 `held/` + 보고(PLAN 10절 #8 상한).
