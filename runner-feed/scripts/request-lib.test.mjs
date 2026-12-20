@@ -3,10 +3,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  validate, migrateV1, dispose, gateDecision, absorbPlan, renderStatusRow, renderEpicSection, assignKeys,
+  validate, migrateV1, dispose, disposeText, channelOf, recheckRetroRef, retroFingerprint, sprintStatuses, gateDecision, absorbPlan, renderStatusRow, renderEpicSection, assignKeys,
   APPROVAL_FIELDS, SCHEMA_V2, SCHEMA_V1,
 } from './request-lib.mjs'
 import { plan } from '../../batch-24-multiAG/engine/plan-queue.mjs'
@@ -54,7 +56,7 @@ test('거부: 승인·재확인·판정 칸 — 신·구 이름 9개 · 어느 �
 test('거부: purpose 이상 · 목적 섞임(혼합)', () => {
   assert.match(errs(feed({ purpose: 'deploy' })), /purpose 는 feed\/refill\/retro/)
   assert.match(errs(feed({ purpose: undefined })), /purpose/)
-  const ref = { doc: 'r.md', actionNo: 1, owner: 'runner', fingerprint: 'd'.repeat(16) }
+  const ref = { doc: 'r.md', epic: 3, actionNo: 1, owner: 'runner', fingerprint: 'd'.repeat(16) }
   assert.match(errs(feed({ stories: [story({ retroRef: ref })] })), /retroRef 는 retro 목적 요청에만/)
   assert.match(errs(feed({ purpose: 'retro', stories: [story()] })), /retroRef 필수\(목적 섞임\)/)
   assert.deepEqual(validate(feed({ purpose: 'retro', stories: [story({ ledgerLines: [], retroRef: ref })] })).errors, [])
@@ -185,7 +187,7 @@ test('처분: v2 받음 · 수동(답만) · 거부', () => {
 test('등재 표기: dependsOn 만 `⏸선행(…)` · doneGate 는 상태표에 ⏸ 없음 · epics 절엔 ⏸·이연 확정 없음 · 엔진이 같은 뜻으로 읽음', () => {
   const s = story({ dependsOn: ['1-3', '2-1'], doneGate: ['1-2'], notes: '메모' })
   const row = renderStatusRow('1-9-새-일', s, 'feed-x')
-  assert.equal(row, '  1-9-새-일: backlog  # ⏸선행(1.3·2.1) · 러너일감 feed-x#1')
+  assert.match(row, /^  1-9-새-일: backlog  # ⏸선행\(1\.3·2\.1\) · 러너일감 feed-x#1:[0-9a-f]{8}$/)
   const [parsed] = parseSprint(row)
   assert.deepEqual(parsed.gates, { deps: ['1-3', '2-1'], stageB: [], human: [] }) // 사람 몫(③)으로 읽히지 않는다
   const row2 = renderStatusRow('1-9-새-일', story({ doneGate: ['1-2'] }), 'feed-x')
@@ -244,7 +246,7 @@ for (const [modeName, config] of [['full', FULL], ['guarded', GUARDED]]) {
       if (st !== 'done') assert.deepEqual(dg.waitOn, ['1-1'])
       // dependsOn: 언제나 등재 + ⏸선행(1.1) → 편성 여부는 편성기가 모드대로
       assert.equal(dp.action, 'register')
-      assert.match(dp.row, /# ⏸선행\(1\.1\) · 러너일감 feed-t#2$/)
+      assert.match(dp.row, /# ⏸선행\(1\.1\) · 러너일감 feed-t#2:[0-9a-f]{8}$/)
       const regs = p.stories.filter((s) => s.action === 'register')
       const r = runPlan([...base, ...regs.map((s) => s.row)], regs.map((s) => s.section).join('\n'), config)
       assert.equal(r.picked(dp.key), expectDep[st], `${modeName}/${st} dependsOn 편성`)
@@ -279,4 +281,126 @@ test('멱등: 일부만 대기로 남은 요청을 다시 처리해도 이미 �
   assert.notEqual(p2.stories[1].key, p1.stories[0].key)
   // 다른 요청의 같은 순번·비슷한 id 는 가리지 않는다
   assert.equal(absorbPlan(feed({ id: 'feed', stories: [story({ epic: 1 })] }), s2).stories[0].action, 'register')
+})
+
+// ── sol 6.2 지적 반영 시험 ──
+test('sol H1: 검사 경로 = 파일이 든 폴더 — queue-orch/ 는 총괄 검사 · 옵션이 폴더와 다르면 거부(CLI)', () => {
+  assert.deepEqual(channelOf('/s/runner-feed/queue-orch/a.json'), { channel: 'orch' })
+  assert.deepEqual(channelOf('/s/runner-feed/queue/a.json'), { channel: 'feed' })
+  assert.match(channelOf('/s/runner-feed/queue-orch/a.json', 'feed').error, /폴더/)
+  assert.deepEqual(channelOf('/tmp/draft/a.json'), { channel: 'feed' })
+  const root = mkdtempSync(join(tmpdir(), 'rl-cli-'))
+  const qo = join(root, 'queue-orch'); mkdirSync(qo)
+  const cli = fileURLToPath(new URL('./request-lib.mjs', import.meta.url))
+  const run = (...a) => { try { execFileSync('node', [cli, ...a], { encoding: 'utf8' }); return 0 } catch (e) { return e.status } }
+  writeFileSync(join(qo, 'feed.json'), JSON.stringify(feed())) // 일반 요청이 총괄 폴더에 — --channel 없이도 총괄 규칙으로 거부
+  writeFileSync(join(qo, 'orch.json'), JSON.stringify(orch()))
+  assert.equal(run('validate', join(qo, 'feed.json')), 1)
+  assert.equal(run('validate', join(qo, 'orch.json')), 0)
+  assert.equal(run('validate', join(qo, 'orch.json'), '--channel', 'feed'), 1)
+})
+
+test('sol H2: v1 holdUntilDone 이 배열이 아니거나 키 모양이 다르면 보류(완료 조건을 잃지 않음)', () => {
+  const s0 = V1().stories[0]
+  assert.equal(migrateV1(V1({ stories: [{ ...s0, holdUntilDone: '21-1' }] }), { fileTime: '2026-12-19T00:00:00.000Z' }).status, 'hold')
+  assert.equal(migrateV1(V1({ stories: [{ ...s0, holdUntilDone: ['21.1'] }] }), { fileTime: '2026-12-19T00:00:00.000Z' }).status, 'hold')
+  assert.equal(migrateV1(V1({ stories: ['문자열'] }), { fileTime: '2026-12-19T00:00:00.000Z' }).status, 'hold')
+})
+
+test('sol H3: doneGate 는 상태가 정확히 done 일 때만 — done-pending · 짧은 키 중복(review+done) 은 대기', () => {
+  assert.deepEqual(sprintStatuses('development_status:\n  1-1-a: done-pending\n  1-1-b: done  # x\n').get('1-1'), ['done-pending', 'done'])
+  assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: done-pending\n').action, 'wait')
+  assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: review\n  1-1-b: done\n').action, 'wait')
+  assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: done  # 끝\n').action, 'register')
+})
+
+test('sol H4: 등재 글로 들어가는 값 — retroRef.doc 의 ⏸ · 근거 줄바꿈 거부 · 검사를 우회해도 등재 글 확인이 막음', () => {
+  const ref = { doc: '⏸ r.md', epic: 1, actionNo: 1, owner: 'runner', fingerprint: 'd'.repeat(16) }
+  assert.match(errs(feed({ purpose: 'retro', stories: [story({ ledgerLines: [], retroRef: ref })] })), /retroRef: doc/)
+  assert.match(errs(feed({ stories: [story({ evidence: '한 줄\n### Story 9.9: 가짜' })] })), /evidence: 줄바꿈/)
+  // validate 를 건너뛰고 바로 absorbPlan 에 넣어도 한 줄로 만들고 마지막 모양 확인을 거친다
+  const p = absorbPlan(feed({ stories: [story({ epic: 1, evidence: 'a\n### Story 9.9: 가짜\n## Epic 9', fiveCat: '⏸ 이연 확정' })] }), 'development_status:\n  1-1-a: done\n')
+  assert.equal(p.stories[0].action, 'register')
+  assert.equal(p.stories[0].section.split('\n').filter((l) => /^#/.test(l)).length, 1)
+  assert.doesNotMatch(p.stories[0].section, /⏸|이연\s*확정/)
+})
+
+test('sol H5: 지정 키 — 이미 쓰인 번호 · 모양 다름 거부 · 자동 배정은 지정 키 번호를 피한다', () => {
+  const sprint = 'development_status:\n  1-1-a: done\n'
+  assert.deepEqual(assignKeys([{ title: 'a', epic: 1 }, { title: 'b', epic: 1 }], sprint, ['1-2-지정', null]), ['1-2-지정', '1-3-b'])
+  assert.match(assignKeys([{ title: 'a', epic: 1 }], sprint, ['1-1-다른'])[0].error, /이미 쓰였다/)
+  assert.match(assignKeys([{ title: 'a', epic: 1 }], sprint, ['1.2'])[0].error, /모양/)
+  const p = absorbPlan(feed({ stories: [story({ epic: 1 })] }), sprint, { keys: ['1-1-겹침'] })
+  assert.equal(p.stories[0].action, 'invalid')
+})
+
+test('sol H6: 같은 요청 id·순번인데 내용이 다르면 already 가 아니라 conflict', () => {
+  const sprint0 = 'development_status:\n  1-1-a: done\n'
+  const a = feed({ id: 'feed-same', stories: [story({ epic: 1, title: '첫 내용' })] })
+  const row = absorbPlan(a, sprint0).stories[0].row
+  const b = feed({ id: 'feed-same', stories: [story({ epic: 1, title: '다른 내용' })] })
+  const p = absorbPlan(b, sprint0 + row + '\n')
+  assert.equal(p.stories[0].action, 'conflict')
+  assert.equal(absorbPlan(a, sprint0 + row + '\n').stories[0].action, 'already')
+})
+
+test('sol M1: 전각 이름 · escape 이름 · 중복 칸(앞 값이 검사를 피함) 거부', () => {
+  assert.match(errs(feed({ 'ｂｕｓｉｎｅｓｓＡｐｐｒｏｖｅｄ': true })), /승인·판정 칸 금지/)
+  const good = JSON.stringify(feed())
+  assert.equal(disposeText(good).disposition, 'accept')
+  assert.equal(disposeText(good.replace('"stories"', '"\\u0062usinessApproved":true,"stories"')).disposition, 'reject')
+  const dup = good.replace('"stories":[{', '"stories":[{"title":"⏸ 숨김","businessApproved":1},{').replace('"origin":"runner-feed"', '"origin":"orchestrator","origin":"runner-feed"')
+  const d = disposeText(dup)
+  assert.equal(d.disposition, 'reject')
+  assert.match(d.reasons.join(), /중복\(원문\): origin|승인·판정 칸 금지\(원문\)/)
+  assert.match(disposeText(good.replace('"purpose":"feed"', '"purpose":"retro","purpose":"feed"')).reasons.join(), /중복\(원문\): purpose/)
+})
+
+test('sol M2·M3: id·basis.at 은 글자 타입 · v1 40자리는 확인 수단이 있으면 실제 존재 확인 · schema/form 충돌 = 모르는 양식', () => {
+  assert.match(errs(feed({ id: ['feed-1'] })), /id 는/)
+  assert.match(errs(feed({ basis: { at: [SHA] } })), /basis\.at 은 40자리/)
+  assert.equal(migrateV1(V1(), { fileTime: '2026-12-19T00:00:00.000Z', resolveCommit: () => null }).status, 'hold')
+  assert.equal(migrateV1(V1(), { fileTime: '2026-12-19T00:00:00.000Z', resolveCommit: (r, s) => s }).status, 'converted')
+  assert.equal(dispose({ ...V1(), schema: 'other/1', form: SCHEMA_V1 }).disposition, 'reject')
+  assert.equal(dispose({ ...V1(), form: 'runner-feed/request/2' }).disposition, 'reject')
+})
+
+test('sol M6: 회고 재검사 — 에픽+조치 번호로 식별 · 다른 문서 거부 · 재검사 자료 없으면 등재 안 함', () => {
+  const acts = [{ epic: 1, actionNo: 1, action: '가', owner: 'runner' }, { epic: 2, actionNo: 1, action: '나', owner: 'runner' }]
+  const ref = { doc: 'e2-retro.md', epic: 2, actionNo: 1, owner: 'runner', fingerprint: retroFingerprint(acts[1]) }
+  assert.equal(recheckRetroRef(ref, acts).ok, true) // 두 번째 에픽의 1번도 찾는다
+  assert.equal(recheckRetroRef(ref, acts, { doc: 'other.md' }).ok, false)
+  const req = feed({ purpose: 'retro', stories: [story({ epic: 1, ledgerLines: [], retroRef: ref })] })
+  assert.deepEqual(validate(req).errors, [])
+  const sprint = 'development_status:\n  1-1-a: done\n'
+  assert.equal(absorbPlan(req, sprint).stories[0].action, 'need-recheck')
+  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts } }).stories[0].action, 'register')
+  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts, requested: new Set([`e2-retro.md#2#1#${ref.fingerprint}`]) } }).stories[0].action, 'invalid')
+})
+
+test('sol L1: 선행 키는 엔진 두 파서가 함께 읽는 1~3자리만', () => {
+  assert.match(errs(feed({ stories: [story({ dependsOn: ['1-1234'] })] })), /dependsOn: 짧은 스토리 키/)
+  assert.deepEqual(validate(feed({ stories: [story({ dependsOn: ['123-999'] })] })).errors, [])
+})
+
+test('실제 대기열 4건과 같은 모양(sol M9 · 12-20 읽기만으로 확인한 칸 모양 재현)', () => {
+  const ft = { fileTime: '2026-12-20T02:28:00.000Z' }
+  // ① Baroos 20261218-1330 — 기준에 작업 트리가 섞임(`<40자리> (+working-tree)`) · 양식 밖 칸 notForRunner·carry·retroPending·crossReview
+  const baroos = { schema: SCHEMA_V1, id: 'feed-2026-12-18', project: 'Baroos', createdAt: '2026-12-18T04:13:07.771Z', requester: 'runner-feed', basis: { repo: 'C:/Projects/jng-os-runner', at: `${SHA} (+working-tree)`, since: SHA }, stories: [{ title: 't', ledgerLines: [11207], evidence: 'e', holdUntilDone: ['1-263'], expectedFiles: ['a.ts'], fiveCat: null, size: 'S', notes: 'n' }], candidates: [], notForRunner: [{ what: 'x' }], carry: [], retroActions: [], retroPending: { epics: [1] }, humanQuestions: [{ title: 'q', category: 'data-deletion', ledgerLine: 11211, fingerprint: 'f', recommend: 'ⓐ' }], applyBy: 'runner-window', crossReview: { model: 'sol 6.2' } }
+  assert.equal(dispose(baroos, ft).disposition, 'hold')
+  // ② BarosOne 20261219-answers — 짧은 기준 번호 · createdAt 없음 · humanAnswers(line/story) · techSurveys·engineItems·carryUpdate · 스토리 note 에 ⏸
+  const one1 = { ...V1({ basis: { repo: 'C:/Projects/baros-runner', at: 'b73b32d9', since: 'b73b32d9', answersTo: 'x' } }), techSurveys: [{ line: 479 }], engineItems: [{ line: 403 }], carryUpdate: 'c' }
+  delete one1.techNotes
+  assert.equal(dispose(one1, ft).disposition, 'hold') // 확인 수단 없이는 짧은 번호 = 기준 불명
+  assert.equal(dispose(one1, { ...ft, resolveCommit: (r, s) => (s === 'b73b32d9' ? SHA : null) }).disposition, 'accept')
+  // ③ BarosOne 20261220-1128 — 원장 줄 없는 스토리가 답 지문(f6913e35f8)에 이어짐 · techNotes
+  const one2 = V1({ basis: { repo: 'C:/Projects/baros-runner', at: '274e2da1', since: 'b73b32d9' }, stories: [V1().stories[1]] })
+  const d2 = dispose(one2, { ...ft, resolveCommit: () => SHA })
+  assert.equal(d2.disposition, 'accept')
+  assert.equal(d2.request.stories[0].answerRef, 'a2')
+  // ④ BarosBid 20261220-1110 — schema 대신 form · basis·requester 없음 · stories [] · humanAnswers(topic/by/on/left)
+  const bid = { form: SCHEMA_V1, id: 'feed-2026-12-20-answers', createdAt: '2026-12-20T11:10+09:00', project: 'barosbid', applyBy: 'runner-window', stories: [], note: 'n', humanAnswers: [{ topic: '①', answer: '승인', by: '박장훈', on: '2026-12-20', left: 'l' }] }
+  const d4 = dispose(bid, ft)
+  assert.equal(d4.disposition, 'hold')
+  assert.match(d4.reasons.join(), /basis 칸 없음/)
 })

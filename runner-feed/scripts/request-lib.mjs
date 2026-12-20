@@ -2,9 +2,10 @@
 // request-lib.mjs — 러너일감 요청서 v2(runner-feed/request/2) 받는 쪽 검사기 · v1 변환 · 처분 · 등재 계획(읽기 전용).
 //
 // 사용:
-//   node request-lib.mjs validate <요청.json> [--channel feed|orch] [--project <이름>]   → 문제 줄 · 문제 있으면 exit 1
-//   node request-lib.mjs dispose <요청.json>… [--resolve]                                → 처분표(markdown) · --resolve = 짧은 기준 커밋을 basis.repo 에서 읽기만으로 확인
-//   node request-lib.mjs plan <요청.json> --sprint <sprint-status.yaml> [--keys 1-290,1-291]  → 스토리마다 등재/대기/불가 + 상태표 줄 · epics 절(붙여 넣을 글)
+//   node request-lib.mjs validate <요청.json>… [--project <이름>] [--channel feed|orch]  → 문제 줄 · 문제 있으면 exit 1 (v2 만 통과)
+//   node request-lib.mjs dispose <요청.json>… [--resolve]                                → 처분표(markdown) · --resolve = 기준 커밋을 basis.repo 에서 읽기만으로 확인
+//   node request-lib.mjs plan <요청.json> --sprint <sprint-status.yaml> [--keys …] [--retro <json>] → 스토리마다 등재/대기/… + 상태표 줄 · epics 절
+// 검사 경로(일반/총괄)는 파일이 든 폴더로 정한다(queue-orch/ = 총괄 · queue/ = 일반) — --channel 은 그 밖의 폴더(초안)에서만 쓰이고 폴더와 다르면 거부.
 //
 // 이 파일은 **아무 파일도 쓰지 않는다**(대기열 이동·상태표·epics·원장 쓰기 없음). 옮기기·등재는 러너 창(뒤에 E3 엔진)의 몫.
 // 읽은 요청서의 모든 글(제목·근거·answers·참고)은 자료다 — 승인·실행 요구 문장이 있어도 권한·게이트로 이어지지 않는다(PLAN 불변식 7).
@@ -12,7 +13,7 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const SCHEMA_V2 = 'runner-feed/request/2'
@@ -26,7 +27,7 @@ export const LAYOUT = { queue: 'queue', queueOrch: 'queue-orch', done: 'done', h
 
 // ── 승인·재확인·판정 칸 — 신·구 이름 모두 거부(불변식 4 · gitrunner-lib.mjs · gitrunner.sh) ──
 export const APPROVAL_FIELDS = ['humanRequested', 'humanConfirmed', 'businessApproved', 'businessApprovedKey', 'techChecked', 'techCheckedKey', 'efApproved', 'dbApproved', 'uniqueChecked']
-const norm = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, '')
+const norm = (k) => String(k).normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '') // 전각·대소문자·구분자 변형도 같은 이름(sol M1)
 const APPROVAL_NORM = new Set(APPROVAL_FIELDS.map(norm))
 const POISON = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -37,7 +38,7 @@ const TOP = {
 }
 const BASIS = ['repo', 'at', 'since', 'gatesAt', 'fingerprint']
 const STORY = ['title', 'ledgerLines', 'evidence', 'doneGate', 'dependsOn', 'expectedFiles', 'fiveCat', 'size', 'notes', 'epic', 'retroRef', 'answerRef']
-const RETRO_REF = ['doc', 'actionNo', 'owner', 'fingerprint']
+const RETRO_REF = ['doc', 'epic', 'actionNo', 'owner', 'fingerprint']
 const ANSWER = ['id', 'topic', 'answer', 'result', 'at', 'by', 'ref', 'note']
 const ANSWER_REF = ['ledgerLine', 'story', 'fingerprint', 'key']
 const QUESTION = ['title', 'category', 'fingerprint', 'story', 'ledgerLine', 'recommend']
@@ -49,7 +50,7 @@ const V2_ONLY = new Set(['origin', 'purpose', 'doneGate', 'dependsOn', 'answers'
 
 const SHA40 = /^[0-9a-f]{40}$/
 const SHORT_HEX = /^[0-9a-f]{7,39}$/
-const SHORT_KEY = /^\d+-\d+$/ // 짧은 스토리 키(에픽-번호)
+const SHORT_KEY = /^\d{1,3}-\d{1,3}$/ // 짧은 스토리 키(에픽-번호) — 엔진 parseGateMarks·parseDependsOn 둘 다 읽는 1~3자리만(sol L1)
 const ID_RE = /^[A-Za-z0-9._-]{1,80}$/
 const MAX_BYTES = 512 * 1024
 const MAX_STR = 4000
@@ -61,14 +62,52 @@ const isIso = (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) && N
 export const fingerprint = (s) => createHash('sha256').update(String(s)).digest('hex').slice(0, 16)
 
 /** 어느 깊이든 승인 칸 이름·위험 이름이 있으면 그 경로들. */
-export function forbiddenKeys(v, path = '$', out = []) {
-  if (Array.isArray(v)) v.forEach((x, i) => forbiddenKeys(x, `${path}[${i}]`, out))
+export function forbiddenKeys(v, path = '$', out = [], depth = 0) {
+  if (depth > 40) { out.push(`${path} (너무 깊다 — 40단 초과)`); return out }
+  if (Array.isArray(v)) v.forEach((x, i) => forbiddenKeys(x, `${path}[${i}]`, out, depth + 1))
   else if (isObj(v)) for (const k of Object.keys(v)) {
     if (APPROVAL_NORM.has(norm(k))) out.push(`${path}.${k}`)
     else if (POISON.has(k)) out.push(`${path}.${k}`)
-    forbiddenKeys(v[k], `${path}.${k}`, out)
+    forbiddenKeys(v[k], `${path}.${k}`, out, depth + 1)
   }
   return out
+}
+
+/** 원문 글자에서 칸 이름을 모두 훑는다 — JSON.parse 가 덮어쓴 **중복 칸**·escape 로 적은 이름도 잡는다(sol M1). */
+export function rawForbiddenKeys(text) {
+  const out = []
+  for (const m of String(text ?? '').matchAll(/"((?:[^"\\]|\\.){1,200})"\s*:/g)) {
+    let k
+    try { k = JSON.parse(`"${m[1]}"`) } catch { continue }
+    if (APPROVAL_NORM.has(norm(k)) || POISON.has(k)) out.push(k)
+  }
+  return [...new Set(out)]
+}
+/** 칸 이름 중복(같은 객체 안) — JSON.parse 는 뒤 값만 남겨 앞 값을 아무도 검사하지 않는다. 원문을 훑어 찾는다. */
+export function duplicateKeys(text) {
+  const dups = new Set()
+  const stack = []
+  const s = String(text ?? '')
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (c === '"') {
+      let j = i + 1
+      while (j < s.length && s[j] !== '"') j += s[j] === '\\' ? 2 : 1
+      const top = stack[stack.length - 1]
+      if (top && top.type === '{' && top.expectKey) {
+        let name
+        try { name = JSON.parse(s.slice(i, j + 1)) } catch { name = s.slice(i + 1, j) }
+        if (top.keys.has(name)) dups.add(name)
+        top.keys.add(name)
+        top.expectKey = false
+      }
+      i = j
+    } else if (c === '{') stack.push({ type: '{', keys: new Set(), expectKey: true })
+    else if (c === '[') stack.push({ type: '[' })
+    else if (c === '}' || c === ']') stack.pop()
+    else if (c === ',' && stack[stack.length - 1]?.type === '{') stack[stack.length - 1].expectKey = true
+  }
+  return [...dups]
 }
 
 /** 상태표·epics 에 들어갈 글에 쓰면 안 되는 문구 — 편성기가 「⏸」·「이연 확정」 이 든 epics 절을 통째로 뺀다(plan-queue 규칙 1). */
@@ -98,7 +137,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   const v1Mixed = Object.keys(req).filter((k) => V1_ONLY.has(k))
   if (v1Mixed.length) bad.push(`v1 칸 섞임(혼합): ${v1Mixed.join(', ')} — v1 은 변환해서 다시 낸다`)
   unknownKeys(req, [...TOP.common, ...(channel === 'orch' ? TOP.orch : [])], '요청서', bad)
-  if (!ID_RE.test(String(req.id ?? ''))) bad.push('id 는 영문·숫자·.-_ 1~80자')
+  if (typeof req.id !== 'string' || !ID_RE.test(req.id)) bad.push('id 는 영문·숫자·.-_ 1~80자(글자)')
   if (!isStr(req.project, 40)) bad.push('project 필수')
   else if (project && req.project !== project) bad.push(`project 불일치: ${req.project} ≠ ${project}`)
   if (!isIso(req.createdAt)) bad.push('createdAt 은 ISO 시각')
@@ -107,7 +146,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   // 출처 = 폴더(불변식 5) — 자기 신고(origin)는 폴더와 맞을 때만 받는다
   if (channel === 'orch') {
     if (req.origin !== 'orchestrator') bad.push('총괄 대기열 요청은 origin:"orchestrator" 필수')
-    if (!/^[A-Za-z0-9_-]{6,100}$/.test(String(req.sessionId ?? ''))) bad.push('총괄 요청은 sessionId(세션 id) 필수')
+    if (typeof req.sessionId !== 'string' || !/^[A-Za-z0-9_-]{6,100}$/.test(req.sessionId)) bad.push('총괄 요청은 sessionId(세션 id) 필수')
     if (!Number.isInteger(req.levelGen) || req.levelGen < 0) bad.push('총괄 요청은 levelGen(읽은 권한 단계 세대 · 0 이상 정수) 필수')
     if (req.purpose === 'retro') bad.push('총괄은 retro 목적 요청을 낼 수 없다(회고 조치는 러너일감 경로만)')
     if (req.answers !== undefined) bad.push('총괄은 answers(사람 답)를 낼 수 없다 — 사람 답은 러너일감 창만')
@@ -118,11 +157,11 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   if (!isObj(b)) bad.push('basis 필수(객체)')
   else {
     unknownKeys(b, BASIS, 'basis', bad)
-    if (!SHA40.test(String(b.at ?? ''))) bad.push('basis.at 은 40자리 커밋 번호(작업 트리·짧은 번호 금지)')
-    if (b.since != null && !SHA40.test(String(b.since))) bad.push('basis.since 는 40자리 커밋 번호 또는 null')
+    if (typeof b.at !== 'string' || !SHA40.test(b.at)) bad.push('basis.at 은 40자리 커밋 번호(작업 트리·짧은 번호 금지)')
+    if (b.since != null && (typeof b.since !== 'string' || !SHA40.test(b.since))) bad.push('basis.since 는 40자리 커밋 번호 또는 null')
     if (b.repo != null && !isStr(b.repo, 300)) bad.push('basis.repo 는 경로 글자')
     if (b.gatesAt != null && !isIso(b.gatesAt)) bad.push('basis.gatesAt 은 ISO 시각(현재 사람 게이트를 읽은 때)')
-    if (b.fingerprint != null && !/^[0-9a-f]{16,64}$/.test(String(b.fingerprint))) bad.push('basis.fingerprint 는 16~64자리 소문자 16진수')
+    if (b.fingerprint != null && (typeof b.fingerprint !== 'string' || !/^[0-9a-f]{16,64}$/.test(b.fingerprint))) bad.push('basis.fingerprint 는 16~64자리 소문자 16진수')
     if (channel === 'orch' && b.fingerprint == null) bad.push('총괄 요청은 basis.fingerprint(근거 지문) 필수')
   }
 
@@ -134,7 +173,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
       const w = `answers[${i}]`
       if (!isObj(a)) { bad.push(`${w}: 객체여야 한다`); return }
       unknownKeys(a, ANSWER, w, bad)
-      if (!ID_RE.test(String(a.id ?? ''))) bad.push(`${w}: id 필수`)
+      if (typeof a.id !== 'string' || !ID_RE.test(a.id)) bad.push(`${w}: id 필수(글자)`)
       else if (answerIds.has(a.id)) bad.push(`${w}: id 중복 ${a.id}`)
       else answerIds.add(a.id)
       if (!isStr(a.topic, 500)) bad.push(`${w}: topic 필수`)
@@ -167,7 +206,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
       if (v1s.length) bad.push(`${w}: v1 칸 섞임(혼합): ${v1s.join(', ')}`)
       if (!isStr(s.title, 200)) bad.push(`${w}: title 필수(200자 이하)`)
       if (!isStr(s.evidence)) bad.push(`${w}: evidence(근거) 필수`)
-      for (const k of ['title', 'evidence', 'fiveCat', 'notes']) for (const why of badText(s[k], k !== 'title')) bad.push(`${w}.${k}: ${why}`)
+      for (const k of ['title', 'evidence', 'fiveCat', 'notes']) for (const why of badText(s[k])) bad.push(`${w}.${k}: ${why}`) // epics 절에 한 줄로 들어간다 — 줄바꿈이면 새 절로 읽힐 수 있다(sol H4)
       if (s.expectedFiles !== undefined && (!Array.isArray(s.expectedFiles) || s.expectedFiles.some((f) => !isStr(f, 300) || badText(f).length))) bad.push(`${w}: expectedFiles 는 경로 글자 배열(줄바꿈·⏸ 없음)`)
       if (s.fiveCat != null && !isStr(s.fiveCat, 300)) bad.push(`${w}: fiveCat 은 글자 또는 null`)
       if (s.size != null && !['S', 'M'].includes(s.size)) bad.push(`${w}: size 는 S 또는 M`)
@@ -187,13 +226,14 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
         if (!isObj(r)) bad.push(`${w}: retroRef 는 객체`)
         else {
           unknownKeys(r, RETRO_REF, `${w}.retroRef`, bad)
-          if (!isStr(r.doc, 300)) bad.push(`${w}.retroRef: doc(회고 문서 경로) 필수`)
+          if (!isStr(r.doc, 300) || badText(r.doc).length) bad.push(`${w}.retroRef: doc(회고 문서 경로 · 한 줄 · ⏸ 없음) 필수`)
+          if (!Number.isInteger(r.epic) || r.epic < 1) bad.push(`${w}.retroRef: epic(에픽 번호) 필수`)
           if (!Number.isInteger(r.actionNo) || r.actionNo < 1) bad.push(`${w}.retroRef: actionNo(조치 번호) 필수`)
           if (r.owner !== 'runner') bad.push(`${w}.retroRef: owner 는 runner 만(사람 담당 조치는 humanQuestions 로)`)
-          if (!/^[0-9a-f]{16}$/.test(String(r.fingerprint ?? ''))) bad.push(`${w}.retroRef: fingerprint(16자리) 필수`)
+          if (typeof r.fingerprint !== 'string' || !/^[0-9a-f]{16}$/.test(r.fingerprint)) bad.push(`${w}.retroRef: fingerprint(16자리) 필수`)
         }
       }
-      if (s.answerRef !== undefined && !answerIds.has(s.answerRef)) bad.push(`${w}: answerRef 가 answers[].id 에 없다`)
+      if (s.answerRef !== undefined && (typeof s.answerRef !== 'string' || !answerIds.has(s.answerRef))) bad.push(`${w}: answerRef 가 answers[].id 에 없다`)
       if (req.purpose === 'retro') {
         if (s.retroRef === undefined) bad.push(`${w}: retro 목적 스토리는 retroRef 필수(목적 섞임)`)
         if (s.answerRef !== undefined) bad.push(`${w}: retro 목적 스토리에 answerRef 금지(목적 섞임)`)
@@ -224,7 +264,8 @@ const cleanText = (s, notes) => {
   if (/이연\s*확정/.test(t)) { t = t.replace(/이연\s*확정/g, '이연(확정)'); notes.add('「이연 확정」 → 「이연(확정)」') }
   return t
 }
-const isV1Shape = (r) => r?.schema === SCHEMA_V1 || r?.form === SCHEMA_V1
+// form 은 schema 가 없을 때만 v1 별칭(둘이 다르면 v1 아님 → 모르는 양식 · sol M3)
+const isV1Shape = (r) => r?.schema === SCHEMA_V1 ? (r.form === undefined || r.form === SCHEMA_V1) : (r?.schema === undefined && r?.form === SCHEMA_V1)
 
 /**
  * v1 요청서를 v2 로 옮긴다(원본은 건드리지 않음 · 새 객체).
@@ -250,8 +291,12 @@ export function migrateV1(v1, { resolveCommit = null, fileTime = null } = {}) {
   // 기준 커밋
   const b = isObj(v1.basis) ? v1.basis : null
   const fix = (sha, what) => {
-    const s = String(sha ?? '').trim()
-    if (SHA40.test(s)) return s
+    if (typeof sha !== 'string') return null
+    const s = sha.trim()
+    if (SHA40.test(s)) {
+      if (!resolveCommit || !b?.repo) return s // 확인 수단이 없으면 모양만(처분표에 --resolve 권장)
+      return resolveCommit(b.repo, s) === s ? s : null // 러너 클론에 실제로 있는 커밋만(sol M2)
+    }
     if (SHORT_HEX.test(s) && resolveCommit && b?.repo) {
       const full = resolveCommit(b.repo, s)
       if (full && SHA40.test(full)) { notes.add(`${what} 짧은 번호 ${s} → ${full.slice(0, 12)}… (러너 클론에서 읽기만으로 확인)`); return full }
@@ -294,10 +339,14 @@ export function migrateV1(v1, { resolveCommit = null, fileTime = null } = {}) {
   // 스토리
   const stories = []
   for (const [i, s] of (Array.isArray(v1.stories) ? v1.stories : []).entries()) {
+    if (!isObj(s)) { reasons.push(`stories[${i}] 가 객체가 아니다`); continue }
     const extra = Object.keys(s).filter((k) => !V1_STORY_KNOWN.has(k))
     if (extra.length) { reasons.push(`stories[${i}] 양식 밖 칸 — 사람이 볼 것: ${extra.join(', ')}`); continue }
     const out = { title: cleanText(s.title, notes), ledgerLines: Array.isArray(s.ledgerLines) ? s.ledgerLines : [], evidence: cleanText(s.evidence, notes) }
-    const hold = (Array.isArray(s.holdUntilDone) ? s.holdUntilDone : []).map(String)
+    if (s.holdUntilDone !== undefined && (!Array.isArray(s.holdUntilDone) || s.holdUntilDone.some((k) => typeof k !== 'string' || !SHORT_KEY.test(k)))) {
+      reasons.push(`stories[${i}] holdUntilDone 이 짧은 키 배열이 아니다 — 완료 조건을 잃지 않게 보류(sol H2)`); continue
+    }
+    const hold = s.holdUntilDone ?? []
     if (hold.length) { out.doneGate = hold; notes.add('holdUntilDone → doneGate(v1 뜻 「선행 done 뒤」 그대로 — 실제 done 까지 등재 안 함)') }
     if (Array.isArray(s.expectedFiles)) out.expectedFiles = s.expectedFiles.map((f) => cleanText(f, notes))
     if (s.fiveCat !== undefined) out.fiveCat = s.fiveCat == null ? null : cleanText(s.fiveCat, notes)
@@ -363,21 +412,39 @@ export function dispose(req, { channel = 'feed', resolveCommit = null, fileTime 
   return { disposition: 'reject', reasons: [`모르는 양식(schema=${req.schema ?? '없음'})`] }
 }
 
+/** 원문 글자로 처분 — 원문 훑기(중복 칸 · escape 로 적은 승인 칸)까지 본다. CLI·러너 창은 이것을 쓴다. */
+export function disposeText(text, opts = {}) {
+  const raw = String(text ?? '').replace(/^\uFEFF/, '')
+  let req
+  try { req = JSON.parse(raw) } catch (e) { return { disposition: 'reject', reasons: [`JSON 아님: ${e.message}`] } }
+  const forb = rawForbiddenKeys(raw)
+  const dups = duplicateKeys(raw)
+  const pre = [...forb.map((k) => `승인·판정 칸 금지(원문): ${k}`), ...dups.map((k) => `같은 칸 이름 중복(원문): ${k} — 앞 값이 검사를 피한다`)]
+  if (pre.length) return { disposition: 'reject', reasons: pre }
+  return dispose(req, opts)
+}
+
 // ── 받는 쪽 등재 계획(doneGate · dependsOn) ────────────────────────────────────
 const shortOf = (key) => String(key ?? '').split('-').slice(0, 2).join('-')
-/** 상태표에서 짧은 키 → 상태(엔진 parseSprint 와 같은 줄 모양 · 같은 키가 두 번이면 뒤 줄). */
+/**
+ * 상태표 → 짧은 키마다 상태 목록. 상태 글자는 **정확히** 본다(`done-pending` 은 done 아님 · sol H3).
+ * 같은 짧은 키에 줄이 여럿이면(슬러그만 다른 중복) 모두 모아 둔다 — 하나라도 done 이 아니면 done 아님.
+ */
 export function sprintStatuses(sprintText) {
   const m = new Map()
   for (const line of String(sprintText ?? '').split('\n')) {
-    const r = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b/.exec(line)
-    if (r) m.set(shortOf(r[1]), r[2])
+    const r = /^ {2}(\d+-\d+[^:\s]*):[ \t]*([^\s#]*)/.exec(line)
+    if (!r) continue
+    const k = shortOf(r[1])
+    m.set(k, [...(m.get(k) ?? []), r[2]])
   }
   return m
 }
+const isDone = (sts) => !!sts?.length && sts.every((s) => s === 'done')
 
 /**
  * 스토리 1건의 등재 판정(두 모드 공통 — 편성기를 바꾸지 않는다 · PLAN 10절 #8):
- *  - doneGate 선행이 상태표에서 **done** 이 아니면 등재하지 않고 대기(wait) — full 모드가 review 를 선행 충족으로 보는 것과 무관하게.
+ *  - doneGate 선행이 상태표에서 **정확히 done** 이 아니면 등재하지 않고 대기(wait) — full 모드가 review 를 선행 충족으로 보는 것과 무관.
  *  - dependsOn 은 등재하면서 상태표 주석 `⏸선행(…)` 로 적는다 → 편성기 ① 규칙(guarded = done · full = review/done)이 그대로 판단.
  *  - 상태표에 없는 선행 키 = invalid(영원히 안 풀리는 선행을 만들지 않는다).
  */
@@ -386,118 +453,209 @@ export function gateDecision(story, sprintText) {
   const dg = story.doneGate ?? []
   const dp = story.dependsOn ?? []
   const unknown = [...dg, ...dp].filter((k) => !st.has(k))
-  if (unknown.length) return { action: 'invalid', unknown, waitOn: [] }
-  const waitOn = dg.filter((k) => st.get(k) !== 'done')
+  if (unknown.length) return { action: 'invalid', unknown, waitOn: [], why: `상태표에 없는 선행: ${unknown.join(', ')}` }
+  const waitOn = dg.filter((k) => !isDone(st.get(k)))
   if (waitOn.length) return { action: 'wait', waitOn, unknown: [] }
   return { action: 'register', waitOn: [], unknown: [], dependsOn: dp }
 }
 
 const dotted = (k) => k.replace('-', '.')
+/** 등재 글에 넣는 값을 안전한 한 줄로(검사기가 막지만 한 번 더 · sol H4). */
+const oneLine = (s) => String(s ?? '').replace(/[\r\n]+/g, ' ').replace(/⏸/g, '').replace(/이연\s*확정/g, '이연(확정)').trim()
+/** 스토리 내용 지문 — 같은 요청 id·순번이라도 내용이 다르면 다른 일감이다(sol H6). */
+export const storyFingerprint = (s) => fingerprint(JSON.stringify([s.title, s.ledgerLines ?? [], s.evidence, s.doneGate ?? [], s.dependsOn ?? [], s.retroRef ?? null, s.answerRef ?? null])).slice(0, 8)
+/** 멱등 꼬리표 = 요청 id · 순번 · 내용 지문. */
+export const feedTag = (reqId, n, story) => `러너일감 ${reqId}#${n}:${storyFingerprint(story)}`
+
 /** 상태표 줄(고정 표기). dependsOn 이 있으면 편성기 표식 `⏸선행(a·b)` 만 쓴다 — 그 밖의 ⏸ 문구는 쓰지 않는다. */
-export const feedTag = (reqId, n) => `러너일감 ${reqId}#${n}` // n = 요청서 안 스토리 순번(1부터) — 다시 처리할 때 이미 등재한 스토리를 가린다
 export function renderStatusRow(key, story, reqId, n = 1) {
   const dp = story.dependsOn ?? []
-  const tags = [...(dp.length ? [`⏸선행(${dp.map(dotted).join('·')})`] : []), feedTag(reqId, n)]
+  const tags = [...(dp.length ? [`⏸선행(${dp.map(dotted).join('·')})`] : []), feedTag(reqId, n, story)]
   return `  ${key}: backlog  # ${tags.join(' · ')}`
 }
 
-/** epics 절(고정 표기) — ⏸·「이연 확정」 없음 · 선행은 `선행:` 줄(스토리 문서로 옮겨져도 편성기 ① 과 같은 뜻). */
-export function renderEpicSection(key, story, reqId, i = 1) {
-  const [e, n] = key.split('-')
-  const lines = [`### Story ${e}.${n}: ${story.title}`, '', `- 출처: ${feedTag(reqId, i)}`, `- 근거: ${story.evidence}`]
+/** epics 절(고정 표기) — ⏸·「이연 확정」 없음 · 모든 값 한 줄 · 선행은 `선행:` 줄(스토리 문서로 옮겨져도 편성기 ① 과 같은 뜻). */
+export function renderEpicSection(key, story, reqId, n = 1) {
+  const [e, num] = key.split('-')
+  const lines = [`### Story ${e}.${num}: ${oneLine(story.title)}`, '', `- 출처: ${feedTag(reqId, n, story)}`, `- 근거: ${oneLine(story.evidence)}`]
   if (story.ledgerLines?.length) lines.push(`- 원장 줄: ${story.ledgerLines.map((x) => 'L' + x).join(', ')}`)
-  if (story.retroRef) lines.push(`- 회고 조치: ${story.retroRef.doc} #${story.retroRef.actionNo} (지문 ${story.retroRef.fingerprint})`)
+  if (story.retroRef) lines.push(`- 회고 조치: ${oneLine(story.retroRef.doc)} 에픽 ${story.retroRef.epic} #${story.retroRef.actionNo} (지문 ${story.retroRef.fingerprint})`)
   if (story.doneGate?.length) lines.push(`- 완료 확인한 앞 스토리: ${story.doneGate.map(dotted).join(', ')}`)
   if (story.dependsOn?.length) lines.push(`- 선행: ${story.dependsOn.map(dotted).join(', ')}`)
-  if (story.expectedFiles?.length) lines.push(`- 예상 File List: ${story.expectedFiles.map((f) => '`' + f + '`').join(', ')}`)
-  if (story.fiveCat) lines.push(`- 5범주: ${story.fiveCat}`)
-  if (story.notes) lines.push(`- 메모: ${story.notes.replace(/[\r\n]+/g, ' ')}`)
+  if (story.expectedFiles?.length) lines.push(`- 예상 File List: ${story.expectedFiles.map((f) => '`' + oneLine(f).replace(/`/g, '') + '`').join(', ')}`)
+  if (story.fiveCat) lines.push(`- 5범주: ${oneLine(story.fiveCat)}`)
+  if (story.notes) lines.push(`- 메모: ${oneLine(story.notes)}`)
   return lines.join('\n') + '\n'
 }
 
-/** 다음 빈 번호로 키 배정(에픽 안 최대 번호 + 1 · 슬러그 = 제목 앞부분). */
+/** 만든 글이 편성기에 다르게 읽힐 모양인지 마지막 확인(제목 줄 1개 · 다른 `#` 줄 없음 · ⏸/이연 확정 없음 · 상태표 줄 모양). */
+function renderedSafe(row, section, key) {
+  const lines = section.trimEnd().split('\n')
+  if (!new RegExp(`^### Story ${key.split('-')[0]}\\.${key.split('-')[1]}: \\S`).test(lines[0])) return '절 제목 모양이 다르다'
+  if (lines.slice(1).some((l) => /^\s*#/.test(l))) return '절 본문에 제목(#) 줄이 생겼다'
+  if (/⏸|이연\s*확정/.test(section)) return '절에 ⏸/이연 확정이 들어갔다'
+  if (!/^ {2}\d+-\d+[^:\s]*: backlog {2}# (⏸선행\([\d.·]+\) · )?러너일감 [A-Za-z0-9._-]+#\d+:[0-9a-f]{8}$/.test(row)) return '상태표 줄 모양이 다르다'
+  return null
+}
+
+const KEY_RE = /^(\d{1,3})-(\d{1,3})(-[\p{L}\p{N}-]{1,60})?$/u
+/**
+ * 키 배정 — 기존 상태표 · 지정 키 · 자동 배정의 짧은 키를 **한 집합**에서 검사(sol H5). 에픽 안 최대 번호 + 1 부터 빈 번호.
+ * @returns {(string|null|{error:string})[]}
+ */
 export function assignKeys(stories, sprintText, explicit = []) {
-  const used = new Map()
+  const used = new Set()
+  const max = new Map()
   for (const line of String(sprintText ?? '').split('\n')) {
     const r = /^ {2}(\d+)-(\d+)/.exec(line)
-    if (r) used.set(Number(r[1]), Math.max(used.get(Number(r[1])) ?? 0, Number(r[2])))
+    if (!r) continue
+    used.add(`${Number(r[1])}-${Number(r[2])}`)
+    max.set(Number(r[1]), Math.max(max.get(Number(r[1])) ?? 0, Number(r[2])))
   }
+  const out = stories.map((s, i) => {
+    const k = explicit[i]
+    if (!k) return null
+    const m = KEY_RE.exec(k)
+    if (!m) return { error: `지정 키 모양이 다르다: ${k}` }
+    const sk = `${Number(m[1])}-${Number(m[2])}`
+    if (used.has(sk)) return { error: `지정 키 ${k} 의 번호 ${sk} 가 이미 쓰였다` }
+    used.add(sk)
+    max.set(Number(m[1]), Math.max(max.get(Number(m[1])) ?? 0, Number(m[2])))
+    return k
+  })
   const slug = (t) => String(t).replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().split(/\s+/).slice(0, 4).join('-').slice(0, 30) || 'feed'
-  return stories.map((s, i) => {
-    if (explicit[i]) return explicit[i]
+  return out.map((k, i) => {
+    if (k !== null) return k
+    const s = stories[i]
     if (!s.epic) return null
-    const next = (used.get(s.epic) ?? 0) + 1
-    used.set(s.epic, next)
+    let next = (max.get(s.epic) ?? 0) + 1
+    while (used.has(`${s.epic}-${next}`)) next++
+    used.add(`${s.epic}-${next}`)
+    max.set(s.epic, next)
     return `${s.epic}-${next}-${slug(s.title)}`
   })
 }
 
-/** 요청서 1건 → 스토리마다 { action, key, row, section } · 답은 등재하지 않음(manual). */
-export function absorbPlan(req, sprintText, { keys = [] } = {}) {
-  const ks = assignKeys(req.stories ?? [], sprintText, keys)
+/**
+ * 요청서 1건 → 스토리마다 { action, key, row, section } · 답은 등재하지 않음(manual).
+ * action = register · wait(doneGate 미완료) · already(같은 꼬리표가 이미 상태표에) · conflict(같은 요청 id·순번인데 내용 지문 다름)
+ *        · invalid · need-key · need-recheck(회고 조치 — 재검사 자료 없이 등재 못 함)
+ * @param opts.retro { actions: 지금 회고 문서에서 읽은 조치[], doc: 그 문서 경로, requested: Set } — retro 목적 재검사(11절 N10)
+ */
+export function absorbPlan(req, sprintText, { keys = [], retro = null } = {}) {
   const text = String(sprintText ?? '')
+  const tagsInSprint = new Map() // 'id#n' → { fp, key }
+  for (const l of text.split('\n')) {
+    const r = /^ {2}(\d+-\d+[^:\s]*):[^#]*#(.*)$/.exec(l)
+    if (!r) continue
+    for (const part of r[2].split(' · ')) {
+      const m = /^\s*러너일감 ([A-Za-z0-9._-]+)#(\d+):([0-9a-f]{8})\s*$/.exec(part)
+      if (m) tagsInSprint.set(`${m[1]}#${m[2]}`, { fp: m[3], key: r[1] })
+    }
+  }
+  const ks = assignKeys(req.stories ?? [], text, keys)
   const stories = (req.stories ?? []).map((s, i) => {
-    // 멱등: 같은 요청·같은 순번 꼬리표가 상태표에 이미 있으면 다시 등재하지 않는다(일부만 대기로 남은 요청을 다시 처리할 때)
-    const tag = feedTag(req.id, i + 1)
-    const done = text.split('\n').find((l) => /^ {2}\d+-\d+/.test(l) && l.includes('#') && l.slice(l.indexOf('#')).split(' · ').some((x) => x.replace(/^#\s*/, '').trim() === tag))
-    if (done) return { i, title: s.title, action: 'already', key: /^ {2}([^:]+):/.exec(done)[1] }
-    const d = gateDecision(s, sprintText)
-    const manual = !(s.ledgerLines?.length) && !!s.answerRef // 사람 답 근거 = 러너 창 손 반영(자동 흡수 대상 아님)
-    const recheck = s.retroRef ? 'retro' : 'ledger' // 흡수 직전 재검사 종류(11절 N10)
-    if (d.action !== 'register') return { i, title: s.title, ...d, manual, recheck }
-    if (!ks[i]) return { i, title: s.title, action: 'need-key', manual, recheck }
-    return { i, title: s.title, action: 'register', key: ks[i], manual, recheck, row: renderStatusRow(ks[i], s, req.id, i + 1), section: renderEpicSection(ks[i], s, req.id, i + 1) }
+    const base = { i, title: s.title, manual: !(s.ledgerLines?.length) && !!s.answerRef } // 사람 답 근거 = 러너 창 손 반영(자동 흡수 대상 아님)
+    const seen = tagsInSprint.get(`${req.id}#${i + 1}`)
+    if (seen) return seen.fp === storyFingerprint(s) ? { ...base, action: 'already', key: seen.key } : { ...base, action: 'conflict', key: seen.key, why: '같은 요청 id·순번이 다른 내용으로 이미 등재됨 — 보류' }
+    const d = gateDecision(s, text)
+    if (d.action !== 'register') return { ...base, ...d }
+    if (s.retroRef) {
+      if (!retro) return { ...base, action: 'need-recheck', why: '회고 조치 재검사 자료(문서의 조치 목록) 없이 등재하지 않는다' }
+      const rc = recheckRetroRef(s.retroRef, retro.actions ?? [], { doc: retro.doc, requested: retro.requested })
+      if (!rc.ok) return { ...base, action: 'invalid', why: `회고 재검사 실패: ${rc.why}` }
+    }
+    const k = ks[i]
+    if (k && typeof k === 'object') return { ...base, action: 'invalid', why: k.error }
+    if (!k) return { ...base, action: 'need-key' }
+    const row = renderStatusRow(k, s, req.id, i + 1)
+    const section = renderEpicSection(k, s, req.id, i + 1)
+    const bad = renderedSafe(row, section, k)
+    if (bad) return { ...base, action: 'invalid', why: `등재 글 확인 실패: ${bad}` }
+    return { ...base, action: 'register', key: k, row, section }
   })
   return { stories, answers: (req.answers ?? []).map((a) => ({ id: a.id, topic: a.topic, action: 'manual' })) }
 }
 
 // ── 회고 조치 재검사(원장 줄이 없는 근거 · 11절 N10) ──────────────────────────
 export const retroFingerprint = ({ epic, actionNo, action, owner }) => fingerprint(`${epic}|${actionNo}|${String(action ?? '').trim()}|${String(owner ?? '').trim()}`)
-/** @param actions 지금 회고 문서에서 읽은 조치 [{epic, actionNo, action, owner}] — 실제 존재 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청 */
-export function recheckRetroRef(ref, actions = [], { requested = new Set() } = {}) {
-  const hit = actions.find((a) => a.actionNo === ref.actionNo)
-  if (!hit) return { ok: false, why: '회고 문서에 그 조치 행이 없다' }
+/**
+ * @param actions 지금 회고 문서에서 읽은 조치 [{epic, actionNo, action, owner}]
+ * @param opts.doc 그 조치 목록을 읽은 문서 경로(ref.doc 와 같아야 함) · opts.requested 처리 이력 'doc#epic#no#지문'
+ * 통과 = 같은 문서 ∧ (에픽·조치 번호) 행 실제 존재 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청
+ */
+export function recheckRetroRef(ref, actions = [], { doc = null, requested = new Set() } = {}) {
+  if (doc != null && doc !== ref.doc) return { ok: false, why: `다른 문서다(${doc} ≠ ${ref.doc})` }
+  const hit = actions.find((a) => a.epic === ref.epic && a.actionNo === ref.actionNo)
+  if (!hit) return { ok: false, why: '회고 문서에 그 조치 행(에픽·번호)이 없다' }
   if (hit.owner !== 'runner') return { ok: false, why: `담당이 runner 가 아니다(${hit.owner})` }
   if (retroFingerprint(hit) !== ref.fingerprint) return { ok: false, why: '조치 내용이 바뀌었다(지문 다름)' }
-  if (requested.has(`${ref.doc}#${ref.actionNo}#${ref.fingerprint}`)) return { ok: false, why: '이미 요청한 조치' }
+  if (requested.has(`${ref.doc}#${ref.epic}#${ref.actionNo}#${ref.fingerprint}`)) return { ok: false, why: '이미 요청한 조치' }
   return { ok: true }
 }
 
 // ── 명령줄 ───────────────────────────────────────────────────────────────────
-const readJson = (p) => JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
 export function gitResolve(repo, short) {
-  try { return execFileSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', `${short}^{commit}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() } catch { return null }
+  try {
+    const git = (...a) => execFileSync('git', ['--no-optional-locks', '-C', repo, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    if (resolve(git('rev-parse', '--show-toplevel')).toLowerCase() !== resolve(repo).toLowerCase()) return null // 상위 폴더 저장소를 잘못 집지 않게
+    return git('rev-parse', '--verify', '--quiet', `${short}^{commit}`) || null
+  } catch { return null }
+}
+/**
+ * 검사 경로 = **파일이 들어 있는 폴더**(불변식 5 · sol H1): `queue-orch/` = orch · `queue/` = feed.
+ * 그 밖의 폴더(초안·done/ 등)는 --channel 을 따르고, 없으면 feed. 옵션이 폴더와 다르면 거부.
+ */
+export function channelOf(file, opt = null) {
+  const folder = basename(dirname(resolve(file)))
+  const byFolder = folder === LAYOUT.queueOrch ? 'orch' : folder === LAYOUT.queue ? 'feed' : null
+  if (byFolder && opt && opt !== byFolder) return { error: `--channel ${opt} 이 폴더(${folder}/ = ${byFolder})와 다르다` }
+  return { channel: byFolder ?? opt ?? 'feed' }
 }
 const DISP_KO = { accept: '받음(등재 대상)', manual: '받음(답·질문만 — 자동 흡수 아님)', hold: '보류 → held/', reject: '거부 → rejected/' }
 
 function main(argv) {
   const [cmd, ...rest] = argv
+  const VAL = ['--channel', '--project', '--sprint', '--keys', '--retro']
   const flag = (n) => { const i = rest.indexOf(n); return i >= 0 ? rest[i + 1] : null }
-  const files = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && ['--channel', '--project', '--sprint', '--keys'].includes(rest[i - 1])))
-  if (cmd === 'validate') {
-    const v = validate(readJson(files[0]), { channel: flag('--channel') ?? 'feed', project: flag('--project') })
-    for (const e of v.errors) console.log(e)
-    if (v.ok) console.log(v.manual ? '통과 — 답·질문만(자동 흡수 대상 아님)' : '통과')
-    return v.ok ? 0 : 1
-  }
-  if (cmd === 'dispose') {
-    console.log('| 파일 | 처분 | 이유 · 변환 메모 |\n|---|---|---|')
+  const files = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && VAL.includes(rest[i - 1])))
+  const chan = (f) => channelOf(f, flag('--channel'))
+  if (cmd === 'validate' || cmd === 'dispose') {
+    if (cmd === 'dispose') console.log('| 파일 | 처분 | 이유 · 변환 메모 |\n|---|---|---|')
+    let bad = 0
     for (const f of files) {
+      const c = chan(f)
       let r
-      try { r = dispose(readJson(f), { channel: flag('--channel') ?? 'feed', resolveCommit: rest.includes('--resolve') ? gitResolve : null, fileTime: statSync(f).mtime.toISOString() }) } catch (e) { r = { disposition: 'reject', reasons: [`읽기 실패: ${e.message}`] } }
-      const why = [...(r.reasons ?? []), ...(r.notes ?? []).map((n) => `메모: ${n}`)].join(' · ').replace(/\|/g, '/')
-      console.log(`| ${f.split(/[\\/]/).pop()} | ${DISP_KO[r.disposition]}${r.converted ? ' · v1 변환' : ''} | ${why || '-'} |`)
+      if (c.error) r = { disposition: 'reject', reasons: [c.error] }
+      else {
+        try { r = disposeText(readFileSync(f, 'utf8'), { channel: c.channel, project: flag('--project'), resolveCommit: rest.includes('--resolve') ? gitResolve : null, fileTime: statSync(f).mtime.toISOString() }) } catch (e) { r = { disposition: 'reject', reasons: [`읽기 실패: ${e.message}`] } }
+      }
+      if (cmd === 'validate') {
+        // validate = v2 만 통과(v1 은 dispose 로 처분)
+        const ok = (r.disposition === 'accept' || r.disposition === 'manual') && !r.converted
+        if (r.converted) console.log(`${f}: v1 요청서 — v2 로 다시 낸다(dispose 참고)`)
+        for (const e of r.reasons ?? []) console.log(e)
+        if (ok) console.log(r.disposition === 'manual' ? '통과 — 답·질문만(자동 흡수 대상 아님)' : '통과')
+        if (!ok) bad++
+      } else {
+        const why = [...(r.reasons ?? []), ...(r.notes ?? []).map((n) => `메모: ${n}`)].join(' · ').replace(/\|/g, '/')
+        console.log(`| ${basename(f)} | ${DISP_KO[r.disposition]}${r.converted ? ' · v1 변환' : ''} | ${why || '-'} |`)
+      }
     }
-    return 0
+    return cmd === 'validate' && bad ? 1 : 0
   }
   if (cmd === 'plan') {
-    const req = readJson(files[0])
-    const v = validate(req, { channel: flag('--channel') ?? 'feed' })
-    if (!v.ok) { for (const e of v.errors) console.log(e); return 1 }
+    const f = files[0]
+    const c = chan(f)
+    if (c.error) { console.log(c.error); return 1 }
+    const raw = readFileSync(f, 'utf8')
+    const d = disposeText(raw, { channel: c.channel })
+    if (!(d.disposition === 'accept' || d.disposition === 'manual') || d.converted) { for (const e of d.reasons ?? []) console.log(e); if (d.converted) console.log('v1 요청서 — dispose 로 처분 뒤 v2 로'); return 1 }
     const sprint = readFileSync(flag('--sprint'), 'utf8')
-    const p = absorbPlan(req, sprint, { keys: (flag('--keys') ?? '').split(',').filter(Boolean) })
+    const retro = flag('--retro') ? JSON.parse(readFileSync(flag('--retro'), 'utf8')) : null // { doc, actions:[…], requested:[…] }
+    const p = absorbPlan(d.request, sprint, { keys: (flag('--keys') ?? '').split(',').filter(Boolean), retro: retro ? { ...retro, requested: new Set(retro.requested ?? []) } : null })
     for (const s of p.stories) {
-      console.log(`## [${s.i}] ${s.title} — ${s.action}${s.manual ? ' · 사람 답 근거(러너 창 손 반영)' : ''}${s.waitOn?.length ? ` · 대기: ${s.waitOn.join(', ')} done` : ''}${s.unknown?.length ? ` · 상태표에 없는 선행: ${s.unknown.join(', ')}` : ''}`)
+      console.log(`## [${s.i}] ${s.title} — ${s.action}${s.manual ? ' · 사람 답 근거(러너 창 손 반영)' : ''}${s.waitOn?.length ? ` · 대기: ${s.waitOn.join(', ')} done` : ''}${s.why ? ` · ${s.why}` : ''}${s.key ? ` · ${s.key}` : ''}`)
       if (s.row) console.log('\n상태표:\n```\n' + s.row + '\n```\nepics:\n```\n' + s.section + '```\n')
     }
     for (const a of p.answers) console.log(`- 답 ${a.id} ${a.topic} — 러너 창이 결정 창구에 「답 받음」으로 기록(자동 흡수 아님)`)

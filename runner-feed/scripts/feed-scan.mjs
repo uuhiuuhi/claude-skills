@@ -198,7 +198,7 @@ export function loadAdapter(path) {
 
 /** 커밋 이름 → 40자리(읽기만). 못 찾으면 null. */
 export function resolveCommit(repo, ref) {
-  const git = (...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  const git = (...a) => execFileSync('git', ['--no-optional-locks', '-C', repo, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
   try {
     // 러너 클론이 git 저장소가 아니면 상위 폴더 저장소의 HEAD 를 잘못 집는다 — 저장소 뿌리가 그 폴더일 때만
     if (resolve(git('rev-parse', '--show-toplevel')).toLowerCase() !== resolve(repo).toLowerCase()) return null
@@ -206,7 +206,7 @@ export function resolveCommit(repo, ref) {
   } catch { return null }
 }
 function dirtyFiles(repo, rels) {
-  try { return execFileSync('git', ['-C', repo, 'status', '--porcelain', '--', ...rels.filter(Boolean)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').filter(Boolean).map((l) => l.slice(3)) } catch { return [] }
+  try { return execFileSync('git', ['--no-optional-locks', '-C', repo, 'status', '--porcelain', '--', ...rels.filter(Boolean)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').filter(Boolean).map((l) => l.slice(3)) } catch { return [] }
 }
 
 /**
@@ -215,9 +215,15 @@ function dirtyFiles(repo, rels) {
  *  후보를 놓치지 않게 · 묶는 창이 보고 정한다). blocked = 그중 출처 스토리 자체가 사람 몫인 후보(보고용).
  * @param gateKeys human-gates.json 의 지금 게이트 키(② 단계 B 는 단계 A 가 돌므로 넣지 않는다)
  */
-export function gateCheck({ candidates = [], basisSprint = '', nowSprint = '', gateKeys = [] }) {
-  const heldAt = new Set(humanHeldStories(basisSprint).map((x) => shortOf(x.key)))
-  const heldNow = new Set([...humanHeldStories(nowSprint).map((x) => shortOf(x.key)), ...gateKeys.map(shortOf)])
+/** 상태표에서 사람 몫으로 멈춘 짧은 키 — 주석 글자(👤·결정 대기 등) + 편성기 판정(③ ⏸사람(…) · 옛 「⏸ 러너 편성 제외」 optOut · sol M4). */
+export function humanHeldKeys(sprintText) {
+  const rows = parseSprint(String(sprintText ?? '')).filter((r) => r.status !== 'done' && (r.optOut || r.gates?.human?.length))
+  return new Set([...humanHeldStories(sprintText).map((x) => shortOf(x.key)), ...rows.map((r) => shortOf(r.key))])
+}
+
+export function gateCheck({ candidates = [], basisSprint = '', nowSprint = '', gateKeys = [], basisGateKeys = [] }) {
+  const heldAt = new Set([...humanHeldKeys(basisSprint), ...basisGateKeys.map(shortOf)])
+  const heldNow = new Set([...humanHeldKeys(nowSprint), ...gateKeys.map(shortOf)])
   const kept = candidates.map((c) => {
     const waits = [...new Set([...(c.story && heldNow.has(c.story) ? [c.story] : []), ...(c.doneGate ?? []).filter((k) => heldNow.has(k))])]
     return waits.length ? { ...c, waitsOnHuman: waits } : c
@@ -235,13 +241,18 @@ export function scan({ adapter, at = null, since = null, carry = [], now: clock 
   if (!atSha) throw new Error(`기준 커밋을 못 정함(${at ?? 'HEAD'}) — v2 는 작업 트리를 기준으로 쓰지 않는다`)
   const sinceSha = since ? resolveCommit(adapter.repo, since) : null
   if (since && !sinceSha) throw new Error(`지난번 커밋을 못 찾음(${since})`)
+  // 기준 입력은 저장소 상대 경로만 — 절대 경로면 커밋 판 대신 디스크(작업 트리)를 읽게 된다(sol M5)
+  for (const k of ['sprintStatus', 'deferredWork', 'storiesDir', 'epics', 'decisionsInbox']) if (adapter[k] && isAbsolute(adapter[k])) throw new Error(`어댑터 ${k} 는 저장소 상대 경로여야 한다(${adapter[k]})`)
   const rd = reader(adapter.repo, atSha)
   const rdBase = sinceSha ? reader(adapter.repo, sinceSha) : null
   const rdNow = reader(adapter.repo, null) // 지금 판 — 사람 게이트 대조에만(읽기만)
-  const sprint = rd(adapter.sprintStatus) ?? ''
+  const sprint = rd(adapter.sprintStatus)
+  if (sprint == null) throw new Error(`기준 커밋 ${atSha.slice(0, 12)} 에 상태표(${adapter.sprintStatus})가 없다`)
   const now = statusMap(sprint)
   const base = rdBase ? statusMap(rdBase(adapter.sprintStatus) ?? '') : new Map()
-  const items = parseLedger(rd(adapter.deferredWork) ?? '')
+  const ledgerText = rd(adapter.deferredWork)
+  if (ledgerText == null) throw new Error(`기준 커밋 ${atSha.slice(0, 12)} 에 원장(${adapter.deferredWork})이 없다`)
+  const items = parseLedger(ledgerText)
   const baseItems = rdBase ? parseLedger(rdBase(adapter.deferredWork) ?? '') : []
   const active = parseSprint(sprint).filter((r) => r.status !== 'done').map((r) => {
     const t = rd(`${adapter.storiesDir}/${r.key}.md`)
@@ -252,17 +263,21 @@ export function scan({ adapter, at = null, since = null, carry = [], now: clock 
   let gates = []
   try { gates = adapter.humanGates && existsSync(adapter.humanGates) ? (JSON.parse(readFileSync(adapter.humanGates, 'utf8')).humanGates ?? []) : [] } catch { gates = [] }
   const nowSprint = rdNow(adapter.sprintStatus) ?? sprint
-  const gc = gateCheck({ candidates: picked.candidates, basisSprint: sprint, nowSprint, gateKeys: gates.filter((g) => g.cls !== 2 && g.key).map((g) => g.key) })
+  const openNow = adapter.decisionsInbox ? pendingKeys(rdNow(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(nowSprint).map((x) => x.key) }) : []
+  const openAt = adapter.decisionsInbox ? pendingKeys(rd(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(sprint).map((x) => x.key) }) : []
+  const storyKey = (p) => (p.key && p.key !== '(프로젝트 전체)' ? [p.key] : [])
+  const gc = gateCheck({
+    candidates: picked.candidates, basisSprint: sprint, nowSprint,
+    gateKeys: [...gates.filter((g) => g.cls !== 2 && g.key).map((g) => g.key), ...openNow.flatMap(storyKey)],
+    basisGateKeys: openAt.flatMap(storyKey),
+  })
   const queued = queuedCount(nowSprint)
-  const pending = [
-    ...(adapter.decisionsInbox ? pendingKeys(rdNow(adapter.decisionsInbox) ?? '', { storyKeys: parseSprint(nowSprint).map((x) => x.key) }) : []),
-    ...humanHeldStories(nowSprint),
-  ]
+  const pending = [...openNow, ...humanHeldStories(nowSprint)]
   const dirty = dirtyFiles(adapter.repo, [adapter.sprintStatus, adapter.deferredWork])
   // 회고 조치(원장 줄 없음) — 흡수 직전 재검사 조건(문서·조치 번호·담당·지문)을 함께 남긴다(11절 N10 · 형식 통일은 E4)
   const openActions = openRetroActions(sprint).map((a) => {
     const owner = /^(runner|러너)$/i.test(String(a.owner ?? '').trim()) ? 'runner' : String(a.owner ?? '')
-    return { ...a, owner, recheck: { doc: adapter.sprintStatus, actionNo: a.actionNo, owner, fingerprint: retroFingerprint({ ...a, owner }) } }
+    return { ...a, owner, recheck: { doc: adapter.sprintStatus, epic: a.epic, actionNo: a.actionNo, owner, fingerprint: retroFingerprint({ ...a, owner }) } }
   })
   return {
     basis: { repo: adapter.repo, at: atSha, since: sinceSha, gatesAt: clock.toISOString() },
@@ -348,7 +363,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if (insideRepo(o.out, adapter.repo)) { console.error('거부: 출력 폴더가 프로젝트 저장소 안이다 — 러너일감은 프로젝트에 쓰지 않는다'); process.exit(3) }
     mkdirSync(o.out, { recursive: true })
     writeFileSync(join(o.out, 'report.md'), report)
-    writeFileSync(join(o.out, 'request.json'), JSON.stringify(buildRequest(r, { project: adapter.project, id: o.id ?? `feed-${new Date().toISOString().slice(0, 10)}` }), null, 2))
+    writeFileSync(join(o.out, 'request.json'), JSON.stringify(buildRequest(r, { project: adapter.project, id: o.id ?? `feed-${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-')}` /* 초 단위 고유(같은 날 두 장이 같은 id 로 멱등 판정에 섞이지 않게 · sol H6) */ }), null, 2))
   }
   console.log(o.json ? JSON.stringify(r, null, 2) : report)
 }

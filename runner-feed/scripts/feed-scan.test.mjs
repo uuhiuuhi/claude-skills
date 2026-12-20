@@ -178,10 +178,26 @@ test('회고 조치: 재검사 조건(문서·조치 번호·담당·지문) —
   const t = 'action_items:\n  - epic: 16\n    action: "끝난 것"\n    owner: "runner"\n    status: done\n  - epic: 16\n    action: "고아 객체 확인"\n    owner: "runner"\n    status: open\n'
   const [a] = openRetroActions(t)
   assert.equal(a.actionNo, 2) // 닫힌 것 포함 순번
-  const ref = { doc: 'ss.yaml', actionNo: 2, owner: 'runner', fingerprint: retroFingerprint(a) }
+  const ref = { doc: 'ss.yaml', epic: 16, actionNo: 2, owner: 'runner', fingerprint: retroFingerprint(a) }
   assert.equal(recheckRetroRef(ref, [a]).ok, true)
   assert.equal(recheckRetroRef(ref, [{ ...a, action: '바뀐 조치' }]).ok, false)
   assert.equal(recheckRetroRef(ref, [{ ...a, owner: '사람' }]).ok, false)
   assert.equal(recheckRetroRef(ref, []).ok, false)
-  assert.equal(recheckRetroRef(ref, [a], { requested: new Set(['ss.yaml#2#' + ref.fingerprint]) }).ok, false)
+  assert.equal(recheckRetroRef(ref, [a], { requested: new Set(['ss.yaml#16#2#' + ref.fingerprint]) }).ok, false)
+})
+
+test('게이트 대조는 편성기와 같은 사람 몫 판정 — 옛 「⏸ 러너 편성 제외」·⏸사람(…)·열린 결정 키(sol M4)', () => {
+  const now = 'development_status:\n  2-62-a: in-progress  # ⏸ 러너 편성 제외\n  2-70-b: backlog  # ⏸사람(대표)\n  2-71-c: backlog\n'
+  const g = gateCheck({ candidates: [{ line: 1, story: '2-62', doneGate: [] }, { line: 2, story: null, doneGate: ['2-70'] }, { line: 3, story: '2-71', doneGate: [] }], basisSprint: '', nowSprint: now, gateKeys: ['2-71-c'] })
+  assert.deepEqual(g.candidates.map((c) => c.waitsOnHuman ?? []), [['2-62'], ['2-70'], ['2-71']])
+  assert.deepEqual(g.newGates, ['2-62', '2-70', '2-71'])
+})
+
+test('어댑터 기준 입력이 절대 경로면 멈춘다 · 기준 커밋에 원장이 없으면 멈춘다(sol M5)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rf-m5-'))
+  const g = (...a) => execFileSync('git', ['-C', dir, ...a], { encoding: 'utf8' })
+  g('init', '-q'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't')
+  writeFileSync(join(dir, 'ss.yaml'), SPRINT('done', 'done')); g('add', '.'); g('commit', '-qm', 'x')
+  assert.throws(() => scan({ adapter: { repo: dir, sprintStatus: join(dir, 'ss.yaml'), deferredWork: 'dw.md', storiesDir: 'a' } }), /저장소 상대 경로/)
+  assert.throws(() => scan({ adapter: { repo: dir, sprintStatus: 'ss.yaml', deferredWork: 'dw.md', storiesDir: 'a' } }), /원장\(dw\.md\)이 없다/)
 })
