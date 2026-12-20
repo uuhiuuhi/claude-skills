@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { fingerprint as qualityFingerprint } from './runtime/quality-gates.mjs';
-import { readRecord } from './runtime/schema-migration.mjs';
+import { readRecord, writeFileAtomic } from './runtime/schema-migration.mjs';
 // 야간 무인 배치 러너 (상시) — 날짜·스토리를 **하드코딩하지 않는다**.
 // 이식판: 프로젝트 고유값은 `tools/auto/auto.config.json` 이 소유한다.
 //
@@ -29,7 +29,7 @@ import { readRecord } from './runtime/schema-migration.mjs';
 // 판정 규칙은 전부 runner-rules.mjs 소유(순수 함수 — 테스트가 문다).
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
@@ -933,7 +933,9 @@ async function applyOrchestrator(q, outPath) {
       PLAN_CACHE_NOTE = cacheState
       return false
     }
-    q.batches = plan.batches.map((b, i) => {
+    // 채택본은 따로 만들어 **원자적 교체가 성공한 뒤에만** 메모리 큐에 반영한다(총괄 E0 · sol 지적) — 종전에는 메모리를 먼저 바꾸고
+    // 파일 쓰기에 실패하면 「규칙 큐로 계속」이라 해 놓고 메모리(지휘안)와 파일(규칙 큐)이 어긋났다(빈 지휘안이면 0건 종료 · 잘린 파일이면 실행 불가).
+    const nextBatches = plan.batches.map((b, i) => {
       const src = batches.find((x) => (x.stories ?? []).includes(b.stories?.[0])) ?? {}
       return {
         label: b.label || `FABLE-${i + 1}: ${(b.stories ?? []).join(' · ')}`,
@@ -945,8 +947,8 @@ async function applyOrchestrator(q, outPath) {
         ...(src.replanHint ? { replanHint: src.replanHint } : {}),
       }
     })
-    q._orchestrator = { source, model: PLAN_MODEL ?? ORCH.model, at: new Date().toISOString(), rationale: plan.rationale ?? '' }
-    try { writeFileSync(outPath, JSON.stringify(q, null, 2) + '\n', 'utf8'); return true } catch (e) {
+    const nextOrch = { source, model: PLAN_MODEL ?? ORCH.model, at: new Date().toISOString(), rationale: plan.rationale ?? '' }
+    try { writeFileAtomic(outPath, JSON.stringify({ ...q, batches: nextBatches, _orchestrator: nextOrch }, null, 2) + '\n'); q.batches = nextBatches; q._orchestrator = nextOrch; return true } catch (e) {
       console.log(`⚠ [ORCHESTRATOR] 채택 계획 기록 실패 — 규칙 큐로 계속: ${e?.message ?? e}`)
       PLAN_SOURCE = 'deterministic-fallback(write-error)'
       return false
@@ -1054,21 +1056,54 @@ async function applyOrchestrator(q, outPath) {
   else clearRunnerErrors()
 }
 
-/** 사람 몫 파일 — 「내가 할 일 뭐야」 스킬이 읽는다(자율운전 · 2026-09-03). 편성마다 덮어쓴다. 실패해도 밤은 계속. */
+/** 편성 관측 추가 기록 크기 상한 — 넘으면 `human-gates.log.1.jsonl` 로 한 세대만 넘긴다(편성 1회 = 1줄 · 실측 약 11KB · 하루 편성 횟수에 따라 보존 기간이 다르다). */
+const HUMAN_GATES_LOG_MAX = 10 * 1024 * 1024
+
+/**
+ * 사람 몫 파일 — 「내가 할 일 뭐야」 스킬이 읽는다(자율운전 · 2026-09-03). 편성마다 덮어쓴다. 실패해도 밤은 계속.
+ * 편성 관측(총괄 E0 · 2026-12-20): 기록마다 runId(편성마다 고유) · rehearsal(--dry-run) · validation(ok/fail/missing)
+ * · validationErrors · keylessErrors(키 없는 검증 오류) · batches(**실제 실행 대기열 파일**을 다시 읽어 센 수 · 꺼진(enabled:false) 배치 제외 · --only 거르기는 반영 안 함 — 지휘 채택
+ * 기록이 실패해 메모리와 파일이 어긋나도 runQueue 가 읽는 쪽을 적는다 · 못 읽으면 null)를 쓰고, 같은 줄을 추가 전용
+ * `human-gates.log.jsonl` 에도 남긴다. 유효 관측 = rehearsal:false ∧ validation:'ok' ∧ keylessErrors 0(PLAN 12절 N7) ∧ batches 가 숫자(null = 대기열 못 읽음).
+ * 두 기록은 서로 독립 — 어느 쪽이 실패해도 경고만 남기고 편성은 계속한다(불변식 1).
+ */
 function writeHumanGates(meta, queueFile) {
+  let rec = null
   try {
+    const v = PLAN_VALIDATION
+    const errs = v ? (Array.isArray(v.errors) ? v.errors : []) : null
+    let batches = null
+    if (queueFile) try { const qf = readRecord(readFileSync(queueFile, 'utf8')); batches = Array.isArray(qf?.batches) ? qf.batches.filter((b) => b?.enabled !== false).length : null } catch { /* 못 읽음 = 모름 */ }
+    rec = {
+      at: new Date().toISOString(), runId: randomUUID(), rehearsal: Boolean(dryRun),
+      validation: !v ? 'missing' : v.ok ? 'ok' : 'fail', validationErrors: errs ? errs.length : null,
+      keylessErrors: errs ? errs.filter((e) => !e?.key).length : null, batches,
+      project: PROJECT, mode: meta?.mode ?? 'guarded', planSource: PLAN_SOURCE,
+      humanGates: meta?.humanGates ?? [], excluded: meta?.excluded ?? [], picked: (meta?.picked ?? []).length,
+      chainAgeDays: meta?.chainAgeDays ?? 0, unmergedBranches: [], queueFile,
+    }
     const list = spawnSync('git', ['for-each-ref', 'refs/heads/auto', 'refs/remotes/origin/auto', '--format=%(refname:short)'], { encoding: 'utf8' })
     const unmerged = [...new Set((list.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean))]
       .filter((b) => Number((spawnSync('git', ['rev-list', '--count', `origin/main..${b}`], { encoding: 'utf8' }).stdout ?? '0').trim()) > 0)
     // 감시자가 올린 항목(source:'watchdog' — 하향 동기 충돌 등)은 편성기 몫이 아니라 덮어쓰지 않고 이어 둔다(감시자가 닫는다)
     let kept = []
     try { kept = (JSON.parse(readFileSync(join(STATE_DIR, 'human-gates.json'), 'utf8').replace(/^﻿/, '')).humanGates ?? []).filter((g) => g?.source === 'watchdog') } catch { /* 없거나 깨짐 = 이어 둘 것 없음 */ }
-    writeJsonAtomic(join(STATE_DIR, 'human-gates.json'), {
-      at: new Date().toISOString(), project: PROJECT, mode: meta?.mode ?? 'guarded', planSource: PLAN_SOURCE,
-      humanGates: [...(meta?.humanGates ?? []).filter((g) => !kept.some((k) => k.key === g?.key)), ...kept], excluded: meta?.excluded ?? [], picked: (meta?.picked ?? []).length,
-      chainAgeDays: meta?.chainAgeDays ?? 0, unmergedBranches: unmerged, queueFile,
-    })
+    rec.humanGates = [...(meta?.humanGates ?? []).filter((g) => !kept.some((k) => k.key === g?.key)), ...kept]
+    rec.unmergedBranches = unmerged
+    writeJsonAtomic(join(STATE_DIR, 'human-gates.json'), rec)
   } catch (e) { console.log(`⚠ human-gates.json 기록 실패(무시하고 계속): ${e?.message ?? e}`) }
+  if (!rec) return
+  try {
+    const log = join(STATE_DIR, 'human-gates.log.jsonl')
+    const line = JSON.stringify(rec)
+    let size = 0
+    try { size = statSync(log).size } catch (e) { if (e?.code !== 'ENOENT') throw e }
+    if (size > 0 && size + Buffer.byteLength(line) + 1 > HUMAN_GATES_LOG_MAX) {
+      try { renameSync(log, join(STATE_DIR, 'human-gates.log.1.jsonl')); size = 0 } catch (e) { console.log(`⚠ human-gates.log.jsonl 넘기기 실패(그대로 덧붙임): ${e?.message ?? e}`) }
+    }
+    // 줄 구분을 **앞에** 붙인다 — 앞 회차가 줄 중간에서 끊겨도(디스크 부족 등) 그 조각이 이번 줄과 붙지 않는다(읽는 쪽은 빈 줄·깨진 줄을 건너뜀)
+    appendFileSync(log, size > 0 ? `\n${line}` : line, 'utf8')
+  } catch (e) { console.log(`⚠ human-gates.log.jsonl 기록 실패(무시하고 계속): ${e?.message ?? e}`) }
 }
 
 // ④ 큐 선택 — 사람이 쓴 큐(planned!=='auto')가 항상 이긴다. 단 하루 1회(소비 표식).

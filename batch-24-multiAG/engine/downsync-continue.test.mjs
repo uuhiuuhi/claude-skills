@@ -224,6 +224,8 @@ describe('⑤ 감시자 — 해소 요청이 30분 넘게 남으면 사람 질�
       spawnSync: () => ({ status: 0, stdout: '' }),
       writeJsonAtomic: (_p, v) => { written = v },
       console,
+      PLAN_VALIDATION: null, dryRun: false, randomUUID: () => 'id', readRecord: JSON.parse, // E0 편성 관측 칸 재료
+      statSync: () => { throw Object.assign(new Error('없음'), { code: 'ENOENT' }) }, renameSync: () => {}, appendFileSync: () => {}, Buffer, HUMAN_GATES_LOG_MAX: 1,
     }
     runInNewContext(runnerFunction('writeHumanGates') + '\nwriteHumanGates({ humanGates: [{ key: "new", text: "편성기 새 항목" }] }, null)', ctx)
     assert.deepEqual(JSON.parse(JSON.stringify(written.humanGates.map((g) => g.key))), ['new', DOWNSYNC_GATE_KEY])
