@@ -12,7 +12,8 @@ import {
   APPROVAL_FIELDS, SCHEMA_V2, SCHEMA_V1,
 } from './request-lib.mjs'
 import { plan } from '../../batch-24-multiAG/engine/plan-queue.mjs'
-import { parseSprint } from '../../batch-24-multiAG/engine/story-ledger.mjs'
+import { parseSprint, epicSection, mockupGateOk } from '../../batch-24-multiAG/engine/story-ledger.mjs'
+import { parseDependsOn } from '../../batch-24-multiAG/engine/plan-dag.mjs'
 
 const SHA = 'b'.repeat(40)
 const story = (o = {}) => ({ title: '설정 파일 라운드 검사', ledgerLines: [35], evidence: '원장 L35', expectedFiles: ['tools/qa/x.mjs'], size: 'S', ...o })
@@ -308,7 +309,7 @@ test('sol H2: v1 holdUntilDone 이 배열이 아니거나 키 모양이 다르�
 })
 
 test('sol H3: doneGate 는 상태가 정확히 done 일 때만 — done-pending · 짧은 키 중복(review+done) 은 대기', () => {
-  assert.deepEqual(sprintStatuses('development_status:\n  1-1-a: done-pending\n  1-1-b: done  # x\n').get('1-1'), ['done-pending', 'done'])
+  assert.deepEqual(sprintStatuses('development_status:\n  1-1-a: done-pending\n  1-1-b: done  # x\n').get('1-1'), ['?', 'done']) // 편성기가 모르는 값 = '?'(모호 · done 아님)
   assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: done-pending\n').action, 'wait')
   assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: review\n  1-1-b: done\n').action, 'wait')
   assert.equal(gateDecision({ doneGate: ['1-1'] }, 'development_status:\n  1-1-a: done  # 끝\n').action, 'register')
@@ -368,13 +369,14 @@ test('sol M2·M3: id·basis.at 은 글자 타입 · v1 40자리는 확인 수단
 test('sol M6: 회고 재검사 — 에픽+조치 번호로 식별 · 다른 문서 거부 · 재검사 자료 없으면 등재 안 함', () => {
   const acts = [{ epic: 1, actionNo: 1, action: '가', owner: 'runner' }, { epic: 2, actionNo: 1, action: '나', owner: 'runner' }]
   const ref = { doc: 'e2-retro.md', epic: 2, actionNo: 1, owner: 'runner', fingerprint: retroFingerprint(acts[1]) }
-  assert.equal(recheckRetroRef(ref, acts).ok, true) // 두 번째 에픽의 1번도 찾는다
-  assert.equal(recheckRetroRef(ref, acts, { doc: 'other.md' }).ok, false)
+  assert.equal(recheckRetroRef(ref, acts, { doc: 'e2-retro.md', requested: new Set() }).ok, true) // 두 번째 에픽의 1번도 찾는다
+  assert.equal(recheckRetroRef(ref, acts, { doc: 'other.md', requested: new Set() }).ok, false)
   const req = feed({ purpose: 'retro', stories: [story({ epic: 1, ledgerLines: [], retroRef: ref })] })
   assert.deepEqual(validate(req).errors, [])
   const sprint = 'development_status:\n  1-1-a: done\n'
   assert.equal(absorbPlan(req, sprint).stories[0].action, 'need-recheck')
-  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts } }).stories[0].action, 'register')
+  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts } }).stories[0].action, 'need-recheck') // 처리 이력 없음(astra H8)
+  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts, requested: new Set() } }).stories[0].action, 'register')
   assert.equal(absorbPlan(req, sprint, { retro: { doc: 'e2-retro.md', actions: acts, requested: new Set([`e2-retro.md#2#1#${ref.fingerprint}`]) } }).stories[0].action, 'invalid')
 })
 
@@ -403,4 +405,96 @@ test('실제 대기열 4건과 같은 모양(sol M9 · 12-20 읽기만으로 확
   const d4 = dispose(bid, ft)
   assert.equal(d4.disposition, 'hold')
   assert.match(d4.reasons.join(), /basis 칸 없음/)
+})
+
+// ── astra 6.3 지적 시험 ──
+test('astra H1: 대기열 폴더 이름 대소문자 변형도 같은 출처(Windows)', () => {
+  assert.deepEqual(channelOf('C:/state/runner-feed/QUEUE/r.json', 'orch'), { error: channelOf('C:/state/runner-feed/QUEUE/r.json', 'orch').error })
+  assert.match(channelOf('C:/state/runner-feed/QUEUE/r.json', 'orch').error, /폴더/)
+  assert.equal(channelOf('C:/state/runner-feed/Queue-Orch/r.json').channel, 'orch')
+})
+test('astra H2: CRLF 상태표 · 꼬리표 뒤에 주석이 붙어도 already · 같은 꼬리표 두 줄 = conflict', () => {
+  const req = feed({ id: 'feed-c', stories: [story({ epic: 1 })] })
+  const first = absorbPlan(req, 'development_status:\r\n  1-1-a: done\r\n').stories[0]
+  assert.equal(first.action, 'register')
+  const crlf = 'development_status:\r\n  1-1-a: done\r\n' + first.row + '\r\n'
+  assert.equal(absorbPlan(req, crlf).stories[0].action, 'already')
+  assert.equal(absorbPlan(req, 'development_status:\n  1-1-a: done\n' + first.row + ' ⏸사람(결정)\n').stories[0].action, 'already')
+  assert.equal(absorbPlan(req, 'development_status:\n' + first.row + '\n' + first.row.replace(/ {2}1-2-/, '  1-3-') + '\n').stories[0].action, 'conflict')
+})
+test('astra H3: done 값 변형(done pending · done#x · 콜론 앞 공백 줄)은 done 아님', () => {
+  const dg = { doneGate: ['1-1'] }
+  assert.equal(gateDecision(dg, 'development_status:\n  1-1-a: done pending\n').action, 'wait')
+  assert.equal(gateDecision(dg, 'development_status:\n  1-1-a: done#pending\n').action, 'wait')
+  assert.equal(gateDecision(dg, 'development_status:\n  1-1-a: done\n  1-1-b : review\n').action, 'wait')
+  assert.equal(gateDecision(dg, 'development_status:\r\n  1-1-a: done\r\n').action, 'register')
+})
+test('astra H5: 유니코드 줄바꿈(U+2028·U+2029)은 검사에서 거부 · 등재 글에도 안 남음 · 실제 편성기 파서로 확인', () => {
+  assert.match(errs(feed({ stories: [story({ evidence: '근거\u2028### Story 3.2: 가짜' })] })), /줄바꿈/)
+  assert.match(errs(feed({ stories: [story({ notes: '메모\u2029depends-on: 8.9' })] })), /줄바꿈/)
+  const s = story({ evidence: '근거\u2028### Story 3.2: 가짜', notes: '메모\u2029depends-on: 8.9' })
+  const sec = renderEpicSection('1-9-x', s, 'feed-u')
+  assert.equal(epicSection('# E\n\n' + sec, '3-2'), '')
+  assert.deepEqual(parseDependsOn(sec), [])
+})
+test('astra H6: 제목에만 있는 목업 표식도 편성기가 본문에서 본다', () => {
+  const sec = renderEpicSection('1-9-x', story({ title: '새 화면 UX-DR-27 견적 목록', evidence: '원장 L35' }), 'feed-m')
+  const body = epicSection('# E\n\n' + sec, '1-9')
+  assert.match(body, /새 화면 UX-DR-27/)
+  const r = mockupGateOk(body, '1-9-x', { items: {} }, { marker: '새 화면', ruleId: 'UX-DR-27', mockupsDir: 'mockups' })
+  assert.equal(r.ok, false)
+})
+test('astra H7: 등록 안 된 프로젝트 이름 거부 · 기대 프로젝트와 다르면 거부', () => {
+  assert.match(errs(feed({ project: 'P' })), /project 는/)
+  assert.match(errs(feed({ project: 'BarosBid' }), { project: 'Baroos' }), /불일치/)
+})
+test('astra H8: 같은 회고 조치 두 번 · 닫힌 조치 · 자료 모자람은 등재 안 함', () => {
+  const act = { epic: 1, actionNo: 1, action: 'x', owner: 'runner' }
+  const ref = { doc: 'r.md', epic: 1, actionNo: 1, owner: 'runner', fingerprint: retroFingerprint(act) }
+  const req = feed({ purpose: 'retro', stories: [story({ epic: 1, ledgerLines: [], retroRef: ref }), story({ title: '둘째', epic: 1, ledgerLines: [], retroRef: ref })] })
+  const sprint = 'development_status:\n  1-1-a: done\n'
+  const p = absorbPlan(req, sprint, { retro: { doc: 'r.md', actions: [act], requested: new Set() } })
+  assert.deepEqual(p.stories.map((s) => s.action), ['register', 'invalid'])
+  assert.equal(absorbPlan(req, sprint, { retro: { actions: [act], requested: new Set() } }).stories[0].action, 'need-recheck')
+  assert.equal(absorbPlan(req, sprint, { retro: { doc: 'r.md', actions: [{ ...act, status: 'done' }], requested: new Set() } }).stories[0].action, 'invalid')
+})
+test('astra M1: 승인 칸의 경로·배열·결합문자 변형도 거부', () => {
+  for (const k of ['humanConfirmed[0]', 'approval.businessApproved', 'humanConfirme\u0301d']) {
+    assert.equal(disposeText(JSON.stringify(feed({ reference: { note: { [k]: true } } }))).disposition, 'reject', k)
+  }
+})
+test('astra M2: dependsOn 선행 줄이 여럿이거나 편성기가 모르는 상태면 등재 안 함', () => {
+  assert.equal(gateDecision({ dependsOn: ['1-1'] }, 'development_status:\n  1-1-a: done\n  1-1-b: in-progress\n').action, 'invalid')
+  assert.equal(gateDecision({ dependsOn: ['1-1'] }, 'development_status:\n  1-1-a: closed\n').action, 'invalid')
+  assert.equal(gateDecision({ dependsOn: ['1-1'] }, 'development_status:\n  1-1-a: in-progress\n').action, 'register')
+})
+test('astra M3: 메모·5범주·예상 파일만 바뀌어도 같은 꼬리표가 아니다(conflict)', () => {
+  const req = feed({ id: 'feed-f', stories: [story({ epic: 1 })] })
+  const r = absorbPlan(req, 'development_status:\n  1-1-a: done\n').stories[0]
+  const s2 = 'development_status:\n  1-1-a: done\n' + r.row + '\n'
+  for (const o of [{ notes: '배포 안전장치 메모' }, { fiveCat: '외부 발송' }, { expectedFiles: ['a/b.mjs'] }]) {
+    assert.equal(absorbPlan(feed({ id: 'feed-f', stories: [story({ epic: 1, ...o })] }), s2).stories[0].action, 'conflict', JSON.stringify(o))
+  }
+})
+test('astra M4: epics 에만 있는 번호는 다시 쓰지 않음 · 꼬리표만 있고 절 없으면 conflict', () => {
+  const req = feed({ id: 'feed-e', stories: [story({ epic: 1 })] })
+  const sprint = 'development_status:\n  1-8-a: done\n'
+  assert.match(absorbPlan(req, sprint, { epicsText: '### Story 1.9: 기존 작업\n' }).stories[0].key, /^1-10-/)
+  const r = absorbPlan(req, sprint).stories[0]
+  assert.equal(absorbPlan(req, sprint + r.row + '\n', { epicsText: '' }).stories[0].action, 'conflict')
+  assert.equal(absorbPlan(req, sprint + r.row + '\n', { epicsText: r.section }).stories[0].action, 'already')
+})
+test('astra M5·M6: v1 답 연결은 완전한 토큰만 · 잘못된 배열은 보류', () => {
+  const v1 = { schema: SCHEMA_V1, id: 'v', project: 'BarosOne', createdAt: '2026-12-19T00:00:00.000Z', basis: { at: SHA }, stories: [{ title: 'X', evidence: 'Q11 답', ledgerLines: [] }], humanAnswers: [{ key: 'Q1', answer: 'x' }, { key: 'Q11', answer: 'y' }] }
+  const m = migrateV1(v1)
+  assert.equal(m.request.stories[0].answerRef, 'a2')
+  assert.equal(migrateV1({ ...v1, stories: { title: 'X', evidence: 'Q11' } }).status, 'hold')
+  assert.equal(migrateV1({ ...v1, humanAnswers: { key: 'Q1' } }).status, 'hold')
+})
+test('astra M8: 확인 수단이 있으면 v2 기준 커밋도 러너 클론에서 확인', () => {
+  assert.equal(dispose(feed(), { resolveCommit: () => null }).disposition, 'hold')
+  assert.equal(dispose(feed(), { resolveCommit: (r, s) => s }).disposition, 'accept')
+})
+test('astra L1: 자동 배정이 3자리를 넘으면 오류', () => {
+  assert.ok(assignKeys([story({ epic: 2 })], 'development_status:\n  2-999-x: done\n')[0].error)
 })

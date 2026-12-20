@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   parseLedger, newOpenSince, statusMap, queuedCount, epicsAwaitingRetro, openRetroActions,
-  humanHeldStories, pickCandidates, fileListOf, buildRequest, scan, gateCheck,
+  humanHeldStories, pickCandidates, fileListOf, buildRequest, scan, gateCheck, requestedLines,
 } from './feed-scan.mjs'
 import { validate, retroFingerprint, recheckRetroRef } from './request-lib.mjs'
 
@@ -69,9 +69,9 @@ test('후보: 새 줄 · 막 끝난 출처 · 돌고 있는 출처(조건부) ·
   const by = Object.fromEntries(r.candidates.map((c) => [c.head.slice(0, 6), c]))
   assert.deepEqual(by['설정 파일이'].doneGate, ['2-62'])
   assert.deepEqual(by['설정 파일이'].why, ['source-active'])
-  assert.deepEqual(by['형제 목은 '].doneGate, [])
+  assert.deepEqual(by['형제 목은 '].doneGate, ['2-64']) // 출처가 기준 판에 done 이어도 조건은 남긴다 — 받는 쪽이 지금 상태표로 다시 본다(astra H4)
   assert.deepEqual(by['형제 목은 '].why, ['new-open', 'source-just-done'])
-  assert.deepEqual(by['다른 스토리'].doneGate, ['2-70'])
+  assert.deepEqual(by['다른 스토리'].doneGate, ['2-64', '2-70']) // 출처(2.64) + 같은 파일 스토리
   assert.equal(r.human.length, 0) // 사람 몫 줄(2.65)은 새 줄도 출처 변화도 아니라 후보에 오르지 않는다
 })
 
@@ -100,7 +100,7 @@ test('File List 읽기', () => {
 
 test('요청서 v2 초안: 출처·목적·기준 커밋 · 후보는 참고 칸 · 승인 칸 없음', () => {
   const at = 'a'.repeat(40)
-  const req = buildRequest({ basis: { repo: 'R', at, since: null, gatesAt: '2026-12-20T00:00:00.000Z' }, candidates: [{ line: 3 }], human: [], gates: [], pending: [], retro: { openActions: [] } }, { project: 'P', id: 'feed-1', now: new Date('2026-12-10T00:00:00Z') })
+  const req = buildRequest({ basis: { repo: 'R', at, since: null, gatesAt: '2026-12-20T00:00:00.000Z' }, candidates: [{ line: 3 }], human: [], gates: [], pending: [], retro: { openActions: [] } }, { project: 'Baroos', id: 'feed-1', now: new Date('2026-12-10T00:00:00Z') })
   assert.equal(req.schema, 'runner-feed/request/2')
   assert.equal(req.origin, 'runner-feed')
   assert.equal(req.purpose, 'feed')
@@ -112,7 +112,7 @@ test('요청서 v2 초안: 출처·목적·기준 커밋 · 후보는 참고 칸
   assert.equal(validate(req).ok, false) // 스토리·질문 없는 초안은 그대로 내면 「빈 요청」
   // 창이 스토리를 채우면 받는 쪽 검사기를 통과한다
   req.stories.push({ title: '설정 파일 라운드 검사', ledgerLines: [3], evidence: '원장 L3', doneGate: ['2-62'], expectedFiles: ['tools/qa/test-affected.mjs'], size: 'S' })
-  const v = validate(req, { channel: 'feed', project: 'P' })
+  const v = validate(req, { channel: 'feed', project: 'Baroos' })
   assert.deepEqual(v.errors, [])
 })
 
@@ -179,11 +179,13 @@ test('회고 조치: 재검사 조건(문서·조치 번호·담당·지문) —
   const [a] = openRetroActions(t)
   assert.equal(a.actionNo, 2) // 닫힌 것 포함 순번
   const ref = { doc: 'ss.yaml', epic: 16, actionNo: 2, owner: 'runner', fingerprint: retroFingerprint(a) }
-  assert.equal(recheckRetroRef(ref, [a]).ok, true)
-  assert.equal(recheckRetroRef(ref, [{ ...a, action: '바뀐 조치' }]).ok, false)
-  assert.equal(recheckRetroRef(ref, [{ ...a, owner: '사람' }]).ok, false)
-  assert.equal(recheckRetroRef(ref, []).ok, false)
-  assert.equal(recheckRetroRef(ref, [a], { requested: new Set(['ss.yaml#16#2#' + ref.fingerprint]) }).ok, false)
+  const o = { doc: 'ss.yaml', requested: new Set() }
+  assert.equal(recheckRetroRef(ref, [a], o).ok, true)
+  assert.equal(recheckRetroRef(ref, [a]).ok, false) // 문서·처리 이력 없이 통과 못 함(astra H8)
+  assert.equal(recheckRetroRef(ref, [{ ...a, action: '바뀐 조치' }], o).ok, false)
+  assert.equal(recheckRetroRef(ref, [{ ...a, owner: '사람' }], o).ok, false)
+  assert.equal(recheckRetroRef(ref, [], o).ok, false)
+  assert.equal(recheckRetroRef(ref, [a], { doc: 'ss.yaml', requested: new Set(['ss.yaml#16#2#' + ref.fingerprint]) }).ok, false)
 })
 
 test('게이트 대조는 편성기와 같은 사람 몫 판정 — 옛 「⏸ 러너 편성 제외」·⏸사람(…)·열린 결정 키(sol M4)', () => {
@@ -200,4 +202,24 @@ test('어댑터 기준 입력이 절대 경로면 멈춘다 · 기준 커밋에 
   writeFileSync(join(dir, 'ss.yaml'), SPRINT('done', 'done')); g('add', '.'); g('commit', '-qm', 'x')
   assert.throws(() => scan({ adapter: { repo: dir, sprintStatus: join(dir, 'ss.yaml'), deferredWork: 'dw.md', storiesDir: 'a' } }), /저장소 상대 경로/)
   assert.throws(() => scan({ adapter: { repo: dir, sprintStatus: 'ss.yaml', deferredWork: 'dw.md', storiesDir: 'a' } }), /원장\(dw\.md\)이 없다/)
+})
+
+// ── astra 6.3 지적 시험 ──
+test('astra H4: 출처가 done-pending(편성기는 done 으로 읽음)이면 겹침 검사 대상에서도 빠지지 않는다', () => {
+  const sprint = 'development_status:\n  2-62-a: done-pending\n'
+  const r = pickCandidates({ items: parseLedger(LEDGER_NOW), baseItems: [], now: statusMap(sprint), carry: ['L3'], active: [] })
+  for (const c of r.candidates.filter((c) => c.story === '2-62')) assert.deepEqual(c.doneGate, ['2-62'])
+})
+test('astra M7: CRLF 상태표도 사람 몫 판정 · ⏸단계B(👤) 는 사람 몫 아님', () => {
+  assert.deepEqual(humanHeldStories('development_status:\r\n  1-1-a: review  # 👤 결정\r\n').map((x) => x.key), ['1-1-a'])
+  assert.deepEqual(humanHeldStories('development_status:\n  1-1-a: backlog  # ⏸단계B(👤 화면 확인)\n'), [])
+})
+test('astra M10: 대기열·보류에 이미 낸 원장 줄을 읽는다(읽기만)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rf-q-'))
+  const q = join(root, 'queue'); mkdirSync(q); mkdirSync(join(root, 'held'))
+  writeFileSync(join(q, 'a.json'), JSON.stringify({ stories: [{ ledgerLines: [35, 36] }] }))
+  writeFileSync(join(root, 'held', 'b.json'), JSON.stringify({ stories: [{ ledgerLines: [40] }] }))
+  assert.deepEqual([...requestedLines(q).lines].sort(), [35, 36, 40])
+  writeFileSync(join(q, 'bad.json'), '{')
+  assert.match(requestedLines(q).error, /못 읽었다/)
 })
