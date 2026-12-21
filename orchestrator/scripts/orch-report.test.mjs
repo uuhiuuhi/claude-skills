@@ -397,6 +397,7 @@ test('완료 단계 — 입장 조건 4개와 반영 증거(읽어서 대조만)
   // 0단계의 인계 가능 = 👤 에게 묻기만
   const { json } = buildReport(fresh1([proj(d)]), { nowMs: NOW })
   assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['last-check']); assert.match(json.humanTurns.all[0].text, /last-check 시작할까요/); assert.equal(json.actions.lastCheckRequest, false)
+  assert.match(json.humanTurns.all[0].text, /^\[.+\] 인계 가능 후보\(입장 조건 4\/4 · 반영 증거 확인\) — 묻기 직전에 다시 수집해 러너 정지\(잠금·예약\)가 그대로일 때만 「last-check 시작할까요」$/) // 보고기는 잠금·예약을 다시 읽지 못한다 — 「후보」로만 쓰고 창이 다시 수집한 뒤 묻는다(4차 sol high)
 })
 
 test('일감 바닥 — 최근 2라운드 연속 편성 0 ∧ 선행 대기·일일 상한·체인 보류 없음', () => {
@@ -620,6 +621,12 @@ test('수집 결과의 최신성(astra high) — 보고 시각 기준 30분 넘�
   const at = (min, set) => buildReport(fresh1([proj(d, set)]), { nowMs: NOW + min * M })
   assert.equal(at(0).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(HANDOVER_FRESH_MIN).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(0).json.scanFresh.ok, true)
   assert.deepEqual(at(HANDOVER_FRESH_MIN).json.humanTurns.all.map((t) => t.kind), ['last-check'])
+  // 보고기는 「인계 가능」이라고 단정하지 않는다(4차 sol high) — 수집 직후여도 늘 「인계 가능 후보」(쓰기 0·자식 프로세스 0 이라 표시 직전에 잠금·예약을 다시 읽지 못한다)
+  for (const min of [0, HANDOVER_FRESH_MIN, HANDOVER_FRESH_MIN + 1, SCAN_FRESH_MIN]) {
+    const { json, text } = at(min)
+    assert.doesNotMatch(text, /인계 가능(?! 후보)/, String(min)); assert.doesNotMatch(JSON.stringify(json), /인계 가능(?! 후보)/, String(min))
+  }
+  assert.equal(at(0).json.projects[0].stage.label, '인계 가능 후보'); assert.match(at(0).text, /완료 단계: 인계 가능 후보(?! —)/); assert.match(at(0).text, /묻기 직전에 다시 수집해 러너 정지\(잠금·예약\)가 그대로일 때만 「last-check 시작할까요」/)
   // 「인계 가능」 표시 직전 재확인(3차 sol high) — 수집 뒤 러너가 다시 켜졌을 수 있다: 5분 넘은 수집이면 「후보」로 낮추고 last-check 을 묻지 않는다(30분 안이어도)
   for (const min of [HANDOVER_FRESH_MIN + 1, 12, SCAN_FRESH_MIN]) {
     const { json, text } = at(min)

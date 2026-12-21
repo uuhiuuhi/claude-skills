@@ -29,7 +29,7 @@ export const MAX_TURNS = 3
 export const LOOP_STALE_MIN = 5 // 루프 심박은 1분마다(PLAN 4절) — 5분 넘게 없으면 저하 구간(보험 경로만)
 export const MERGE_FAIL_TURN = 3 // main 반영 연속 실패가 이 횟수 이상이면 👤 차례에 올린다
 export const SCAN_FRESH_MIN = 30 // 수집 결과가 이보다 오래됐으면 「바닥」·완료 단계 같은 긍정 판정을 보류한다(보고 시각 기준으로 다시 본다)
-export const HANDOVER_FRESH_MIN = 5 // 「인계 가능」은 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
+export const HANDOVER_FRESH_MIN = 5 // 「인계 가능 후보」(last-check 을 물을 재료)는 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
 export const LOG_RECOVERED_SHOW_MS = 24 * 3600000 // 경보 기록 복구(격리·순환)를 보고에 싣는 기간
 // 유효기간(orch-scan 과 같은 값 — 시험이 대조한다 · 이 파일은 자식 프로세스를 쓰는 orch-scan 을 불러오지 않는다)
 export const OBS_STALE_MS = 24 * 3600000 // 편성 관측
@@ -207,7 +207,7 @@ export function floorState(planner) {
 }
 
 const DONE_STATUS = new Set(['done', 'cancelled', 'canceled'])
-export const STAGE_LABEL = { 'in-progress': '진행 중', unknown: '판정 불가', exhausted: '자동 편성 소진', 'human-wait': '사람 몫 대기', 'entry-ok': '입장 조건 4/4', 'handover-candidate': '인계 가능 후보 — 다시 수집해 확인', 'handover-ready': '인계 가능' }
+export const STAGE_LABEL = { 'in-progress': '진행 중', unknown: '판정 불가', exhausted: '자동 편성 소진', 'human-wait': '사람 몫 대기', 'entry-ok': '입장 조건 4/4', 'handover-candidate': '인계 가능 후보 — 다시 수집해 확인', 'handover-ready': '인계 가능 후보' } // 보고기는 「인계 가능」으로 단정하지 않는다 — 잠금·예약을 다시 읽지 못하므로 늘 후보(창이 묻기 직전에 다시 수집해 확인 · SKILL ④)
 const ENTRY_NAME = { c1: '①전부 done', c2: '②마지막 운영 반영', c3: '③러너 정지', c4: '④작업 트리·origin' }
 const tri = (ok, note) => ({ ok, note })
 const all3 = (list) => (list.some((x) => x === false) ? false : list.some((x) => x !== true) ? U('재료 일부 모름') : true)
@@ -366,7 +366,7 @@ function projectView(p, i, nowMs, fresh) {
     if (!['in-progress', 'unknown'].includes(v.stage.stage)) v.stage = { ...v.stage, stage: 'unknown', label: STAGE_LABEL.unknown, unknown: [...v.stage.unknown, fresh.why] }
     if (v.floor.floor === true) v.floor = { floor: U(fresh.why), humanFloor: U(fresh.why) }
   } else if (v.stage.stage === 'handover-ready' && fresh.ageMin > HANDOVER_FRESH_MIN) {
-    // 「인계 가능」 표시 직전 재확인(3차 sol high): 수집 뒤 러너가 다시 시작했을 수 있다 — 5분 넘은 수집이면 후보로 낮추고 다시 수집하게 한다(다른 판정의 30분 기준은 그대로)
+    // 「인계 가능」 표시 직전 재확인(3차·4차 sol high): 수집 뒤 러너가 다시 시작했을 수 있다 — 5분 안이어도 「후보」로만 쓰고(묻기 직전 재수집은 창 몫), 5분 넘은 수집이면 「후보 — 다시 수집해 확인」으로 낮춰 묻지 않는다(다른 판정의 30분 기준은 그대로)
     v.stage = { ...v.stage, stage: 'handover-candidate', label: STAGE_LABEL['handover-candidate'] }
   }
   v.unknownCount = unknownPaths(p).length
@@ -427,7 +427,7 @@ function projectView(p, i, nowMs, fresh) {
   const rej = p.feedQueues?.rejected?.count; const fro = p.feedQueues?.frozen?.count
   if ((num(rej) && rej > 0) || (num(fro) && fro > 0)) turn(32, 'feed-rejected', `일감 요청 거부 ${num(rej) ? rej : '모름'}건 · 동결 ${num(fro) ? fro : '모름'}건 — 러너일감 창에서 확인`)
   if (num(fails) && fails >= MERGE_FAIL_TURN) turn(35, 'main-merge', `main 반영 ${fails}회 연속 실패 — 러너 창에서 확인`)
-  if (st.stage === 'handover-ready') turn(40, 'last-check', '완료 판정(입장 조건 4/4 · 반영 증거 확인) — last-check 시작할까요')
+  if (st.stage === 'handover-ready') turn(40, 'last-check', '인계 가능 후보(입장 조건 4/4 · 반영 증거 확인) — 묻기 직전에 다시 수집해 러너 정지(잠금·예약)가 그대로일 때만 「last-check 시작할까요」')
   else if (st.stage === 'handover-candidate') turn(40, 'handover-recheck', `인계 가능 후보(입장 조건 4/4 · 반영 증거) — 수집한 지 ${dur(fresh.ageMin)} 지남 · 다시 수집해 확인한 뒤 판정`)
   else if (st.stage === 'human-wait') turn(45, 'human-wait', `자동으로 할 일은 끝남 — 사람 몫 ${st.humanItems}건이 남음(결정 창구 확인)`)
   else if (v.floor.humanFloor === true) turn(46, 'human-floor', '사람 결정이 없어 일감 바닥 — 결정 창구 확인')

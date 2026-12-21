@@ -1402,3 +1402,80 @@ test('인계는 기록 먼저 → 세대 파일(3차 sol high) — 어느 쪽이
   assert.equal(readFileSync(join(c.dir, 'loop.json'), 'utf8'), loopBefore); assert.equal(A.status(c.at(1)).currentGen, 1)
   assert.equal(A.check(c.at(1), owner('w1', 1)).exit, 0) // 옛 주인이 그대로 주인이다
 })
+
+// ── 4차 좁은 확인(sol 6.2) 지적 재현 시험 ─────────────────────────────────────────
+
+test('복구·순환은 닫히지 않은 사건의 발송 상태를 잃지 않는다(4차 sol high) — 8일 전 확정 발송 + 미ack 사건 = 복구 뒤 재발송 0 · 재시도를 포기한 사건 = 복구 뒤에도 포기(예산이 되살아나지 않는다) · 닫힌 사건의 옛 줄은 그대로 순환', () => {
+  const DAY = 24 * 60
+  // ① 크기 상한 순환 — 요청은 나갔지만 ack 하지 못한 사건(8일 전 발송)
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); const [closed] = A.check(b.at(1), me).newEvents; const sClosed = push(b.at(1), me); A.ack(b.at(1), me, [closed]) // 닫힌 사건
+  b.nh('pa', 2, [item('pa', 0), item('pa', 1.5)]); const [open] = A.check(b.at(2), me).newEvents; const sOpen = push(b.at(2), me) // 열린 사건(확정 발송 · ack 없음)
+  assert.deepEqual([sClosed.action, sOpen.action, b.event(closed).ack !== null, b.event(open).ack], ['send', 'send', true, null])
+  const logPath = join(b.dir, 'alerts.log')
+  writeFileSync(logPath, `${readFileSync(logPath, 'utf8')}${' '.repeat(A.LOG_MAX_BYTES)}\n`)
+  assert.equal(A.readAlertLog(logPath).state, 'too-big')
+  const again = A.sendBegin(b.at(8 * DAY), me)
+  assert.deepEqual([again.exit, again.action], [0, 'none']) // 옛 판: 7일 넘은 발송 줄을 버려 같은 사건을 다시 보냈다
+  assert.equal(A.sendBegin(b.at(8 * DAY), insR(9)).action, 'none') // 보험도 다시 보내지 않는다
+  const log = b.log()
+  assert.equal(log.filter((l) => l.type === 'log-recovered').length, 1); assert.equal(quar(b).length, 1)
+  assert.deepEqual(log.filter((l) => l.type === 'send').map((l) => [l.sendId, l.status, !!l.pending]), [[sOpen.sendId, 'requested', true], [sOpen.sendId, 'requested', false]]) // 열린 사건의 시작 줄·확정 줄은 나이와 상관없이 남는다
+  assert.equal(log.some((l) => l.sendId === sClosed.sendId || l.type === 'ack'), false) // 닫힌 사건의 7일 넘은 줄은 순환(기록이 끝없이 자라지 않는다)
+  assert.deepEqual(A.status(b.at(8 * DAY)).unsent, [])
+  // ② 깨진 줄 복구 — 재시도 3번을 다 쓰고 포기한 사건
+  const c = box(); c.fresh(0)
+  take(c.at(0), 'w1'); const cm = owner('w1', 1)
+  c.nh('pa', 1, [item('pa', 0)]); const [lost] = A.check(c.at(1), cm).newEvents
+  assert.equal(drain(c.at(1), cm, 'skipped-active').length, 1)
+  for (const [k, m] of [[1, 121], [2, 241], [3, 361]]) assert.equal(push(c.at(m), insR(k), 'skipped-active').mode, 'retry', `재시도 ${k}`)
+  const over = A.sendBegin(c.at(481), insR(4))
+  assert.deepEqual([over.action, over.gaveUp], ['none', [lost]])
+  const before = c.log()
+  appendFileSync(join(c.dir, 'alerts.log'), '{ 깨진 줄\n')
+  const after = A.sendBegin(c.at(8 * DAY), insR(5))
+  assert.deepEqual([after.exit, after.action, after.gaveUp, after.held.gaveUp], [0, 'none', [lost], 1]) // 옛 판: 이력이 사라져 새 사건처럼 다시 나가고 재시도 3번이 되살아났다
+  const own = A.sendBegin(c.at(8 * DAY), cm)
+  assert.deepEqual([own.action, own.gaveUp], ['none', [lost]])
+  const kept = c.log()
+  assert.equal(kept.filter((l) => l.type === 'log-recovered').length, 1)
+  assert.deepEqual(kept.filter((l) => l.type === 'send'), before.filter((l) => l.type === 'send')) // 발송 시도·확정·재시도 묶음 줄 전부
+  assert.deepEqual(kept.filter((l) => l.type === 'gave-up'), before.filter((l) => l.type === 'gave-up')); assert.equal(kept.filter((l) => l.type === 'gave-up').length, 1) // 포기 줄도 그대로(다시 적지 않는다)
+  // 보고 창이 그 사건을 닫으면(ack) 다음 순환부터는 그 줄들도 7일 기준으로 빠진다
+  assert.deepEqual(A.ack(c.at(8 * DAY), cm, [lost]).acked, [lost])
+  appendFileSync(join(c.dir, 'alerts.log'), '{ 깨진 줄\n')
+  assert.equal(A.sendBegin(c.at(16 * DAY), cm).action, 'none')
+  assert.equal(c.log().some((l) => l.type === 'send' || l.type === 'gave-up'), false)
+})
+
+test('복구 전 원본 확인(4차 sol high) — alerts.log 가 다른 파일의 하드링크(링크 수 2)면 격리·복구를 거부한다(코드 6) · 원본·다른 링크 불변 · 격리는 이름 바꾸기뿐(새 링크·사본 0)', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me); push(b.at(1), me)
+  const logPath = join(b.dir, 'alerts.log'); const victim = join(b.states.pa, 'watchdog.log') // 러너 쪽 파일이라고 치자
+  const damaged = `${readFileSync(logPath, 'utf8')}{ 깨진 줄\n`
+  writeFileSync(victim, damaged); rmSync(logPath)
+  let linked = true
+  try { linkSync(victim, logPath) } catch { linked = false }
+  if (linked) {
+    assert.equal(statSync(logPath).nlink, 2)
+    b.fresh(2, { pa: [item('pa', 0), item('pa', 1.5)] })
+    for (const [name, fn] of [['check', () => A.check(b.at(2), me)], ['send-begin', () => A.sendBegin(b.at(2), me)], ['보험 send-begin', () => A.sendBegin(b.at(2), INS)], ['ack', () => A.ack(b.at(2), me, 'all')], ['takeover', () => A.takeover(b.at(2), 'w2', 1)], ['send-check', () => A.sendCheck(b.at(2), me, 's-x', 'x')]]) assert.equal(codeOf(fn), A.EXIT.DEGRADED, name) // 옛 판: 격리 이름을 하나 더 붙여(링크 수 3) 남의 파일에 별칭을 만들고 0 으로 끝났다
+    const ins = A.insurance(b.at(2))
+    assert.deepEqual([ins.exit, ins.action], [A.EXIT.DEGRADED, 'none']); assert.match(ins.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\) 복구 실패\(보통 파일 1개가 아님\(링크·하드링크\)\)/)
+    assert.deepEqual(quar(b), []); assert.equal(readdirSync(b.dir).some((n) => /\.tmp-/.test(n)), false)
+    assert.equal(readFileSync(victim, 'utf8'), damaged); assert.equal(readFileSync(logPath, 'utf8'), damaged); assert.equal(statSync(victim).nlink, 2)
+    assert.equal(b.held('loop.lock'), false); assert.equal(b.held('alerts.lock'), false)
+    rmSync(logPath)
+  }
+  // 보통 파일 1개면 복구한다 — 격리 파일 = 이름만 바뀐 원본 그 자체(링크 수 1 · 새 링크·사본을 만들지 않는다)
+  writeFileSync(logPath, damaged)
+  assert.equal(A.check(b.at(3), me).ok, true)
+  const q = quar(b)
+  assert.deepEqual(q, [`alerts.log.quarantine-${stamp(3)}`]); assert.equal(readFileSync(join(b.dir, q[0]), 'utf8'), damaged)
+  assert.deepEqual([statSync(join(b.dir, q[0])).nlink, statSync(logPath).nlink, A.readAlertLog(logPath).state], [1, 1, 'ok'])
+  assert.equal(readFileSync(victim, 'utf8'), damaged); assert.equal(readdirSync(b.dir).some((n) => /\.tmp-/.test(n)), false)
+  const code = readFileSync(LIB, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  assert.doesNotMatch(code, /copyFileSync/); assert.equal((code.match(/\blinkSync\(/g) || []).length, 1) // 링크를 만드는 곳 = 「없을 때만 만들기」(임시 파일 → 새 파일) 한 곳뿐
+})

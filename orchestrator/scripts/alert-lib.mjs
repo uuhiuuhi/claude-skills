@@ -32,7 +32,8 @@
  * 불변식 8(조용한 실패 금지): 상태 = requested / received(👤 확인 때만 · 그 발송이 requested 로 확정된 뒤에만) / unknown / undeliverable / skipped-active.
  *   「마지막 received」·24시간 중복 방지·하루 상한은 requested·received 만 센다. 기록 판독기 = readAlertLog(orch-scan 도 같이 쓴다).
  *   **기록 손상이 푸시를 무기한 멈추지 않는다**(3차 sol high — 조용히 멈추느니 한 번 더 보낸다): 깨진 줄이 1줄이라도 있거나 크기 상한을 넘으면
- *   쓰는 명령의 첫머리(prepare)가 원본을 `alerts.log.quarantine-<시각>` 으로 격리하고, 읽히는 줄 중 최근 7일 발송·ack·takeover 만 새 기록으로 옮긴 뒤
+ *   쓰는 명령의 첫머리(prepare)가 원본을 `alerts.log.quarantine-<시각>` 으로 격리하고(이름 바꾸기만 · 원본이 보통 파일 1개일 때만), 읽히는 줄 중 최근 7일 발송·ack·takeover 와
+ *   **닫히지 않은(ack 없는) 사건에 이어진 줄 전부(나이 무관 — 재발송·재시도 한도 되살아남 방지)** 만 새 기록으로 옮긴 뒤
  *   (`log-recovered` 1줄) 정상 흐름을 잇는다. 복구 뒤 24시간 안 첫 발송 문장에 「경보 기록 복구됨 — 중복 알림 가능」을 한 번 붙인다.
  *   **복구 자체가 실패하거나 기록을 아예 못 읽을 때만** 발송 판정을 멈춘다(코드 6). 읽기만 하는 status 는 고치지 않고 손상 상태를 그대로 「모름」으로 낸다.
  *   세대 파일(loop.json)과 인계 기록(takeover 줄)도 같은 첫머리에서 맞춘다 — 인계는 「기록 먼저 → 세대 파일」 순서라 어느 쪽이 끊겨도 다음 호출이 잇는다.
@@ -57,7 +58,7 @@
  */
 import {
   readFileSync, writeFileSync, renameSync, linkSync, unlinkSync, mkdirSync, readdirSync, realpathSync,
-  openSync, closeSync, fstatSync, lstatSync, statSync, readSync, writeSync, copyFileSync, constants as FS,
+  openSync, closeSync, fstatSync, lstatSync, statSync, readSync, writeSync,
 } from 'node:fs'
 import { join, resolve, dirname, basename, isAbsolute, sep } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -85,7 +86,7 @@ export const INS_GAP_DIRECT_MS = 90 * 60000 // 주 1회 모드 보험 1시간 �
 export const STALE_GRACE_MS = 35 * 60000 // 관측 끊김 뒤 처음 본 낡음은 감시자(30분 주기)가 한 번 돌 시간을 준 뒤에만 사건으로
 export const TEXT_MAX = 240
 export const LOG_MAX_BYTES = 8 * 1024 * 1024 // alerts.log 가 이보다 크면 통째로 읽지 않는다(too-big) — 쓰는 명령이 격리·순환한다(recoverLog)
-export const LOG_KEEP_MS = 7 * 24 * 3600000 // 격리·순환 때 새 기록으로 옮기는 범위(최근 7일 발송·ack·takeover)
+export const LOG_KEEP_MS = 7 * 24 * 3600000 // 격리·순환 때 새 기록으로 옮기는 범위(최근 7일 발송·ack·takeover) — 닫히지 않은 사건에 이어진 줄은 이 범위와 상관없이 남긴다
 export const RECOVER_READ_MAX = 64 * 1024 * 1024 // 복구 때 원본에서 읽는 양(이보다 크면 끝부분만 — 추가 전용이라 최근 기록은 끝에 있다)
 export const RECOVERY_NOTICE = '경보 기록 복구됨 — 중복 알림 가능' // 복구 뒤 24시간 안 첫 발송 문장 끝에 한 번(고정 문장)
 const COUNTED = new Set(['requested', 'received'])
@@ -98,6 +99,7 @@ const ROUND_ID = /^r-[A-Za-z0-9-]{1,40}$/
 const BAD_SEGMENT = /^(runner-feed|queue.*|gitrunner|.*-auto|.*-runner|orch-level\.json)$/i
 const ALLOWED = /^(loop\.json|loop\.run|loop\.lock\.\d{1,12}|alerts\.lock\.\d{1,12}|alerts\.log|alerts\.log\.quarantine-\d{14}(-[2-9])?|baseline\.json|events\/[A-Za-z0-9._-]{1,100}\.json)$/
 const KEEP_TYPES = new Set(['send', 'ack', 'takeover', 'log-recovered'])
+const EVENT_TYPES = new Set(['send', 'capped', 'gave-up']) // 사건 id 목록(events)을 싣는 줄 — 닫히지 않은 사건의 것은 순환에서 빼지 않는다
 const SCRATCH = /\.tmp-[a-f0-9]{8}$/
 const OWNER_ID = /^[A-Za-z0-9_.:-]{1,80}$/
 const SAFE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,29}$/u
@@ -517,29 +519,38 @@ function syncLoop(ctx) {
 /**
  * 기록 격리·복구(loop.lock 아래에서만) — 깨진 줄이 있거나 크기 상한을 넘은 alerts.log 를 `alerts.log.quarantine-<시각>` 으로 남기고
  * (덮어쓰지 않는다 · 같은 초에 또 생기면 -2…-9), 읽히는 줄 중 **최근 7일 발송·ack·takeover·복구 기록**만 새 alerts.log 로 옮긴 뒤 `log-recovered` 1줄을 붙인다.
- * 가장 큰 세대의 인계 줄은 7일이 지났어도 남긴다(세대가 뒤로 가지 않게). 원본에 다른 이름을 하나 더 붙인 뒤(없을 때만) 새 기록으로 바꿔치우므로 alerts.log 가 없는 순간이 없다.
- * 반환 = 복구 기록 줄 | null(고칠 것 없음). 격리·옮겨 적기가 실패하면 저하(코드 6 — 발송 판정 중단).
+ * **닫히지 않은 사건(ack 없음 · 깨진 사건 파일 포함)에 이어진 줄**(발송 시작·이어받기·확정·수신 · 재시도 묶음 · 포기·상한 대기)은 나이·크기와 상관없이 전부 남긴다(4차 sol high) —
+ *   버리면 그 사건이 「보낸 적 없는 새 사건」으로 보여 다시 나가고 재시도 한도(3번)·포기가 되살아난다. 닫힌 사건의 옛 줄만 순환한다.
+ * 가장 큰 세대의 인계 줄은 7일이 지났어도 남긴다(세대가 뒤로 가지 않게).
+ * 원본은 **보통 파일 1개(심볼릭 링크 아님 · 링크 수 1)** 일 때만 다룬다 — 다른 파일의 하드링크면 거부한다(격리가 남의 파일에 이름을 하나 더 붙이지 않게 · 4차 sol high).
+ * 반환 = 복구 기록 줄 | null(고칠 것 없음). 원본 확인·격리·옮겨 적기가 실패하면 저하(코드 6 — 발송 판정 중단 · 원본은 그대로).
  */
 function recoverLog(ctx) {
   const abs = guarded(ctx, 'alerts.log'); const r = readAlertLog(abs)
   if (r.state !== 'damaged' && r.state !== 'too-big') return null
   try {
-    if (!lstatSync(abs).isFile()) throw new Error('보통 파일이 아님(링크)')
+    const ls = lstatSync(abs)
+    if (ls.isSymbolicLink() || !ls.isFile() || ls.nlink !== 1) throw new Error('보통 파일 1개가 아님(링크·하드링크)')
     const nowMs = ctx.now(); const read = parseLog(tailText(abs)); const top = topTakeover(read.lines)
-    let kept = read.lines.filter((l) => l === top || (KEEP_TYPES.has(l.type) && Date.parse(l.at) >= nowMs - LOG_KEEP_MS))
-    let bytes = 0; let from = kept.length // 7일치가 상한의 절반을 넘으면 최근 것부터 그만큼만(순환 직후 다시 상한에 걸리지 않게)
-    while (from > 0 && (bytes += Buffer.byteLength(JSON.stringify(kept[from - 1])) + 1) <= LOG_MAX_BYTES / 2) from--
-    kept = parseLog(kept.slice(from).map((l) => JSON.stringify(l)).join('\n')).lines // 앞 줄이 빠져 확인 근거가 끊긴 received 는 싣지 않는다
-    const stamp = iso(nowMs).replace(/[-:.TZ]/g, '').slice(0, 14)
-    let name = null
-    for (const tail of ['', '-2', '-3', '-4', '-5', '-6', '-7', '-8', '-9']) {
-      const q = `alerts.log.quarantine-${stamp}${tail}`
-      confirmHold(ctx, q)
-      try { setAside(ctx, q); name = q; break } catch (e) { if (e?.code !== 'EEXIST') throw e }
+    const open = new Set(listEvents(ctx).filter((e) => e.broken || !e.ack).map((e) => e.id))
+    const must = (l) => l === top || (EVENT_TYPES.has(l.type) && l.events.some((id) => open.has(id)))
+    const size = (l) => Buffer.byteLength(JSON.stringify(l)) + 1
+    const keep = new Set(read.lines.filter(must))
+    let room = LOG_MAX_BYTES / 2 - [...keep].reduce((n, l) => n + size(l), 0) // 나머지 7일치는 남은 자리(상한의 절반)만큼만 최근 것부터(순환 직후 다시 상한에 걸리지 않게)
+    for (let i = read.lines.length - 1; i >= 0; i--) {
+      const l = read.lines[i]
+      if (keep.has(l) || !KEEP_TYPES.has(l.type) || !(Date.parse(l.at) >= nowMs - LOG_KEEP_MS)) continue
+      if ((room -= size(l)) < 0) break
+      keep.add(l)
     }
+    const kept = parseLog(read.lines.filter((l) => keep.has(l)).map((l) => JSON.stringify(l)).join('\n')).lines // 앞 줄이 빠져 확인 근거가 끊긴 received 는 싣지 않는다
+    const stamp = iso(nowMs).replace(/[-:.TZ]/g, '').slice(0, 14)
+    const name = ['', '-2', '-3', '-4', '-5', '-6', '-7', '-8', '-9'].map((tail) => `alerts.log.quarantine-${stamp}${tail}`).find((q) => !exists(guarded(ctx, q)))
     if (!name) throw new Error('격리 파일 이름이 모두 쓰임')
     const rec = { at: iso(nowMs), type: 'log-recovered', from: r.state, corrupt: read.corrupt, kept: kept.length, quarantine: name }
-    writeAtomic(ctx, 'alerts.log', `${[...kept, rec].map((l) => JSON.stringify(l)).join('\n')}\n`)
+    const text = `${[...kept, rec].map((l) => JSON.stringify(l)).join('\n')}\n`
+    if (Buffer.byteLength(text) > LOG_MAX_BYTES) throw new Error('닫히지 않은 사건의 발송 이력만으로 크기 상한 초과')
+    setAside(ctx, name, text)
     ctx.logRecovered = rec
     return rec
   } catch (e) {
@@ -547,12 +558,21 @@ function recoverLog(ctx) {
     fail(EXIT.DEGRADED, `발송 기록(alerts.log) 복구 실패(${oneLine(e?.code ?? e?.message, 60) || '오류'}) — 발송 판정 중단 · ${r.why}`)
   }
 }
-/** 원본에 격리 이름을 하나 더 붙인다(이미 있으면 EEXIST — 덮어쓰지 않는다). 이름 붙이기가 안 되는 파일 시스템이면 「없을 때만 복사」. */
-function setAside(ctx, q) {
-  try { linkSync(guarded(ctx, 'alerts.log'), guarded(ctx, q)) } catch (e) {
-    if (e?.code === 'EEXIST') throw e
-    copyFileSync(guarded(ctx, 'alerts.log'), guarded(ctx, q), FS.COPYFILE_EXCL)
-  }
+const exists = (abs) => { try { lstatSync(abs); return true } catch (e) { if (e?.code === 'ENOENT') return false; throw e } }
+/**
+ * 원본을 격리 이름으로 **옮기고**(이름 바꾸기만 — 링크·사본을 새로 만들지 않는다) 곧바로 미리 써 둔 새 기록을 그 자리에 놓는다.
+ * 격리 이름이 비어 있는지는 부르는 쪽이 방금 확인했다(이 이름은 loop.lock 아래의 이 함수만 만든다). 새 기록을 놓지 못하면 원본을 제자리로 되돌린다.
+ * 한계: 두 이름 바꾸기 사이(아주 짧은 틈)에 프로세스가 죽으면 alerts.log 가 없는 채 남는다(원본은 격리 파일에 온전하다 · 다음 호출은 빈 이력으로 시작).
+ */
+function setAside(ctx, q, text) {
+  const abs = guarded(ctx, 'alerts.log'); const tmp = guarded(ctx, `alerts.log.tmp-${rand()}`)
+  confirmHold(ctx, 'alerts.log')
+  writeFileSync(tmp, text, { flag: 'wx' })
+  try {
+    confirmHold(ctx, q)
+    retryBusy(() => renameSync(guarded(ctx, 'alerts.log'), guarded(ctx, q)))
+    try { retryBusy(() => renameSync(tmp, abs)) } catch (e) { try { renameSync(guarded(ctx, q), guarded(ctx, 'alerts.log')) } catch { /* 원본은 격리 이름으로 남는다 */ } throw e }
+  } catch (e) { try { unlinkSync(tmp) } catch { /* 남은 임시 파일은 무해 */ } throw e }
 }
 /**
  * 쓰는 명령의 첫머리 — 기록이 손상·초과면 격리·복구하고, 세대 파일과 인계 기록이 어긋났으면 맞춘다(둘 다 loop.lock 아래).
