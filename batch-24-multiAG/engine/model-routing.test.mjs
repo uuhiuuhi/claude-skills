@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StageRouter } from './runtime/stage-router.mjs';
@@ -11,7 +11,7 @@ import { recordModelEvent, readModelHealth } from './runtime/model-health.mjs';
 import { assignWorkers } from './assign.mjs';
 import { requestPlan } from './orchestrate.mjs';
 import { asfCandidates } from './asf-resolve.mjs';
-import { buildCodexCommand } from './runtime/providers/codex.mjs';
+import { buildCodexCommand, loadCodexModelVersions, resolveCodexModel, CODEX_MODEL_FALLBACK } from './runtime/providers/codex.mjs';
 import { buildClaudeCommand } from './runtime/providers/claude.mjs';
 import { claudeEffortFor, effortEvidence } from './runtime/model-policy.mjs';
 import { storyRisk } from './assign.mjs';
@@ -129,6 +129,23 @@ test('Codex reasoning effort reaches argv as a config value', () => {
   assert.ok(cmd.argv.includes('gpt-5.6-sol'));
   assert.ok(cmd.argv.includes('model_reasoning_effort="high"'));
   assert.throws(() => buildCodexCommand({ cwd: tmpdir(), reasoningEffort: 'high; rm' }), /SPAWN-SAFE/);
+});
+test('Codex -m uses the latest id from the version ledger, not the stale internal name', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mv-'));
+  const ledger = join(dir, 'model-versions.json');
+  writeFileSync(ledger, JSON.stringify({ models: { sol: { id: 'gpt-7.1-sol' }, astra: { id: 'gpt-7.2-astra' }, terra: { id: 'gpt-x-terra' }, opus: { id: 'claude-opus-5-5' } } }));
+  const v = loadCodexModelVersions({ env: { MODEL_VERSIONS_JSON: ledger } });
+  assert.equal(v.source, ledger);
+  assert.deepEqual([v.map.sol, v.map.astra, v.map.terra], ['gpt-7.1-sol', 'gpt-7.2-astra', CODEX_MODEL_FALLBACK.terra]);
+  const argvOf = (model) => buildCodexCommand({ cwd: tmpdir(), model, modelVersions: v.map }).argv;
+  assert.ok(argvOf('gpt-5.6-sol').includes('gpt-7.1-sol'));
+  assert.ok(argvOf('gpt-6-astra').includes('gpt-7.2-astra'));
+  assert.ok(argvOf('gpt-5.6-terra').includes(CODEX_MODEL_FALLBACK.terra));
+  assert.ok(argvOf('gpt-5-codex').includes('gpt-5-codex'));
+  assert.ok(!argvOf('').includes('-m'));
+  const none = loadCodexModelVersions({ env: { MODEL_VERSIONS_JSON: join(dir, 'missing.json') } });
+  assert.equal(none.source, 'builtin');
+  assert.equal(resolveCodexModel('gpt-5.6-sol', none.map), CODEX_MODEL_FALLBACK.sol);
 });
 test('provider-level exhaustion blocks every model from that provider', () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'routing-provider-exhausted-'));

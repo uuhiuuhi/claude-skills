@@ -81,7 +81,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { parseModelSpec, formatModelSpec, shownSpec, detectProviders, providersLine, resolveWorkerSpec, nextWorkerDown, enforceCrossSpec } from "./providers/index.mjs";
 import { buildClaudeCommand, runClaudeWorker } from "./providers/claude.mjs";
-import { buildCodexCommand, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
+import { buildCodexCommand, loadCodexModelVersions, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
 import { createGitGuard, findCredentialRemotes, stripRemoteCredentials, localGitFingerprintFor, isGuardBlocked } from "./providers/git-guard.mjs";
 import { assertSafeModel, assertSafePath, normalizeCommand, spawnSafe } from "./providers/spawn-safe.mjs";
 import { safeGitPush } from "./push-guard.mjs";
@@ -1249,7 +1249,7 @@ function prepareWorker(stage, story, variant) {
     // build*Command 는 **문자열이 아니라** `{ file, argv, display, sandbox }` 를 돌려준다(셸 결합 제거 · #6).
     // 실행에는 객체를 통째로 넘기고 로그에는 display 만 쓴다.
     const effort = routingEnabled ? MODEL_CATALOG[formatModelSpec(spec)]?.effort : null;
-    const built = buildCodexCommand({ bin: codexBin, role, cwd: process.cwd(), model: spec.model, schemaPath, outFile, networkAccess: codexNetwork,
+    const built = buildCodexCommand({ bin: codexBin, role, cwd: process.cwd(), model: spec.model, modelVersions: loadCodexModelVersions().map, schemaPath, outFile, networkAccess: codexNetwork,
       reasoningEffort: effort ?? '' });
     return {
       provider: "codex", spec, role, prompt, cmd: built, display: built.display, targetRef, guardCommit, transient, reviewInputs,
