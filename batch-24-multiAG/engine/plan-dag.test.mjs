@@ -70,6 +70,37 @@ describe('[DAG] 위상 순서 · 간선', () => {
     assert.deepEqual(parseDependsOn('선행: 4-2; 5-1 은 참고만'), ['4-2'])
   })
 
+  it('§ 바로 뒤 번호는 요청서 절 번호라 선행이 아니다 — 2026-12-21 BarosBid 4-4 ①', () => {
+    const w = []
+    assert.deepEqual(parseDependsOn('- **선행**: 요청서 §3.12 · 5.8 · **3.10 을 제외한** 전부 · (epics.md Story 10.1 선행).', { warnings: w }), ['5-8', '3-10', '10-1'])
+    assert.ok(w.some((x) => x.includes('제외')), '「제외」 문맥은 경고로 남긴다')
+    assert.deepEqual(parseDependsOn('선행: § 4.2 · 4.3'), ['4-3'])
+    assert.deepEqual(parseDependsOn('선행: §  3.12 · **opus** 5.5 · sol  6.2 · 8-3'), ['8-3']) // 공백·강조가 끼어도(sol 6.2 지적)
+    assert.deepEqual(parseDependsOn('선행: octopus 5-5-승인.md'), ['5-5']) // 모델 이름은 단어 경계로만
+    // 모델 판 번호는 키가 아니다(Baroos 15-16 「선행(4판)」 줄 · 괄호 라벨 인정으로 새로 읽히게 된 줄)
+    assert.deepEqual(parseDependsOn('- **선행(4판)**: 15.52(QD-9) · 15.23 자료 · 위험도 6 · 구현 Claude opus 5.5 · 검토 codex sol 6.2 → Astra 6.2.'), ['15-52', '15-23'])
+  })
+
+  it('라벨 뒤 괄호도 선행 라벨이다 · 라벨만 있고 키 0개면 경고 — 2026-12-21 BarosBid 4-4 ②', () => {
+    assert.deepEqual(parseDependsOn('- **선행**(각각 따로 확인): **8.3** · 3.4'), ['8-3', '3-4'])
+    assert.deepEqual(parseDependsOn('- **선행(갈래별)**: 1.9 · 6.1'), ['1-9', '6-1'])
+    assert.deepEqual(parseDependsOn('**선행**(각각) 2.5, 2.9', { epics: true }), ['2-5', '2-9'])
+    const w = []
+    assert.deepEqual(parseDependsOn('- **선행**: SSO 인수 뒤', { warnings: w }), [])
+    assert.equal(w.length, 1)
+    const none = []
+    parseDependsOn('선행: 없음', { warnings: none })
+    assert.deepEqual(none, [], '「없음」은 경고가 아니다')
+    // sol 6.2 지적 — 띄어 쓴 괄호는 본문(epics 무쌍점 라벨 회귀 방지) · 빈 라벨은 다음 줄을 가져가지 않고 경고 · 「제외」는 라벨 괄호까지 본다
+    assert.deepEqual(parseDependsOn('**선행** (2.5, 2.9) 완료 후', { epics: true }), ['2-5', '2-9'])
+    const empty = []
+    assert.deepEqual(parseDependsOn('**선행**(예시):\n- [ ] 8-3은 참고', { warnings: empty }), [])
+    assert.equal(empty.length, 1)
+    const ex = []
+    assert.deepEqual(parseDependsOn('**선행(3.10 제외)**: 3.1 · 3.2', { warnings: ex }), ['3-1', '3-2'])
+    assert.ok(ex.some((x) => x.includes('제외')))
+  })
+
   it('공용 장부만 겹치면 같은 파일 간선이 없고 · 실제 소스를 겹치면 간선이 있다', () => {
     const ledger = ['_bmad-output/implementation-artifacts/sprint-status.yaml', '_bmad-output/implementation-artifacts/deferred-work.md']
     const none = buildDag({ stories: [S('2-1-a', { files: ledger }), S('2-2-b', { files: ledger })], epicOrder: [2] })
@@ -144,6 +175,14 @@ describe('[DAG] 검증기 — 무엇을 거부하는가', () => {
 })
 
 // ── 회귀: 규칙 편성기가 낸 큐가 자기 검증을 통과한다 ──
+describe('[DAG] 검증기 — 자기 선행', () => {
+  it('자기 키를 선행으로 적어도 dep-order 가 아니다(buildDag 와 같게 무시) — 2026-12-21 BarosBid 4-4 ①', () => {
+    const dag = buildDag({ stories: [S('3-10-x', { deps: ['3-10'] })], epicOrder: [3] })
+    const r = validatePlan({ batches: [{ stories: ['3-10-x'] }] }, dag, { doneKeys: [] })
+    assert.deepEqual(r.errors, [])
+  })
+})
+
 describe('[DAG] plan() 산출 큐는 validator 를 통과한다', () => {
   const CONFIG = { epicOrder: [2, 3], dailyCap: 30, models: { new: { dev: 'opus', review: 'fable' }, recovery: { dev: 'opus', review: 'fable' }, closeout: { review: 'fable' } } }
   const story = (files = ['src/a.ts'], findings = '- [ ] [Review][Patch] a') =>
@@ -178,5 +217,41 @@ describe('[DAG] plan() 산출 큐는 validator 를 통과한다', () => {
     assert.equal(queue.batches.length, 0)
     assert.equal(queue.validation.ok, false)
     assert.ok(queue._편성.excluded.some((e) => e.key === '2-1-a' && e.why.includes('계획 검증 실패') && e.why.includes('선행 2-9')))
+  })
+
+  it('뒤 배치 후속은 앞 배치 선행이 검증에서 빠지면 같이 빠진다 — 2026-12-21 BarosBid 4-4 ③', () => {
+    const root = mkdtempSync(join(tmpdir(), 'plan-dag-'))
+    const art = join(root, '_bmad-output', 'implementation-artifacts')
+    mkdirSync(art, { recursive: true })
+    mkdirSync(join(root, '_bmad-output', 'planning-artifacts'), { recursive: true })
+    writeFileSync(join(art, 'sprint-status.yaml'), '  2-1-a: review\n  2-2-b: review\n', 'utf8')
+    writeFileSync(join(root, '_bmad-output', 'planning-artifacts', 'epics.md'), '', 'utf8')
+    // 같은 파일 → 짝이 못 돼 2-1-a(배치 1) · 2-2-b(배치 2) 로 나뉜다. 2-1-a 는 선행 2-9 미완으로 빠진다.
+    writeFileSync(join(art, '2-1-a.md'), story(['src/a.ts']).replace('## Dev Notes', '## Dev Notes\n선행: 2-9\n'), 'utf8')
+    writeFileSync(join(art, '2-2-b.md'), story(['src/a.ts']).replace('## Dev Notes', '## Dev Notes\n선행: 2-1\n'), 'utf8')
+    const stateDir = mkdtempSync(join(tmpdir(), 'plan-dag-state-'))
+    const { queue } = plan({ root, stateDir, max: 12, today: '2026-09-02', config: CONFIG })
+    assert.deepEqual(queue._편성.picked.map((p) => p.key), [], '선행이 빠진 채 후속만 남으면 안 된다')
+    assert.ok(queue._편성.excluded.some((e) => e.key === '2-2-b' && e.why.includes('계획 검증 실패') && e.why.includes('선행 2-1')))
+    assert.ok(queue.validation.errors.some((e) => e.key === '2-2-b' && e.code === 'unresolved-dep'), '두 번째 검증 사유도 큐에 남는다')
+    assert.deepEqual(queue.validation.warnings, [], '경고는 최종 계획 기준(빠진 스토리 경고가 남지 않는다)')
+  })
+
+  it('full 모드 — 검증에서 뺀 review 선행은 충족으로 치지 않는다 · 3단 사슬은 끝까지 빠지고 독립 스토리는 남는다(sol 6.2 지적)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'plan-dag-'))
+    const art = join(root, '_bmad-output', 'implementation-artifacts')
+    mkdirSync(art, { recursive: true })
+    mkdirSync(join(root, '_bmad-output', 'planning-artifacts'), { recursive: true })
+    writeFileSync(join(art, 'sprint-status.yaml'), '  2-1-a: review\n  2-2-b: review\n  2-3-c: review\n  2-4-d: review\n', 'utf8')
+    writeFileSync(join(root, '_bmad-output', 'planning-artifacts', 'epics.md'), '', 'utf8')
+    writeFileSync(join(art, '2-1-a.md'), story(['src/a.ts']).replace('## Dev Notes', '## Dev Notes\n선행: 2-9\n'), 'utf8')
+    writeFileSync(join(art, '2-2-b.md'), story(['src/a.ts']).replace('## Dev Notes', '## Dev Notes\n선행: 2-1\n'), 'utf8')
+    writeFileSync(join(art, '2-3-c.md'), story(['src/a.ts']).replace('## Dev Notes', '## Dev Notes\n선행: 2-2\n'), 'utf8')
+    writeFileSync(join(art, '2-4-d.md'), story(['src/d.ts']), 'utf8')
+    const stateDir = mkdtempSync(join(tmpdir(), 'plan-dag-state-'))
+    const { queue } = plan({ root, stateDir, max: 12, today: '2026-09-02', config: { ...CONFIG, autonomy: { mode: 'full' } } })
+    const picked = queue._편성.picked.map((p) => p.key)
+    for (const k of ['2-1-a', '2-2-b', '2-3-c']) assert.ok(!picked.includes(k), k + ' 는 선행 사슬이 끊겨 빠져야 한다 — ' + JSON.stringify(picked))
+    assert.ok(picked.includes('2-4-d'), '독립 스토리는 남는다 — ' + JSON.stringify(queue._편성.excluded))
   })
 })

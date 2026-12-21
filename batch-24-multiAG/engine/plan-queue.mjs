@@ -114,6 +114,13 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // 목업 게이트(규칙 6) 재료 — 경로·문구·규칙 ID 는 전부 config 소유(기본값 병합)
   const gateCfg = { ...MOCKUP_GATE_DEFAULT, ...(cfg.mockupGate ?? {}) }
   const gateNotes = []
+  // 선행 표기 단서(라벨만 있고 키 0개 · 「제외」 문맥) — 편성은 그대로 하고 사람이 볼 수 있게 남긴다(2026-12-21)
+  const depsFrom = (key, text, opts = {}) => {
+    const warnings = []
+    const deps = parseDependsOn(text, { ...opts, warnings })
+    for (const w of warnings) gateNotes.push(key + ' 선행 표기 확인 — ' + w)
+    return deps
+  }
   if (!gateCfg.marker) gateNotes.push('목업 게이트 미구성 — cfg.mockupGate.marker 가 비어 규칙 6 을 적용하지 않았다(새 화면 스토리도 통과)')
 
   const ART = join(root, '_bmad-output', 'implementation-artifacts')
@@ -242,7 +249,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (text === null) {
       // (2026-12-20 BarosBid) 스토리 md 가 없는 신규는 epics 「선행」 줄이 유일한 근거 — 검증기(미해결 선행·배치 순서)로 넘긴다.
       // 상태표에 없는 번호는 넣지 않는다(지운 스토리·오기가 영구 봉쇄가 되지 않게).
-      depsOf.set(r.key, parseDependsOn(section, { epics: true }).filter((k) => knownShort.has(k)))
+      depsOf.set(r.key, depsFrom(r.key, section, { epics: true }).filter((k) => knownShort.has(k)))
       const mp = mockupPlan(section, r.key)
       if (mp.block) return exclude(r.key, mp.block), null
       if (overLimit()) return gateOut(r.key, 'question', limitWhy())
@@ -250,7 +257,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       return { ...r, kind: 'new', files: [], stages, force: false, notes: [mp.note].filter(Boolean) }
     }
     const s = readStorySignals(text)
-    depsOf.set(r.key, parseDependsOn(text))
+    depsOf.set(r.key, depsFrom(r.key, text))
     if (s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman)
     if (s.unfinishedTasks === 0 && s.humanGateTasks > 0 && s.openPatches === 0 && r.status !== 'review') {
       return gateOut(r.key, 'gate', '사람 게이트만 남음: ' + String(s.humanGateLines[0] ?? '').slice(0, 120))
@@ -341,7 +348,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       return { ...r, kind: 'new', files: [], stages: ['create', 'dev', 'review'], force: false }
     }
     const s = readStorySignals(text)
-    depsOf.set(r.key, parseDependsOn(text))
+    depsOf.set(r.key, depsFrom(r.key, text))
     if (s.openDecision) {
       const short = r.key.split('-').slice(0, 2).join('.')
       const inInbox = inboxText.includes(short) || inboxText.includes(r.key)
@@ -532,16 +539,19 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // (선행 미해소 · 배치 안 충돌 · 중복 · 모델 스펙 형식 · 상한 초과)는 아무도 안 봤다.
   // 검증기는 LLM 계획(orchestrate)과 **같은 함수**다 — 규칙 계획만 봐주면 잣대가 아니다.
   // 실패해도 throw 하지 않는다(밤이 서면 안 된다): 걸린 스토리만 빼고 사유를 큐에 남긴다.
-  const dag = buildDag({
-    stories: batches.flat().map((c) => ({ key: c.key, epic: c.epic, kind: c.kind, files: c.files ?? [], deps: depsOf.get(c.key) ?? [] })),
-    epicOrder: EPIC_ORDER_EFF,
-  })
-  const validation = validatePlan(
+  // 걸린 스토리를 뺀 뒤 남은 계획으로 **다시** 검증한다 — 앞 배치 선행이 빠지면 뒤 배치 후속은 첫 검증 때
+  // 「같은 계획에서 먼저 돈다」 경고만 받아 선행 없이 남았다(2026-12-21 BarosBid 4-4 ③). 매 판 1건 이상 빠져야 다시 돈다.
+  // 이번 검증에서 뺀 키는 선행 충족으로 치지 않는다 — full 모드는 review 도 충족이라 빠진 review 선행의 후속이 남았다(sol 6.2 지적).
+  const droppedKeys = new Set()
+  const check = () => validatePlan(
     { batches: batches.map((b) => ({ stories: b.map((c) => c.key), stages: b[0].stages, ...(modelsForBatch(b[0].kind, b) ? { models: modelsForBatch(b[0].kind, b) } : {}) })) },
-    dag,
+    buildDag({
+      stories: batches.flat().map((c) => ({ key: c.key, epic: c.epic, kind: c.kind, files: c.files ?? [], deps: depsOf.get(c.key) ?? [] })),
+      epicOrder: EPIC_ORDER_EFF,
+    }),
     {
       knownKeys: allRows.map((r) => r.key),
-      doneKeys: depSatisfiedKeys,
+      doneKeys: depSatisfiedKeys.filter((k) => !droppedKeys.has(k)),
       epicOrder: EPIC_ORDER_EFF,
       currentEpic,
       parallelAllow: PARALLEL_ALLOW,
@@ -549,16 +559,23 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       batchMax: Math.max(1, Math.min(6, Number(cfg.workers?.batchSize) || 2)),
     },
   )
-  if (!validation.ok) {
+  // validation: ok = 첫 검증 결과(false = 검증으로 뺀 스토리가 있다) · errors = 모든 회차의 제외 사유 · warnings = **최종 계획** 기준
+  const validation = check()
+  for (let round = validation; !round.ok;) {
     const bad = new Map()
-    for (const e of validation.errors) if (e.key && !bad.has(e.key)) bad.set(e.key, e.msg)
+    for (const e of round.errors) if (e.key && !bad.has(e.key)) bad.set(e.key, e.msg)
+    let dropped = 0
     for (let i = batches.length - 1; i >= 0; i--) {
       const keep = batches[i].filter((c) => !bad.has(c.key))
       if (keep.length === batches[i].length) continue
-      for (const c of batches[i]) if (bad.has(c.key)) exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key), 'other')
+      for (const c of batches[i]) if (bad.has(c.key)) { exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key), 'other'); droppedKeys.add(c.key); dropped++ }
       if (keep.length > 0) batches[i] = keep
       else batches.splice(i, 1)
     }
+    if (dropped === 0) break
+    round = check()
+    validation.errors.push(...round.errors.filter((e) => !validation.errors.some((v) => v.code === e.code && v.key === e.key)))
+    validation.warnings = round.warnings
   }
 
   const KIND_LABEL = { recovery: (c) => '회수(' + c.status + ')', closeout: () => '마감 재검수(review→done 후보 · 규칙 10)', new: () => '신규(backlog)' }
