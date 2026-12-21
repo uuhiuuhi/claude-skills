@@ -460,6 +460,16 @@ test('러너 예약 직접 조회(O5 · 5차 sol high) — 조회 인수는 /que
   const broken = SC.readLiveness(`${join(ROOT, 'bad')}\0state`, NOW, { checkPid: false }) // 조회 자체가 오류(ENOENT 아님)
   assert.ok(isUnknown(broken.gapApply), JSON.stringify(broken.gapApply)); assert.match(broken.gapApply.why, /gap-apply\.disabled\.json 조회 실패/); assert.ok(isUnknown(broken.lock))
   assert.match(code, /try \{ gapSt = statSync\(gp\) \} catch \(e\) \{ if \(e\?\.code !== 'ENOENT'\) gapSt = U\(/)
+  // 3차(O5): 유지보수 잠금 — 러너 스크립트가 쓰는 잠금 파일 이름 그대로(있는지만 본다 · 읽기만) · 없음(ENOENT)만 「없음」 · 조회 오류 = 모름
+  assert.deepEqual(SC.MAINT_LOCKS, ['gap-apply.lock', 'gap-apply.lock.reclaim', 'gap-apply.launch'])
+  const gapSh = readFileSync(join(HERE, '..', '..', 'batch-24-multiAG', 'ops', 'gap-apply.sh'), 'utf8'); const wdSrc = readFileSync(join(HERE, '..', '..', 'batch-24-multiAG', 'engine', 'watchdog.mjs'), 'utf8')
+  assert.match(gapSh, /MLOCK="\$STATE\/gap-apply\.lock"/); assert.match(gapSh, /LAUNCH="\$STATE\/gap-apply\.launch"/); assert.match(gapSh, /R="\$MLOCK\.reclaim"/); assert.match(wdSrc, /MLOCK = join\(STATE_DIR, 'gap-apply\.lock'\)/) // 이름의 출처(러너 스크립트)가 바뀌면 여기서 걸린다
+  assert.deepEqual([gone.maintLock, isUnknown(broken.maintLock)], [{ present: false, names: [] }, true]); assert.match(broken.maintLock.why, /gap-apply\.[a-z.]+ 조회 실패/)
+  const ms = join(ROOT, 'maint-state'); mkdirSync(ms, { recursive: true })
+  assert.deepEqual(SC.readLiveness(ms, NOW, { checkPid: false }).maintLock, { present: false, names: [] })
+  writeFileSync(join(ms, 'gap-apply.launch'), '1 2026-12-21 08:00:00\n'); writeFileSync(join(ms, 'gap-apply.lock'), '') // 막 만들어져 빈 잠금도 「있음」
+  const msBefore = fingerprint(ms)
+  assert.deepEqual(SC.readLiveness(ms, NOW, { checkPid: false }).maintLock, { present: true, names: ['gap-apply.lock', 'gap-apply.launch'] }); assert.equal(fingerprint(ms), msBefore, '잠금 파일을 만지지 않는다')
   // readSchedule — 이름 검사 → 조회 → 판독. 조회 함수는 주입(가짜)
   const P = { id: 'n', tasks: { runner: 'fake-auto-slots', watchdog: 'fake-watchdog' } }; const CFG = { project: 'fake' }
   const asked = []

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, symlinkSync, utimesSync, rmSync, renameSync, existsSync, lstatSync, realpathSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { join, dirname } from 'node:path'
+import { join, dirname, basename } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
@@ -32,6 +32,7 @@ function repo(name, extra = {}) {
     'scripts/tool.mjs': 'export const version = 1\n', 'scripts/wait.sh': '#!/usr/bin/env bash\necho hi\n',
     // 필수 파일(REQUIRED) — 설치본에 꼭 있어야 하는 이름들(내용은 가짜)
     'scripts/alert-lib.mjs': 'export const lib = 1\n', 'scripts/alert-wait.sh': '#!/usr/bin/env bash\necho wait\n', 'scripts/orch-scan.mjs': 'export const scan = 1\n', 'scripts/orch-report.mjs': 'export const report = 1\n', 'scripts/orch-record.mjs': 'export const record = 1\n',
+    'scripts/orch-tally.mjs': 'export const tally = 1\n', 'scripts/orch-mode.mjs': 'export const mode = 1\n', 'references/schedules.md': '예약 지시문 v1\n', 'references/insurance-prompt.md': '보험 지시문 v1\n', // 3차에 더한 필수 파일(설치 스크립트 자신은 위에서 복사)
     'scripts/tool.test.mjs': "throw new Error('시험 파일은 설치할 때 가져오지(import) 않는다')\n", // 문법은 맞다 — 가져오면 실패한다
     ...extra,
   }
@@ -60,7 +61,7 @@ const baks = (hm) => readdirSync(hm.claude).filter((n) => n.startsWith('skills.b
 const stagings = (hm) => readdirSync(hm.skills).filter((n) => n.startsWith('.orchestrator.new-') || n.startsWith('.orchestrator.rollback-') || n === LOCK) // 임시(준비) 폴더 + 설치 잠금 — 끝나면 하나도 안 남아야 한다
 const installed = (hm) => JSON.parse(readFileSync(join(hm.target, 'INSTALLED.json'), 'utf8'))
 const LOCK = '.orchestrator.install.lock'
-const SRC_FILES = ['SKILL.md', 'projects.json', 'references/a.md', 'scripts/alert-lib.mjs', 'scripts/alert-wait.sh', 'scripts/install-orch.mjs', 'scripts/orch-record.mjs', 'scripts/orch-report.mjs', 'scripts/orch-scan.mjs', 'scripts/tool.mjs', 'scripts/tool.test.mjs', 'scripts/wait.sh']
+const SRC_FILES = ['SKILL.md', 'projects.json', 'references/a.md', 'references/insurance-prompt.md', 'references/schedules.md', 'scripts/alert-lib.mjs', 'scripts/alert-wait.sh', 'scripts/install-orch.mjs', 'scripts/orch-mode.mjs', 'scripts/orch-record.mjs', 'scripts/orch-report.mjs', 'scripts/orch-scan.mjs', 'scripts/orch-tally.mjs', 'scripts/tool.mjs', 'scripts/tool.test.mjs', 'scripts/wait.sh']
 const HOME_ENV = (hm) => ({ ORCH_INSTALL_TEST_HOME: hm.h })
 /** 설치 두 번(v1 → v2) 해 둔 가짜 홈 — 되돌리기 시험 재료: bak1 = v1 백업 · 대상 = v2 */
 function twice(name) {
@@ -83,7 +84,7 @@ test('미리 보기(기본) — 쓰기 0: 원본 커밋·대상 상태·할 일�
   const before = fingerprint(hm.h); const src = fingerprint(r.top)
   const out = run(r, hm)
   assert.equal(out.status, 0, out.stdout + out.stderr)
-  assert.match(out.stdout, new RegExp(`커밋 ${r.head()}\\(main\\) · 파일 12개`)); assert.match(out.stdout, /대상: .+\/\.claude\/skills\/orchestrator — 없음\(첫 설치\) \[시험용 가짜 홈\]/)
+  assert.match(out.stdout, new RegExp(`커밋 ${r.head()}\\(main\\) · 파일 16개`)); assert.match(out.stdout, /대상: .+\/\.claude\/skills\/orchestrator — 없음\(첫 설치\) \[시험용 가짜 홈\]/)
   assert.match(out.stdout, /경보 루프: 안 돎/); assert.match(out.stdout, /미리 보기 — 아무것도 바꾸지 않았다\(설치하려면 --apply\)/)
   assert.equal(fingerprint(hm.h), before, '가짜 홈 그대로'); assert.equal(fingerprint(r.top), src, '원본 저장소 그대로')
   // 거부될 상태도 미리 보기는 보여 주기만 한다(종료 코드 0 · 쓰기 0)
@@ -96,7 +97,7 @@ test('첫 설치(대상 없음) — 추적 중인 파일만 통째로 · INSTALL
   const r = repo('first'); const hm = home('first')
   put(r.top, 'other/y.txt', '저장소의 다른 곳은 미커밋이어도 상관없다\n')
   const out = run(r, hm, ['--apply'])
-  assert.equal(out.status, 0, out.stdout + out.stderr); assert.match(out.stdout, /✅ 설치 끝 — 커밋 [0-9a-f]{9} · 파일 13개/); assert.match(out.stdout, /옛 판 없음\(첫 설치\)/)
+  assert.equal(out.status, 0, out.stdout + out.stderr); assert.match(out.stdout, /✅ 설치 끝 — 커밋 [0-9a-f]{9} · 파일 17개/); assert.match(out.stdout, /옛 판 없음\(첫 설치\)/)
   assert.deepEqual(tree(hm.target), ['INSTALLED.json', ...SRC_FILES].sort())
   for (const rel of SRC_FILES) assert.equal(readFileSync(join(hm.target, rel), 'utf8'), readFileSync(join(r.src, rel), 'utf8'), rel)
   const ins = installed(hm)
@@ -301,6 +302,90 @@ test('되돌릴 백업 검사 강화(2차 sol high · astra medium) — 안에 �
   try { symlinkSync(outside, join(bak1, 'scripts', 'linked'), 'junction') } catch { t.skip('이 PC 에서는 폴더 링크를 못 만든다'); return }
   const c = run(r, hm, ['--rollback', bak1, '--apply'])
   assert.equal(c.status, 3, c.stdout); assert.match(c.stdout, /일반 파일·폴더가 아닌 것\(링크·정션\)이 있음: scripts\/linked/); assert.equal(fingerprint(hm.target), v2); assert.deepEqual(stagings(hm), [])
+})
+
+// ── O5 3차: 쓰기마다 직전에 실제 경로 확인 · 필수 파일 목록 보강 · 설치 전 예약 끄기 안내 ─────────────────────────────
+/** 스킬 폴더(~/.claude/skills)를 옆으로 치우고 그 이름을 다른 곳을 가리키는 정션으로 바꾼다 → 못 만들면 false(원래대로 되돌린다) */
+function hijackSkills(hm, outside) {
+  const aside = `${hm.skills}.real`; renameSync(hm.skills, aside)
+  try { symlinkSync(outside, hm.skills, 'junction'); return aside } catch { renameSync(aside, hm.skills); return false }
+}
+test('쓰기 직전 경로 재확인(3차 둘 다 high) — 잠금 파일을 만들기 전 · 복사를 시작하기 전에 스킬 폴더가 정션으로 바뀌었으면 그 너머에 아무것도 쓰지 않는다', (t) => {
+  // ① 잠금을 만들기 직전: 계획 때는 진짜 폴더였는데 그 사이 정션으로 바뀜 → 거부(코드 3) · 링크 너머에 잠금 파일도 임시 폴더도 없다(2차 판은 여기에 잠금을 만들고 복사까지 했다)
+  const a = twice('place-lock'); const outA = join(a.hm.h, 'outside'); mkdirSync(outA)
+  const p1 = planRollback(a.bak1, { env: HOME_ENV(a.hm) }); assert.deepEqual(p1.blockers, [])
+  let asideA = null
+  const e1 = thrown(() => applyRollback(p1, { hook: (stage) => { if (stage === 'before-lock') asideA = hijackSkills(a.hm, outA) } }))
+  if (asideA === false) { t.skip('이 PC 에서는 폴더 링크를 못 만든다'); return }
+  assert.equal(e1?.exit, 3, String(e1?.message)); assert.match(e1.message, /스킬 폴더\(또는 \.claude\)가 링크·정션으로 바뀜 — 아무것도 안 바꿈\(잠금도 만들지 않음\)/)
+  assert.deepEqual(readdirSync(outA), [], '링크 너머에 잠금·임시 폴더가 없다'); assert.equal(fingerprint(join(asideA, 'orchestrator')), a.v2, '진짜 스킬 폴더의 대상은 그대로'); assert.deepEqual(readdirSync(asideA), ['orchestrator'])
+  assert.equal(fingerprint(a.bak1), a.v1); assert.equal(baks(a.hm).some((n) => n.includes('rollback')), false)
+  // ② 복사를 시작하기 직전(잠금·임시 폴더는 이미 만든 뒤): 정션으로 바뀜 → 중단(코드 4) · 링크 너머에 한 파일도 복사하지 않는다 · 링크 너머의 것을 지우지도 않는다
+  const b = twice('place-copy'); const outB = join(b.hm.h, 'outside'); put(outB, 'keep.txt', '링크 너머의 파일\n'); const keepB = fingerprint(outB)
+  const p2 = planRollback(b.bak1, { env: HOME_ENV(b.hm) })
+  let asideB = null
+  const e2 = thrown(() => applyRollback(p2, { hook: (stage) => { if (stage === 'before-copy') asideB = hijackSkills(b.hm, outB) } }))
+  assert.equal(e2?.exit, 4, String(e2?.message)); assert.match(e2.message, /쓰기 직전 확인 — 스킬 폴더\(또는 \.claude\)가 링크·정션으로 바뀜 — 대상은 그대로\(링크 너머에 쓰지 않는다\)/)
+  assert.equal(fingerprint(outB), keepB, '링크 너머는 그대로(복사 0 · 삭제 0)'); assert.equal(fingerprint(join(asideB, 'orchestrator')), b.v2)
+  assert.deepEqual(tree(join(asideB, basename(p2.staging))), [], '진짜 스킬 폴더에 만든 임시 폴더는 비어 있다(복사를 시작하지 않았다)')
+  assert.equal(existsSync(join(asideB, LOCK)), true, '링크로 바뀐 뒤에는 잠금도 지우지 않는다(링크 너머를 건드리지 않게 — 30분 뒤 낡은 잠금으로 풀린다)')
+  // 소스: 설치(apply)도 같은 확인을 같은 자리에서 한다(되돌리기와 한 벌) — 잠금 → 임시 폴더 전 → 복사 전
+  const src = readFileSync(INSTALLER, 'utf8').replace(/\r\n/g, '\n')
+  const body = src.slice(src.indexOf('export function apply(pl'), src.indexOf('/** 되돌리기 재료'))
+  const order = ['acquireLock(pl)', 'guardPlaces(pl)', 'makeStaging(pl.staging)', 'guardPlaces(pl, pl.staging)', 'copyTree(SRC, pl.staging'].map((s) => body.indexOf(s))
+  assert.ok(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1])), `apply 의 확인 순서: ${order.join(',')}`)
+  const lockFn = src.slice(src.indexOf('function acquireLock(pl)'), src.indexOf('function releaseLock('))
+  assert.ok(lockFn.indexOf('placeProblem(pl)') > 0 && lockFn.indexOf('placeProblem(pl)') < lockFn.indexOf("writeFileSync(path, body, { flag: 'wx' })"), '잠금 파일을 만들기 전에 경로 확인')
+})
+
+test('실패 복구의 이동 직전 재확인(3차 둘 다 high) — 옛 판을 되돌리려는 순간 스킬 폴더가 정션이면 옮기지 않고 옛 판 위치만 알린다(코드 5) · 정상 복구는 그대로', (t) => {
+  const { hm, bak1, v1, v2 } = twice('place-restore'); const outside = join(hm.h, 'outside'); mkdirSync(outside)
+  const pl = planRollback(bak1, { env: HOME_ENV(hm) })
+  let aside = null
+  const e = thrown(() => applyRollback(pl, { hook: (stage) => {
+    if (stage === 'before-swap-in') throw new Error('주입 — 새 판을 놓는 데 실패') // 옛 판(v2)은 이미 백업 자리로 옮겨졌다
+    if (stage === 'before-restore') aside = hijackSkills(hm, outside)
+  } }))
+  if (aside === false) { t.skip('이 PC 에서는 폴더 링크를 못 만든다'); return }
+  assert.equal(e?.exit, 5, String(e?.message))
+  assert.match(e.message, /바꿔치기 실패 \+ 되돌리지 않음\(스킬 폴더\(또는 \.claude\)가 링크·정션으로 바뀜 — 옮기지 않았다\) — 옛 판은 .+skills\.bak-.+-orchestrator-rollback-.+\/orchestrator 에 그대로 있다/)
+  assert.deepEqual(readdirSync(outside), [], '링크 너머에 옛 판을 놓지 않는다')
+  assert.equal(fingerprint(pl.backup.path), v2, '옛 판은 백업 자리에 온전히 남아 있다(출력이 그 위치를 알린다)'); assert.equal(fingerprint(bak1), v1)
+  // 경로가 멀쩡하면 종전대로 제자리로 되돌린다(코드 4)
+  const ok = twice('place-restore-ok'); const p2 = planRollback(ok.bak1, { env: HOME_ENV(ok.hm) })
+  const e2 = thrown(() => applyRollback(p2, { hook: (stage) => { if (stage === 'before-swap-in') throw new Error('주입') } }))
+  assert.equal(e2?.exit, 4); assert.match(e2.message, /옛 판을 제자리로 되돌림/); assert.equal(fingerprint(ok.hm.target), ok.v2); assert.deepEqual(stagings(ok.hm), [])
+  // 옛 판을 옮기기 직전에 백업 자리가 정션으로 바뀜 → 옮기지 않는다(대상 그대로 · 코드 4)
+  const bk = twice('place-backup'); const p3 = planRollback(bk.bak1, { env: HOME_ENV(bk.hm) }); const out3 = join(bk.hm.h, 'outside'); mkdirSync(out3)
+  const e3 = thrown(() => applyRollback(p3, { hook: (stage) => { if (stage === 'before-backup') { rmSync(p3.backup.dir, { recursive: true }); symlinkSync(out3, p3.backup.dir, 'junction') } } }))
+  assert.equal(e3?.exit, 4, String(e3?.message)); assert.match(e3.message, /바꿔치기 실패 — 대상은 그대로: 바꾸기 직전 확인 — 백업 자리가 링크·정션으로 바뀌었거나 없어짐/)
+  assert.equal(fingerprint(bk.hm.target), bk.v2); assert.deepEqual(readdirSync(out3), [], '정션 너머로 옛 판을 옮기지 않는다'); assert.equal(lstatSync(p3.backup.dir).isSymbolicLink(), true, '남이 놓은 링크는 지우지 않는다')
+})
+
+test('필수 파일 목록 보강(3차 둘 다) — 보험 집계·모드·설치 스크립트·예약 지시문 두 장이 빠진 판은 새 판 설치도 되돌리기도 거부 · 설치 전 예약 끄기 안내가 미리 보기에 나온다', async () => {
+  const { REQUIRED, BEFORE_NOTE } = await import('./install-orch.mjs')
+  const added = ['scripts/orch-tally.mjs', 'scripts/orch-mode.mjs', 'scripts/install-orch.mjs', 'references/schedules.md', 'references/insurance-prompt.md']
+  for (const rel of added) assert.ok(REQUIRED.includes(rel), rel)
+  for (const rel of REQUIRED) assert.equal(existsSync(join(HERE, '..', ...rel.split('/'))), true, `진짜 원본에 있는 파일: ${rel}`)
+  // 새 판: 하나씩 뺀 원본은 설치되지 않는다(대상 그대로)
+  for (const rel of added.filter((x) => x !== 'scripts/install-orch.mjs')) { // 설치 스크립트 자신은 원본에서 빼면 돌릴 수가 없다 — 되돌리기 쪽에서 본다
+    const name = `req-${rel.replace(/\W/g, '-')}`; const rr = repo(name); rmSync(join(rr.src, ...rel.split('/'))); gitT(rr.top, ['add', '-A']); gitT(rr.top, ['commit', '-q', '-m', 'drop']); const hh = home(name)
+    const n = run(rr, hh, ['--apply'])
+    assert.equal(n.status, 4, `${rel}: ${n.stdout}`); assert.match(n.stdout, new RegExp(`필수 파일 없음: ${rel.replace(/[.]/g, '\\.')}`)); assert.deepEqual(readdirSync(hh.skills), [])
+  }
+  // 되돌릴 백업: 하나씩 빠진 백업은 거부(아무것도 안 바뀜)
+  const { r, hm, bak1, v2 } = twice('req-rollback')
+  for (const rel of added) {
+    const p = join(bak1, ...rel.split('/')); const keep = readFileSync(p); rmSync(p)
+    const o = run(r, hm, ['--rollback', bak1, '--apply'])
+    assert.equal(o.status, 3, `${rel}: ${o.stdout}`); assert.match(o.stdout, new RegExp(`백업 확인 실패 — 아무것도 안 바꿈: 필수 파일 없음: ${rel.replace(/[.]/g, '\\.')}`)); assert.equal(fingerprint(hm.target), v2); assert.deepEqual(stagings(hm), [])
+    writeFileSync(p, keep)
+  }
+  // 미리 보기(설치·되돌리기)에 경합 회피 절차 한 줄 — 예약 끄기 → 창 닫기 → 설치 → 예약 다시 켜기
+  assert.match(BEFORE_NOTE, /앱에서 「총괄 매일 보고」 예약을 끄고, 오늘 총괄 창이 열려 있으면 그 창을 닫은 뒤 설치\(되돌리기\)한다 → 끝나면 예약을 다시 켠다/)
+  for (const args of [[], ['--rollback', bak1]]) { const pre = run(r, hm, args); assert.equal(pre.status, 0); assert.ok(pre.stdout.includes(BEFORE_NOTE), args.join(' ')); assert.equal(fingerprint(hm.target), v2) }
+  const sch = readFileSync(join(HERE, '..', 'references', 'schedules.md'), 'utf8')
+  assert.match(sch, /설치·되돌리기 전에 앱에서 「총괄 매일 보고」 예약을 끄고/); assert.match(sch, /예약을 다시 켠다/)
 })
 
 test('시험 홈 주입(2차 astra medium) — 임시 폴더 환경변수(TEMP·TMP)를 바꿔 진짜 홈을 「시험 홈」으로 넣어도 받지 않는다 · 운영 경로는 임시 폴더와 무관', () => {

@@ -252,7 +252,9 @@ export function entryConditions(p) {
   const schOff = !sch ? U('') : sch.enabled === true || sch.running === true ? false : sch.enabled === false && sch.running === false ? true : U('')
   //   틈 적용(gap-apply)이 걸려 있는 동안의 「사용 안 함」은 정지가 아니다 — 틈 적용은 예약을 잠깐 끄고 도는 회차가 끝나면 고친 뒤 다시 켠다(12-21 세 러너 실측: 사용 안 함 + 실행 중 + 틈 적용 waiting).
   const gap = p.liveness?.gapApply; const gapNone = obj(gap) && !isUnknown(gap) && typeof gap.phase === 'string' ? gap.phase === 'none' : U('')
-  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled', schOff, gapNone]), 'lock 없음 · 예약 꺼짐(직접 조회 + 최신 감시자 진단) · 틈 적용 대기 없음')
+  //   유지보수 잠금(O5 3차 — orch-scan liveness.maintLock: 틈 적용·감시자가 예약·끔 표식을 만지는 동안 쥐는 잠금)이 있으면 정지가 아니다 · 조회 오류·칸 없음(옛 수집 결과)은 「모름」.
+  const ml = p.liveness?.maintLock; const maintNone = obj(ml) && !isUnknown(ml) && typeof ml.present === 'boolean' ? !ml.present : U('')
+  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled', schOff, gapNone, maintNone]), 'lock 없음 · 예약 꺼짐(직접 조회 + 최신 감시자 진단) · 틈 적용 대기 없음 · 유지보수 잠금 없음')
   // ④ 작업 트리 깨끗 · origin 과 같음(현황판 지표 — 안 돌렸으면 모름 · 운영선 방식은 개발선 origin 대조 재료가 없어 모름)
   const git = obj(p.devStatus) && !isUnknown(p.devStatus) ? p.devStatus.git : null
   if (!obj(git)) c.c4 = tri(U('현황판 안 돌림'), '현황판 안 돌림')

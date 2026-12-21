@@ -301,7 +301,7 @@ function proj(days = three({ 3: 2 }), set = {}) {
   return {
     id: 'x', name: 'X', pairOk: true,
     watchdog: { status: 'reporting', verdict: 'ok', verdictAt: '2026-12-21 08:25:00', task: 'Disabled' },
-    liveness: { lock: { present: false }, gapApply: { phase: 'none' } }, schedule: { runner: { task: 'x-auto-slots', enabled: false, running: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: SHA_A } },
+    liveness: { lock: { present: false }, gapApply: { phase: 'none' }, maintLock: { present: false, names: [] } }, schedule: { runner: { task: 'x-auto-slots', enabled: false, running: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: SHA_A } },
     stories: { done: 12 }, doneByDay: { diff: {}, avgFullDays: 1 },
     planner: { status: 'ok', damaged: OK_DMG, last: { ...days.at(-1), stale24h: false }, recent: days.slice(-2), lastByDay: days, consecutivePickedZero: days.length },
     needsHuman: { status: 'empty', stale: false, writtenAt: iso(NOW - 10 * M), items: [] }, feedQueues: { pending: 0 }, retro: { waitingTotal: 0, capped: [], missingRow: [] },
@@ -824,6 +824,36 @@ test('러너 예약 직접 조회(O5 · 5차 sol high) — 예약을 다시 켰�
   const good = await scanRaw((name) => taskCsv(name, '사용 안 함', '사용 안 함'))
   const gapErr = { ...good, projects: [{ ...good.projects[0], liveness: { ...good.projects[0].liveness, gapApply: U('gap-apply.disabled.json 조회 실패: EACCES') } }] }
   assert.equal(entryConditions(good.projects[0]).c3.ok, true, '기준: 판독이 온전하면 ③ 통과'); assert.ok(isUnknown(entryConditions(gapErr.projects[0]).c3.ok), '틈 적용 표식 조회 오류 = 모름'); assert.equal(turnsOf(gapErr).includes('last-check'), false)
+})
+
+test('유지보수 잠금(O5 3차 둘 다) — 러너 쪽 유지보수 잠금(gap-apply.lock 등)이 있으면 입장 조건 ③ 미충족 · 조회 오류·칸 없음(옛 수집 결과)은 모름 → 「인계 가능 후보」가 나오지 않는다 · 5분 넘긴 후보는 묻지 않는 쪽', async () => {
+  const d = three({})
+  const live = (maintLock) => ({ liveness: { lock: { present: false }, gapApply: { phase: 'none' }, ...(maintLock === undefined ? {} : { maintLock }) } })
+  const st = (set) => completionStage(proj(d, set))
+  assert.equal(st(live({ present: false, names: [] })).stage, 'handover-ready', '기준: 러너 잠금·틈 적용 표식·유지보수 잠금 모두 없음')
+  // 잠금이 있다 = 누가 예약·끔 표식을 만지는 중(틈 적용 · 감시자의 예약 되살리기) — 러너 잠금이 없고 예약이 꺼져 보여도 정지가 아니다
+  for (const names of [['gap-apply.lock'], ['gap-apply.lock.reclaim'], ['gap-apply.launch'], ['gap-apply.lock', 'gap-apply.launch']]) {
+    const s = st(live({ present: true, names })); assert.equal(s.stage, 'exhausted', names.join()); assert.deepEqual(s.entry.unmet, ['③러너 정지'], names.join())
+  }
+  // 조회 오류·칸 없음(3차 전 수집 결과)·이상한 값 = 모름 → 후보 아님
+  for (const m of [undefined, null, U('gap-apply.lock 조회 실패: EACCES'), {}, { present: 'no' }]) assert.deepEqual(st(live(m)).entry.unknown, ['③러너 정지'], JSON.stringify(m))
+  const kinds = (set) => buildReport(fresh1([proj(d, set)]), { nowMs: NOW }).json.humanTurns.all.map((t) => t.kind)
+  assert.deepEqual([kinds(live({ present: false, names: [] })), kinds(live({ present: true, names: ['gap-apply.lock'] })), kinds(live(undefined))], [['last-check'], [], []])
+  assert.match(entryConditions(proj(d)).c3.note, /유지보수 잠금 없음/)
+  // 수집 → 보고 한 바퀴: 진짜 상태 폴더에 유지보수 잠금 파일이 생기면 ③ 이 미충족으로 바뀐다(수집은 읽기만 — 잠금 파일을 만지지 않는다)
+  const root = join(ROOT, 'maint'); const made = makeProject(root, { id: 'solo', name: 'Solo', mode: 'main-merge', done: [3, 3, 3, 3], total: 3, retroDone: true, task: 'Disabled', lock: 'none', obs: zero3([]) })
+  const config = join(root, 'projects.json'); const orchDir = join(root, '.orchestrator'); mkdirSync(orchDir, { recursive: true })
+  writeFileSync(config, JSON.stringify({ schema: 'orch-projects/1', projects: [made.cfg] }))
+  const one = async () => (await scan({ configPath: config, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: orchDir, taskQuery: (name) => taskCsv(name, '사용 안 함', '사용 안 함') })).res.projects[0]
+  const free = await one()
+  assert.deepEqual([free.liveness.maintLock, entryConditions(free).c3.ok], [{ present: false, names: [] }, true])
+  const lockP = join(made.cfg.state, 'gap-apply.lock'); writeFileSync(lockP, '4242 2026-12-21 08:30:00 req=1-1 st=20261221083000000\n')
+  const held = await one()
+  assert.deepEqual([held.liveness.maintLock, entryConditions(held).c3.ok], [{ present: true, names: ['gap-apply.lock'] }, false]); assert.equal(readFileSync(lockP, 'utf8'), '4242 2026-12-21 08:30:00 req=1-1 st=20261221083000000\n')
+  // 수집한 지 5분을 넘긴 「후보」는 묻는 재료(last-check)가 아니다 — 「후보 — 다시 수집해 확인」(handover-recheck)으로만 나온다(지시문: 이때는 묻지 않는다)
+  const aged = (min) => buildReport(fresh1([proj(d)]), { nowMs: NOW + min * M }).json
+  assert.deepEqual([aged(5).humanTurns.all.map((t) => t.kind), aged(5).projects[0].stage.stage], [['last-check'], 'handover-ready'])
+  assert.deepEqual([aged(6).humanTurns.all.map((t) => t.kind), aged(6).projects[0].stage.stage, aged(6).projects[0].stage.label], [['handover-recheck'], 'handover-candidate', '인계 가능 후보 — 다시 수집해 확인'])
 })
 
 // ── O5 2차: 실제 정지 푸시의 출처 = 경보 기록(수집기가 날짜별로 다시 센 값) ─────────────────────────────────

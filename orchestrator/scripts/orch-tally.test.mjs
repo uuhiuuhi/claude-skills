@@ -131,7 +131,8 @@ test('집계 끝줄 표시(2차 둘 다 medium) — 부분 수집 「집계 기�
   writeFileSync(w.config, JSON.stringify(cfg))
   const r = await tally(w.opts())
   assert.deepEqual([r.ok, r.partial, r.insurance.needsHumanActive], [true, true, null])
-  assert.match(r.line, /^집계 기록\(부분 — 프로젝트 1곳 못 읽음 · 12-23\): 실제 정지 푸시 0 · 결정 대기 \d+ · 사람 필요 모름/)
+  assert.equal(r.line, '집계 기록(부분 — 프로젝트 1곳 못 읽음 · 12-23): 실제 정지 푸시 0 · 결정 대기 모름 · 사람 필요 모름 · 복귀 판단 보류(결정 대기 수 모름 · 센 것만 0)') // 못 읽은 프로젝트가 낀 수집의 결정 대기 수는 모름(3차)
+  assert.deepEqual(r.partialProjects, { unreadable: 1, partlyRead: 0 })
   // ② 인수인계 파일 자리가 잘못돼 있어도(폴더) 집계는 된다 — 보험은 그 파일을 쓰지 않는다
   const h = world('own-file', { stopped: false }); mkdirSync(join(h.dir, 'handover.md'))
   const rh = await tally(h.opts())
@@ -148,6 +149,29 @@ test('집계 끝줄 표시(2차 둘 다 medium) — 부분 수집 「집계 기�
   const ru = await tally(u.opts())
   assert.equal(ru.returnSignal, null); assert.equal(ru.line, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 0 · 사람 필요 0 · 복귀 판단 보류(이번 주 실제 정지 푸시를 못 센 날이 있음 · 센 것만 0)')
   assert.equal(readDay(u).returnSignal.signal, null)
+})
+
+test('집계 부분 실패(3차 둘 다 medium) — 경로 짝이 맞는 프로젝트의 일부 자료를 못 읽은 것도 끝줄에 「부분」으로 · 못 센 칸은 앞 회차 값을 지키고 「(이전값)」', async () => {
+  const w = world('half')
+  const first = await tally(w.opts())
+  assert.deepEqual([first.partial, first.partialProjects, first.line], [false, { unreadable: 0, partlyRead: 0 }, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 1 · 사람 필요 1'])
+  // 다음 회차: needs-human.json 이 깨져 못 읽음(경로 짝은 맞다) — 2차 판은 이 회차를 온전한 집계처럼 찍었다
+  writeFileSync(join(w.state, 'needs-human.json'), '{ 깨진 파일')
+  const r = await tally(w.opts({ nowMs: NOW + H }))
+  assert.deepEqual([r.ok, r.partial, r.partialProjects], [true, true, { unreadable: 0, partlyRead: 1 }])
+  assert.match(r.line, /^집계 기록\(부분 — 프로젝트 1곳 일부 못 읽음 · 12-23\): 실제 정지 푸시 0 · 결정 대기 \d+ · 사람 필요 1\(이전값\)/)
+  assert.deepEqual(r.insurance, { at: iso(NOW), runs: 2, needsHumanActive: 1 }, '못 센 사람 필요 수(모름)는 앞 회차의 유효 값과 그 관측 시각을 지우지 않는다')
+  assert.deepEqual(readDay(w).insurance, r.insurance)
+  // 자료 묶음을 통째로 못 읽은 경우도 같다(상태표 없음 → 상태표·회고 묶음 모름)
+  const s = world('half-stories', { stopped: false })
+  rmSync(join(s.clone, '_bmad-output'), { recursive: true, force: true })
+  const rs = await tally(s.opts())
+  assert.deepEqual([rs.partial, rs.partialProjects.partlyRead], [true, 1]); assert.match(rs.line, /^집계 기록\(부분 — 프로젝트 1곳 일부 못 읽음 · 12-23\): /)
+  // 일부러 끈 조회(원격·현황판·예약)는 「일부 못 읽음」이 아니다 — 온전한 세계는 표시 없이 나온다(위 first)
+  const { partialGroups } = await import('./orch-tally.mjs')
+  const U = (why) => ({ unknown: true, why })
+  const whole = { pairOk: true, watchdog: {}, liveness: {}, stories: {}, handoffs: {}, planner: {}, needsHuman: { status: 'empty' }, feedQueues: {}, retro: {}, release: { remoteMain: U('--no-network') }, schedule: { runner: U('--no-schtasks') }, devStatus: U('--no-devstatus') }
+  assert.deepEqual([partialGroups(whole), partialGroups({ ...whole, needsHuman: { status: 'read-error' } }), partialGroups({ ...whole, watchdog: U('수집 실패'), retro: U('x') })], [[], ['needsHuman'], ['watchdog', 'retro']])
 })
 
 test('매일 모드·모드 파일 없음·깨짐 — 쓰지 않는다(그날 기록은 보고 창 몫) · 매일 보고 + 보험 직접 확인(daily/direct)도 안 쓴다', async () => {

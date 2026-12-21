@@ -377,17 +377,17 @@ test('관측 시각이 늦은 쪽이 이긴다(2차 sol high · astra medium) �
   const dir = newDir('obs-time'); const day = () => JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8'))
   const busy = (at) => { const s = miniScan({ at }); s.projects[1].needsHuman = { ...s.projects[0].needsHuman, items: [{ ...s.projects[0].needsHuman.items[0], id: `beta:runner-stopped:${iso(NOW)}`, project: 'beta' }] }; return s } // 결정 대기 2 · 사람 필요 2
   // 10:31 에 센 값(푸시 5 · 결정 대기 2)이 먼저 기록되고
-  recordTally(busy(NOW + 2 * H), { testDir: dir, nowMs: NOW + 2 * H, realPushes: 5, testPushes: 1, configPath: CONFIG })
+  recordTally(busy(NOW + 2 * H), { testDir: dir, nowMs: NOW + 2 * H, realPushes: 5, testPushes: 1, pushesAt: NOW + 2 * H, configPath: CONFIG })
   assert.deepEqual([core(day().p6), day().p6.pushesAt, day().insurance.needsHumanActive], [{ userTurns: null, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 }, iso(NOW + 2 * H), 2])
   // 09:31 에 센 값(푸시 1 · 결정 대기 1 · 사람 필요 1)이 **늦게** 도착 — 병합 순서로는 뒤지만 관측은 앞이다 → 덮지 못한다
-  recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 1, testPushes: 0, configPath: CONFIG })
+  recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 1, testPushes: 0, pushesAt: NOW + H, configPath: CONFIG })
   assert.deepEqual(core(day().p6), { userTurns: null, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 }, '나중에 센 값이 남는다')
   assert.deepEqual([day().p6.pushesAt, day().p6.decisionsAt, day().insurance.at, day().insurance.needsHumanActive, day().insurance.runs], [iso(NOW + 2 * H), iso(NOW + 2 * H), iso(NOW + 2 * H), 2, 2], '관측 시각·사람 필요 수도 나중 것 · 회차 수만 는다')
   // 보고 창의 늦게 온 옛 관측도 같다 — 다만 말 건 횟수(누적)는 큰 쪽
-  record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 4, realPushes: 0, testPushes: 0, configPath: CONFIG })
+  record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 4, realPushes: 0, testPushes: 0, pushesAt: NOW + H, configPath: CONFIG })
   assert.deepEqual(core(day().p6), { userTurns: 4, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 })
   // 더 나중에 센 값은 줄어든 값이어도 이긴다(정정)
-  record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 1, realPushes: 2, testPushes: 1, configPath: CONFIG })
+  record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 1, realPushes: 2, testPushes: 1, pushesAt: NOW + 3 * H, configPath: CONFIG })
   assert.deepEqual([core(day().p6), day().p6.pushesAt, day().p6.decisionsAt], [{ userTurns: 4, realStopPushes: 2, testPushes: 1, decisionsWaiting: 1 }, iso(NOW + 3 * H), iso(NOW + 3 * H)])
   // 함수 단위: 시각을 아는 두 값은 시각으로 · 한쪽이라도 모르면 준 값 · 옛 판 기록(관측 시각 칸 없음)은 그 기록의 updatedAt 으로
   const p = (v, at) => ({ userTurns: null, realStopPushes: v, testPushes: 0, pushesAt: at, decisionsWaiting: v, decisionsAt: at })
@@ -398,6 +398,58 @@ test('관측 시각이 늦은 쪽이 이긴다(2차 sol high · astra medium) �
   assert.deepEqual(mg({ updatedAt: iso(NOW + H), p6: { realStopPushes: 9, decisionsWaiting: 9 } }, { updatedAt: iso(NOW), p6: p(1, iso(NOW)) }), [9, iso(NOW + H), 9, iso(NOW + H)], '옛 판 기록은 updatedAt 이 관측 시각')
   assert.deepEqual(mg({ p6: { realStopPushes: 9, decisionsWaiting: 9 } }, { p6: p(1, iso(NOW)) }), [1, iso(NOW), 1, iso(NOW)], '앞 값의 시각을 모르면 준 값')
   assert.deepEqual(mg({ p6: p(9, iso(NOW + H)) }, { updatedAt: iso(NOW + 2 * H), p6: { ...p(null, null), testPushes: null } }), [9, iso(NOW + H), 9, iso(NOW + H)], '안 준 값(모름)은 앞 값과 그 시각을 지킨다')
+  // 3차: 기록 시각(updatedAt)은 관측 시각이 아니다 — 관측 시각을 모르는 값은 시각을 아는 앞 값을 못 덮는다(둘 다 모르면 준 값)
+  assert.deepEqual(mg({ p6: p(9, iso(NOW)) }, { updatedAt: iso(NOW + 2 * H), p6: p(1, null) }), [9, iso(NOW), 9, iso(NOW)], '늦게 기록했다고 새 관측이 되지 않는다')
+  assert.deepEqual(mg({ updatedAt: iso(NOW), p6: p(9, null) }, { updatedAt: iso(NOW + 2 * H), p6: p(1, null) }), [1, null, 1, null], '둘 다 관측 시각 모름 = 준 값 · 시각은 모름 그대로')
+})
+
+test('관측 시각 = 그 값을 본 때(3차 sol high · astra medium) — 기록 시각이 아니다 · 옛 스캔을 나중에 기록해도 새 관측을 못 덮는다 · 못 센 칸(모름)은 앞 유효 관측을 지우지 않는다', () => {
+  const dir = newDir('obs-late'); const day = () => JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8'))
+  const busy = (at) => { const s = miniScan({ at }); s.projects[1].needsHuman = { ...s.projects[0].needsHuman, items: [{ ...s.projects[0].needsHuman.items[0], id: `beta:runner-stopped:${iso(NOW)}`, project: 'beta' }] }; return s } // 결정 대기 2 · 사람 필요 2
+  // ① 09:31 에 수집(결정 대기 2)·09:31 에 경보 기록을 읽어 센 푸시 3 을 **09:32 에 기록** → 관측 시각은 09:31(본 때) · 기록 시각은 09:32
+  record(busy(NOW + H), { testDir: dir, nowMs: NOW + H + M, userTurns: 1, realPushes: 3, testPushes: 0, pushesAt: NOW + H, configPath: CONFIG })
+  assert.deepEqual([day().p6.decisionsAt, day().p6.pushesAt, day().scanAt, day().updatedAt], [iso(NOW + H), iso(NOW + H), iso(NOW + H), iso(NOW + H + M)])
+  const fresh = day()
+  // ② 09:21 에 수집한 옛 스캔(결정 대기 1 · 푸시 0)을 **더 늦은 09:40 에 기록** — 2차 판은 기록 시각(09:40)을 관측 시각으로 적어 09:31 의 새 관측을 덮었다
+  const old = miniScan({ at: NOW + H - 10 * M }); old.projects[0].stories = { done: 1 } // 옛 수집의 요약이 새 요약을 덮지 않는지 볼 미끼
+  const r = record(old, { testDir: dir, nowMs: NOW + H + 9 * M, userTurns: 2, realPushes: 0, testPushes: 0, pushesAt: NOW + H - 10 * M, configPath: CONFIG })
+  assert.deepEqual(core(r.p6), { userTurns: 2, realStopPushes: 3, testPushes: 0, decisionsWaiting: 2 }, '옛 관측이 새 관측을 못 덮는다 · 말 건 횟수(누적)만 큰 쪽')
+  assert.deepEqual([day().p6.decisionsAt, day().p6.pushesAt, day().scanAt, day().conclusion, day().updatedAt], [iso(NOW + H), iso(NOW + H), iso(NOW + H), fresh.conclusion, iso(NOW + H + 9 * M)], '관측 시각·수집 시각은 새 관측 그대로 · 기록 시각만 지금')
+  assert.deepEqual(day().projects.alpha.stories, fresh.projects.alpha.stories, '옛 수집의 프로젝트 요약이 새 요약을 덮지 않는다')
+  // ③ 푸시 수를 센 시각을 안 준 값(관측 시각 모름)은 시각을 아는 앞 값을 못 덮는다 — 기록 시각으로 대신하지 않는다
+  record(busy(NOW + H + 10 * M), { testDir: dir, nowMs: NOW + H + 10 * M, realPushes: 9, testPushes: 9, configPath: CONFIG })
+  assert.deepEqual([day().p6.realStopPushes, day().p6.testPushes, day().p6.pushesAt, day().p6.decisionsAt], [3, 0, iso(NOW + H), iso(NOW + H + 10 * M)], '결정 대기는 새 수집 시각으로 갱신 · 푸시는 그대로')
+  // ④ 수집 실패 칸: 프로젝트 하나를 못 읽은(경로 짝 어긋남) 더 새 수집 → 결정 대기는 모름 = 앞 값 유지 · 그 프로젝트의 앞 요약도 유지(표시) · 읽힌 프로젝트는 새 요약
+  const half = busy(NOW + H + 20 * M); half.projects[0].stories = { done: 7 }; half.projects[1] = { id: 'beta', name: 'Beta', pairOk: false, pairErrors: ['x'] }
+  record(half, { testDir: dir, nowMs: NOW + H + 20 * M, configPath: CONFIG })
+  assert.deepEqual([day().p6.decisionsWaiting, day().p6.decisionsAt, day().scanAt], [2, iso(NOW + H + 10 * M), iso(NOW + H + 20 * M)])
+  assert.deepEqual([day().projects.beta.pairOk, day().projects.beta.lastScanFailed, day().projects.beta.needsHuman.active, day().projects.alpha.stories], [true, true, 1, { done: 7 }], '못 읽은 프로젝트의 앞 유효 요약을 지우지 않는다')
+  record(busy(NOW + H + 25 * M), { testDir: dir, nowMs: NOW + H + 25 * M, configPath: CONFIG })
+  assert.equal(day().projects.beta.lastScanFailed, undefined, '다시 읽히면 새 요약(표시 없음)')
+  // ⑤ 유효기간(30분)이 지난 수집으로 기록 → 결정 대기 수는 모름 = 앞 값·앞 관측 시각 유지
+  const quiet = miniScan({ at: NOW + 2 * H }); quiet.projects[0].needsHuman = quiet.projects[1].needsHuman // 결정 대기 0 인 수집
+  record(quiet, { testDir: dir, nowMs: NOW + 3 * H, configPath: CONFIG })
+  assert.deepEqual([day().p6.decisionsWaiting, day().p6.decisionsAt], [2, iso(NOW + H + 25 * M)], '낡은 수집의 수로 덮지 않는다')
+  record(quiet, { testDir: dir, nowMs: NOW + 2 * H + M, configPath: CONFIG }) // 같은 수집을 제때(1분 뒤) 기록했다면 그 수가 남는다 — 관측 시각은 수집 시각
+  assert.deepEqual([day().p6.decisionsWaiting, day().p6.decisionsAt], [0, iso(NOW + 2 * H)])
+  // ⑥ 보험 집계의 사람 필요 수도 같다 — 관측 시각 = 수집 시각 · 옛 수집을 나중에 기록해도 못 덮고 · 못 읽은 프로젝트가 낀 수집(모름)은 앞 값을 지우지 않는다
+  const d2 = newDir('obs-late-tally'); const ins = () => JSON.parse(readFileSync(join(d2, 'metrics', '2026-12-21.json'), 'utf8')).insurance
+  recordTally(busy(NOW + H), { testDir: d2, nowMs: NOW + H + M, realPushes: 1, testPushes: 0, pushesAt: NOW + H, configPath: CONFIG })
+  assert.deepEqual(ins(), { at: iso(NOW + H), runs: 1, needsHumanActive: 2 }, '관측 시각 = 수집 시각(기록 시각 09:32 가 아니다)')
+  recordTally(miniScan({ at: NOW + H - 10 * M }), { testDir: d2, nowMs: NOW + H + 5 * M, realPushes: 0, testPushes: 0, pushesAt: NOW + H - 10 * M, configPath: CONFIG })
+  assert.deepEqual(ins(), { at: iso(NOW + H), runs: 2, needsHumanActive: 2 }, '옛 수집(사람 필요 1)을 나중에 기록해도 못 덮는다')
+  const half2 = busy(NOW + H + 10 * M); half2.projects[1] = { id: 'beta', name: 'Beta', pairOk: false, pairErrors: ['x'] }
+  const rt = recordTally(half2, { testDir: d2, nowMs: NOW + H + 10 * M, configPath: CONFIG })
+  assert.deepEqual([ins(), core(rt.p6), rt.kept], [{ at: iso(NOW + H), runs: 3, needsHumanActive: 2 }, { userTurns: null, realStopPushes: 1, testPushes: 0, decisionsWaiting: 2 }, { pushes: true, decisions: true, needsHuman: true }], '못 센 칸은 앞 값(이전값 표시)')
+  // ⑦ 명령줄: --pushes-at 을 받는다(관측 시각으로 적힌다) · 모양이 틀리면 거부(쓰기 0)
+  const d3 = newDir('obs-late-cli')
+  const ok = cli(['--scan', '-', '--real-pushes', '4', '--test-pushes', '0', '--pushes-at', iso(NOW - M)], { dir: d3 }); assert.equal(ok.status, 0, ok.stdout)
+  assert.deepEqual([JSON.parse(ok.stdout).p6.realStopPushes, JSON.parse(ok.stdout).p6.pushesAt], [4, iso(NOW - M)])
+  const bad = cli(['--scan', '-', '--real-pushes', '4', '--pushes-at', '아침'], { dir: newDir('obs-late-cli-bad') })
+  assert.equal(bad.status, 2); assert.match(JSON.parse(bad.stdout).why, /--pushes-at 시각을 읽지 못함/); assert.equal(existsSync(join(ROOT, 'obs-late-cli-bad')), false)
+  // 소스: 관측 시각 칸에 기록 시각(nowMs)을 그대로 넣는 줄이 없다
+  const src = readFileSync(RECORD, 'utf8')
+  assert.equal(/(pushesAt|decisionsAt): [^,}]*new Date\(nowMs\)/.test(src), false); assert.match(src, /decisionsAt: whole \? scanIso : null/)
 })
 
 test('보험 집계 2차(둘 다 medium) — 자기 쓰기 대상(그날 기록)만 검사 · 복귀 신호를 그날 기록에 남긴다(한 번 켜지면 그날 안에 꺼지지 않음) · 월요일 보고가 지난주 신호를 읽는다', () => {
@@ -495,7 +547,7 @@ test('보험 집계(O5 · N9) — 그날 기록 파일 하나만 쓴다(인수�
   const local = miniScan({ extraObs: [obsAt(-30 * M, 0, { 1: 1 })], at: NOW + H }) // 보험의 수집(원격 조회 없음) — 그 사이 beta 도 멈춤 · 새 관측 1건(선행 대기 — 바닥 아님)
   local.projects[1].needsHuman = { ...local.projects[0].needsHuman, items: [{ ...local.projects[0].needsHuman.items[0], id: `beta:runner-stopped:${iso(NOW)}`, project: 'beta' }] }
   local.projects[0].stories = { done: 99 } // 보험 수집의 요약이 보고 창 요약을 덮지 않는지 볼 미끼
-  const r = recordTally(local, { testDir: dir, nowMs: NOW + H, realPushes: 1, testPushes: 1, configPath: CONFIG })
+  const r = recordTally(local, { testDir: dir, nowMs: NOW + H, realPushes: 1, testPushes: 1, pushesAt: NOW + H, configPath: CONFIG })
   assert.equal(r.ok, true); assert.deepEqual(r.wrote, [join(dir, 'metrics', '2026-12-21.json')]); assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'])
   assert.equal(readFileSync(join(dir, 'handover.md'), 'utf8'), handover, '인수인계는 보고 창 몫 — 보험은 건드리지 않는다')
   const a = day(dir)

@@ -16,15 +16,17 @@
  *
  * 출력 = JSON 한 줄. `line` 칸은 보험이 마지막 한 줄 끝에 **글자 그대로** 붙이는 고정 모양 문장(숫자·정해진 낱말뿐 — 읽은 글 없음):
  *   성공 「집계 기록(MM-DD): 실제 정지 푸시 N · 결정 대기 N · 사람 필요 N」(+ 복귀 신호면 「· 매일 복귀 신호(…)」)
- *   부분 「집계 기록(부분 — 프로젝트 N곳 못 읽음 · MM-DD): …」 — 못 읽은 프로젝트가 있으면 성공처럼 보이지 않게(종료 코드는 0 — 기록은 했다)
- *   그 밖 표시: 「실제 정지 푸시 N(이전값)」(경보 기록으로 오늘 수를 못 셈) · 「복귀 판단 보류(…)」(이번 주에 모르는 날이 있어 신호 없음을 단정 못 함)
+ *   부분 「집계 기록(부분 — 프로젝트 N곳 못 읽음 · 프로젝트 N곳 일부 못 읽음 · MM-DD): …」 — 못 읽은 프로젝트가 있거나, **경로 짝은 맞는데 집계 숫자의 재료
+ *        (감시자·살아 있음·상태표·손 넘김·편성 관측·needs-human·일감 대기열·회고·반영) 묶음을 못 읽은 프로젝트**가 있으면 성공처럼 보이지 않게(종료 코드는 0 — 기록은 했다 · O5 3차)
+ *   그 밖 표시: 「실제 정지 푸시 N(이전값)」(경보 기록으로 오늘 수를 못 셈) · 「결정 대기 N(이전값)」「사람 필요 N(이전값)」(이번 수집으로 못 세어 앞 회차 값을 지킴)
+ *        · 「복귀 판단 보류(…)」(이번 주에 푸시 수를 모르는 날이 있거나 결정 대기 수를 몰라 신호 없음을 단정 못 함)
  *   실패 「집계 기록 실패 — <사유>」
  * 종료 코드: 0 = 기록함(또는 매일 모드라 건너뜀) · 2 = 실패(쓰지 않음)
  */
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { scan } from './orch-scan.mjs'
-import { addDays, dowOf } from './orch-report.mjs'
+import { addDays, dowOf, isUnknown } from './orch-report.mjs'
 import { recordTally } from './orch-record.mjs'
 import { openContext, readMode, dailyPushes, localDay } from './alert-lib.mjs'
 
@@ -40,22 +42,30 @@ export async function tally({ testDir = null, configPath = undefined, nowMs = Da
   if (mode.report !== 'weekly') return { ok: true, skipped: true, mode, wrote: [], line: '집계 기록 건너뜀 — 주 1회 모드 아님(매일 모드의 그날 기록은 보고 창이 적는다)' }
   // 읽기만 — 이번 주(월요일~오늘) 날짜별 확정 푸시 수를 경보 기록에서 다시 센다(기록이 그 날을 덮지 못하면 null = 모름 · 오늘이 모름이면 앞서 적힌 값을 지킨다)
   const today = localDay(nowMs); const monday = addDays(today, -((dowOf(today) + 6) % 7))
-  const pushes = dailyPushes(ctx, monday, today)
+  const pushes = dailyPushes(ctx, monday, today); const pushesAt = nowMs // 푸시 수의 관측 시각 = 경보 기록을 읽은 이때(기록하는 때가 아니다 · O5 3차)
   const n = (v) => (Number.isInteger(v) && v >= 0 ? v : null)
   const realPushes = n(pushes[today]?.real); const testPushes = n(pushes[today]?.test)
   const { res, code } = await scan({ ...(configPath ? { configPath } : {}), nowMs, days: 7, network: false, devstatus: false, schtasks: false, testDir })
   if (code !== 0) throw fail(`상태 수집 실패 — ${flat(res?.configError) || '설정 오류'}`)
-  const r = recordTally(res, { testDir, nowMs, realPushes, testPushes, pushesByDay: pushes, ...(configPath ? { configPath } : {}) })
+  const r = recordTally(res, { testDir, nowMs, realPushes, testPushes, pushesAt, pushesByDay: pushes, ...(configPath ? { configPath } : {}) })
   const t = r.tally
   const num = (v) => (Number.isInteger(v) ? String(v) : '모름')
   const broken = res.projects.filter((p) => p?.pairOk !== true).length
-  const partial = broken ? `부분 — 프로젝트 ${broken}곳 못 읽음 · ` : '' // 못 읽은 프로젝트가 있는 집계를 성공처럼 보이지 않게
+  const half = res.projects.filter((p) => p?.pairOk === true && partialGroups(p).length).length // 경로 짝은 맞는데 일부 자료를 못 읽은 프로젝트(O5 3차 — 이것도 성공처럼 보이면 안 된다)
+  const partial = broken || half ? `부분 — ${[broken ? `프로젝트 ${broken}곳 못 읽음` : null, half ? `프로젝트 ${half}곳 일부 못 읽음` : null].filter(Boolean).join(' · ')} · ` : '' // 못 읽은 것이 있는 집계를 성공처럼 보이지 않게
   const signal = r.returnSignal.signal
-  const line = `집계 기록(${partial}${r.day.slice(5)}): 실제 정지 푸시 ${num(r.p6.realStopPushes)}${r.kept.pushes ? '(이전값)' : ''} · 결정 대기 ${num(r.p6.decisionsWaiting)} · 사람 필요 ${num(r.insurance.needsHumanActive)}`
+  const held = [Object.values(pushes).some((v) => !v) ? '이번 주 실제 정지 푸시를 못 센 날이 있음' : null, Number.isInteger(r.p6.decisionsWaiting) ? null : '결정 대기 수 모름'].filter(Boolean)
+  const line = `집계 기록(${partial}${r.day.slice(5)}): 실제 정지 푸시 ${num(r.p6.realStopPushes)}${r.kept.pushes ? '(이전값)' : ''} · 결정 대기 ${num(r.p6.decisionsWaiting)}${r.kept.decisions ? '(이전값)' : ''} · 사람 필요 ${num(r.insurance.needsHumanActive)}${r.kept.needsHuman ? '(이전값)' : ''}`
     + (signal === true ? ` · 매일 복귀 신호(이번 주 실제 정지 푸시 ${r.returnSignal.weekPushes} · 결정 대기 ${num(r.returnSignal.decisionsNow)}) — 👤 에게 매일 복귀를 제안할 때`
-      : signal === null ? ` · 복귀 판단 보류(이번 주 실제 정지 푸시를 못 센 날이 있음 · 센 것만 ${t.weekPushes})` : '')
-  return { ok: true, skipped: false, partial: broken > 0, mode, day: r.day, wrote: r.wrote, p6: r.p6, insurance: r.insurance, pushesKept: r.kept.pushes, returnSignal: signal, weekPushes: t.weekPushes, line }
+      : signal === null ? ` · 복귀 판단 보류(${held.join(' · ') || '이번 주 기록 일부 없음'} · 센 것만 ${t.weekPushes})` : '')
+  return { ok: true, skipped: false, partial: broken + half > 0, partialProjects: { unreadable: broken, partlyRead: half }, mode, day: r.day, wrote: r.wrote, p6: r.p6, insurance: r.insurance, pushesKept: r.kept.pushes, returnSignal: signal, weekPushes: t.weekPushes, line }
 }
+/**
+ * 경로 짝이 맞는 프로젝트에서 **집계 숫자(결정 대기 · 사람 필요)를 만드는 자료 묶음** 가운데 통째로 못 읽은 것의 이름.
+ * (일부러 끈 원격 조회·현황판·예약 조회는 여기 들지 않는다 — 그 칸들은 집계 숫자의 재료가 아니다.)
+ */
+const TALLY_GROUPS = ['watchdog', 'liveness', 'stories', 'handoffs', 'planner', 'needsHuman', 'feedQueues', 'retro', 'release']
+export const partialGroups = (p) => TALLY_GROUPS.filter((g) => isUnknown(p?.[g]) || p?.[g] === undefined || (g === 'needsHuman' && p[g]?.status === 'read-error'))
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let out

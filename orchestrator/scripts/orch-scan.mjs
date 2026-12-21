@@ -269,8 +269,17 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
   else if (gapSt) {
     try { const g = readJson(gp); const dl = Date.parse(g.deadline); out.gapApply = { phase: g.phase ?? null, at: g.at ?? null, deadline: g.deadline ?? null, overdue: Number.isFinite(dl) ? dl < nowMs : U('deadline 모름') } } catch (e) { out.gapApply = U(`gap-apply.disabled.json 읽기 실패: ${e.message}`) }
   } else out.gapApply = { phase: 'none' }
+  // 유지보수 잠금(O5 3차) — 러너 쪽 도구(틈 적용 gap-apply.sh · 감시자의 예약 되살리기)가 **예약·끔 표식을 만지는 동안** 쥐는 잠금 파일들.
+  //   이름은 러너 스크립트에서 읽었다(batch-24-multiAG/ops/gap-apply.sh `MLOCK`·`LAUNCH`·`$MLOCK.reclaim` · engine/watchdog.mjs `MLOCK`).
+  //   하나라도 있으면 「누가 예약을 만지는 중」 — 주인이 살았는지는 여기서 가리지 않는다(죽은 잠금이 남아 있어도 정지로 단정하지 않는 안전한 쪽 · 정리는 러너 쪽 몫).
+  //   없음(ENOENT)만 「없음」 · 그 밖 조회 오류는 「모름」.
+  const held = []; let maintErr = null
+  for (const name of MAINT_LOCKS) { try { statSync(join(state, name)); held.push(name) } catch (e) { if (e?.code !== 'ENOENT') maintErr = `${name} 조회 실패: ${e?.code ?? '오류'}` } }
+  out.maintLock = held.length ? { present: true, names: held } : maintErr ? U(maintErr) : { present: false, names: [] }
   return out
 }
+/** 러너 상태 폴더의 유지보수 잠금 파일 이름(읽기만 — 있는지만 본다). */
+export const MAINT_LOCKS = ['gap-apply.lock', 'gap-apply.lock.reclaim', 'gap-apply.launch']
 
 // ── 러너 예약 작업(Windows 작업 스케줄러 · 조회만 · O5) ─────────────────────────
 // 감시자 진단 줄의 task=… 는 감시자가 마지막으로 돈 때의 값이다 — 예약을 다시 켠 직후(runner.lock 이 아직 없을 때)에는 옛 「Disabled」가 남는다(5차 sol high).
