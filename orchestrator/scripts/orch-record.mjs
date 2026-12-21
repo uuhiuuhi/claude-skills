@@ -24,9 +24,10 @@
  */
 import { readFileSync, writeFileSync, renameSync, mkdirSync, lstatSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve, dirname, basename, isAbsolute, sep } from 'node:path'
-import { homedir, tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { buildReport, oneLine, localDay, isUnknown, SCAN_SCHEMA } from './orch-report.mjs'
+import { buildReport, reageProject, oneLine, localDay, isUnknown, SCAN_SCHEMA } from './orch-report.mjs'
+import { testRoot } from './alert-lib.mjs'
 
 export const METRICS_SCHEMA = 'orch-metrics/1'
 export const HANDOVER_SCHEMA = 'orch-handover/1'
@@ -70,13 +71,11 @@ export function forbiddenRoots(configPath = DEFAULT_CONFIG) {
   return { roots, orchestratorDir: cfg.orchestratorDir === undefined ? null : realPath(cfg.orchestratorDir) }
 }
 
-/** 총괄 폴더 자리 — 운영은 `~/.orchestrator` 고정. testDir(시험 전용 주입)은 이 PC 임시 폴더 아래의 `.orchestrator` 만. */
+/** 총괄 폴더 자리 — 운영은 `~/.orchestrator` 고정. testDir(시험 전용 주입)은 alert-lib testRoot 규칙(alert-lib·orch-scan 과 같은 함수 하나): 이 PC 임시 폴더 아래 시험 폴더 안의 `.orchestrator` 만. */
 export function orchRoot(testDir = null) {
   if (testDir === null || testDir === undefined) return join(realpathSync.native(homedir()), DIR_NAME)
-  if (typeof testDir !== 'string' || !isAbsolute(testDir)) throw fail('EORCHDIR', '시험용 총괄 폴더는 절대 경로여야 함')
-  const want = resolve(testDir); const tmp = realpathSync.native(tmpdir())
-  if (basename(want) !== DIR_NAME || !within(want, tmp) || norm(dirname(want)) === norm(tmp)) throw fail('EORCHDIR', '시험용 총괄 폴더는 임시 폴더 아래 시험 폴더 안의 .orchestrator 만')
-  return want
+  if (!testRoot(testDir)) throw fail('EORCHDIR', '시험용 총괄 폴더는 임시 폴더 아래 시험 폴더 안의 .orchestrator 만(절대 경로)')
+  return resolve(testDir) // 준 경로 그대로 — 링크·정션 여부는 checkDir 가 실제 경로와 대조해 거부한다
 }
 
 /** 총괄 폴더 검사 → 실제 경로. 거부면 예외(code = EORCHDIR). */
@@ -218,14 +217,13 @@ export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = n
   const metricsPath = join(realDir, 'metrics', `${day}.json`)
   const handoverPath = join(realDir, 'handover.md')
   checkTarget(realDir, metricsPath, roots); checkTarget(realDir, handoverPath, roots) // 둘 다 통과해야 하나라도 쓴다
-  const scanMs = typeof scan.now === 'string' ? Date.parse(scan.now) : NaN
-  const { json } = buildReport(scan, { nowMs: Number.isFinite(scanMs) ? scanMs : nowMs }) // 판정은 수집 시각 기준(같은 수집 결과로 하루에 여러 번 기록해도 판정이 낡음으로 바뀌지 않게)
+  const { json } = buildReport(scan, { nowMs }) // 판정은 **기록하는 지금 시각** 기준 — 수집 시각으로 되돌려 낡은 수집 결과를 「새것」으로 적지 않는다(오래된 수집이면 판정 보류로 남는다 · 다시 기록하려면 수집부터)
   if (!json.ok) throw fail('EINPUT', 'orch-scan 결과로 보고를 만들 수 없음')
   const next = {
     schema: METRICS_SCHEMA, day, firstRecordedAt: new Date(nowMs).toISOString(), updatedAt: new Date(nowMs).toISOString(), scanAt: typeof scan.now === 'string' && Number.isFinite(Date.parse(scan.now)) ? scan.now : null,
     conclusion: json.conclusion.code, unknownCount: json.unknownCount,
     p6: { userTurns, realStopPushes: realPushes, testPushes, decisionsWaiting: json.humanTurns.total },
-    projects: Object.fromEntries(scan.projects.map((p, i) => [json.projects[i].id, summarizeProject(p, json.projects[i])])),
+    projects: Object.fromEntries(scan.projects.map((p, i) => [json.projects[i].id, summarizeProject(reageProject(p, nowMs), json.projects[i])])),
   }
   let prev = null
   try { prev = JSON.parse(readFileSync(metricsPath, 'utf8')); if (!obj(prev) || prev.schema !== METRICS_SCHEMA || prev.day !== day) prev = null } catch { prev = null }

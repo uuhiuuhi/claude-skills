@@ -22,7 +22,7 @@ process.on('exit', () => { for (const r of roots) rmSync(r, { recursive: true, f
 function box(ids = ['pa', 'pb', 'pc'], names = ['Alpha', 'Beta', 'Gamma']) {
   const root = mkdtempSync(join(tmpdir(), 'o4-'))
   roots.push(root)
-  const b = { root, dir: join(root, '.orchestrator-t'), config: join(root, 'projects.json'), states: {} }
+  const b = { root, dir: join(root, '.orchestrator'), config: join(root, 'projects.json'), states: {} }
   const projects = ids.map((id, i) => {
     const state = join(root, `st-${id}`); const clone = join(root, `cl-${id}`)
     mkdirSync(state); mkdirSync(clone)
@@ -49,7 +49,9 @@ const item = (id, sinceMin, extra = {}) => {
   return { id: `${project}:runner-stopped:${since}`, project, at: since, kind: 'runner-stopped', since, severity: 'high', evidence: `watchdog.log 「예약 꺼짐 점검 — alert」 · 예약 ${project}-nonstop`, ask: `${project} 러너가 멈췄고 스스로 다시 켜지 못합니다.`, ...extra }
 }
 const owner = (name, gen) => ({ role: 'owner', owner: name, gen })
-const INS = { role: 'insurance' }
+const INS = { role: 'insurance', round: 'r-t0' } // 보험 한 회차
+/** 서로 다른 보험 회차(2시간마다 새 창) */
+const insR = (n) => ({ role: 'insurance', round: `r-t${n}` })
 /** 폴더 안 모든 파일의 지문(쓰기 0 확인용) */
 function fingerprint(dir) {
   const out = {}
@@ -60,7 +62,7 @@ function fingerprint(dir) {
 /** 발송 한 번(가짜 푸시): send-begin → 결과 확정 */
 function push(ctx, actor, result = 'requested') {
   const b = A.sendBegin(ctx, actor)
-  if (b.action === 'send') A.sendFinish(ctx, actor, b.sendId, result)
+  if (b.action === 'send') A.sendFinish(ctx, actor, b.sendId, result, { attempt: b.attempt })
   return b
 }
 /** 창이 깨어났을 때 절차: 더 보낼 것이 없을 때까지 발송 → ack */
@@ -71,6 +73,8 @@ function drain(ctx, actor, result = 'requested') {
   return sent
 }
 const exitOf = (fn) => { try { fn(); return 0 } catch (e) { return e.exit ?? -1 } }
+/** 던진 것이든 돌려준 것이든 종료 코드 */
+const codeOf = (fn) => { try { return fn().exit } catch (e) { return e.exit ?? -1 } }
 /** 새 창의 인계 절차: status 로 지금 세대를 보고 → 그 값을 예상 세대로 넣는다 */
 const take = (ctx, name) => A.takeover(ctx, name, A.status(ctx).currentGen)
 
@@ -112,7 +116,7 @@ test('새 항목 — 사건 파일 쓰고 루프 종료(코드 10) → 발송 �
   assert.equal(sb.text, '[총괄] Alpha 사람 확인 필요(high) — 러너가 사람 손을 기다립니다 · 내용은 PC 총괄 보고에서 확인') // 고정 문장
   assert.equal(list[0].quote.ask, 'cfg-pa 러너가 멈췄고 스스로 다시 켜지 못합니다.') // 원문은 로컬 확인용(사건 목록)으로만
   assert.equal(b.lock('alerts.lock').sendId, sb.sendId) // 푸시 도구를 부르는 동안 잠금 유지
-  assert.equal(A.sendFinish(b.at(2), me, sb.sendId, 'requested').status, 'requested')
+  assert.equal(A.sendFinish(b.at(2), me, sb.sendId, 'requested', { attempt: sb.attempt }).status, 'requested')
   assert.equal(b.held('alerts.lock'), false)
   assert.deepEqual(A.ack(b.at(2), me, 'all').acked, r.newEvents)
   assert.equal(A.sendBegin(b.at(2), me).action, 'none')
@@ -220,7 +224,8 @@ test('심각도 상승·해결 — 24시간 안이라도 다시 보낸다', () =
   assert.equal(r.projects.pa.status, 'resolved'); assert.equal(b.event(r.newEvents[0]).kind, 'resolved')
   const s2 = drain(b.at(61), me)
   assert.equal(s2.length, 1); assert.equal(s2[0].text, '[총괄] Alpha 해결됨 — 사람 확인 항목 1건이 사라짐')
-  assert.equal(A.alertStats(b.at(61)).real.pushes, 3)
+  const st = A.alertStats(b.at(61))
+  assert.deepEqual([st.real.pushes, st.real.requested], [2, 3]) // 실제 정지 푸시 = 새 항목 + 심각도 상승(해결 알림은 요청 수에만)
 })
 
 test('하루 상한 — 4건까지 낱건 · 5번째부터는 묶음 1건 · 그 뒤는 자리가 날 때까지 기다림(기록 1번)', () => {
@@ -261,7 +266,7 @@ test('루프 창·보험 동시 발송 — 하나만 requested (함수 차례 + 
   const a = A.sendBegin(b.at(20), me)
   const i = A.sendBegin(b.at(20), INS)
   assert.equal(a.action, 'send'); assert.deepEqual([i.exit, i.action], [A.EXIT.BUSY, 'busy'])
-  A.sendFinish(b.at(20), me, a.sendId, 'requested')
+  A.sendFinish(b.at(20), me, a.sendId, 'requested', { attempt: a.attempt })
   assert.equal(A.sendBegin(b.at(20), INS).action, 'none')
   assert.equal(b.sendLines('requested').length, 2) // 같은 발송의 시작 줄 + 확정 줄
   assert.equal(new Set(b.sendLines('requested').map((l) => l.sendId)).size, 1)
@@ -270,7 +275,7 @@ test('루프 창·보험 동시 발송 — 하나만 requested (함수 차례 + 
     const c = box(); for (const id of ['pa', 'pb', 'pc']) c.nh(id, 0)
     take(c.at(0), 'w1'); c.nh('pa', 1, [item('pa', 0)]); A.check(c.at(1), owner('w1', 1))
     const run = (args) => new Promise((res) => { let out = ''; const p = spawn(process.execPath, [LIB, 'send-begin', '--config', c.config, '--now', iso(T0 + 20 * MIN), ...args], { env: c.env() }); p.stdout.on('data', (d) => { out += d }); p.on('close', (code) => res({ code, out: JSON.parse(out) })) })
-    const results = await Promise.all([run(['--owner', 'w1', '--gen', '1']), run(['--insurance'])])
+    const results = await Promise.all([run(['--owner', 'w1', '--gen', '1']), run(['--insurance', '--round', 'r-cli'])])
     assert.equal(results.filter((x) => x.out.action === 'send').length, 1, JSON.stringify(results))
     assert.equal(results.filter((x) => x.code === A.EXIT.BUSY).length, 1)
     assert.equal(c.sendLines('requested').length, 1)
@@ -335,7 +340,7 @@ test('다음 날 owner 교체(N5) — 옛 루프는 다음 1분에 끝나고, �
   for (const [name, fn] of [
     ['tick', () => A.tick(b.at(4), old, s1.token)], ['loop-start', () => A.loopStart(b.at(4), old)], ['loop-stop', () => A.loopStop(b.at(4), old, s1.token)],
     ['check', () => A.check(b.at(4), old)], ['send-begin', () => A.sendBegin(b.at(4), old)], ['ack', () => A.ack(b.at(4), old, 'all')],
-    ['send-finish', () => A.sendFinish(b.at(4), old, 's-x', 'requested')], ['test-alert', () => A.testAlert(b.at(4), old)], ['send-check', () => A.sendCheck(b.at(4), old, 's-x')],
+    ['send-finish', () => A.sendFinish(b.at(4), old, 's-x', 'requested', { attempt: 'x' })], ['test-alert', () => A.testAlert(b.at(4), old)], ['send-check', () => A.sendCheck(b.at(4), old, 's-x', 'x')],
     ['물러난 세션의 인계', () => A.takeover(b.at(4), 'w1', 2)], // 옛 창이 지금 세대를 알아내 다시 불러도 되찾지 못한다
     ['늦게 온 인계', () => A.takeover(b.at(4), 'w3', 1)], // 세대 1 을 보고 떠난 인계 요청이 세대 2 가 된 뒤 도착
   ]) assert.equal(fn().exit, A.EXIT.NOT_OWNER, name)
@@ -378,7 +383,7 @@ test('발송 중 창 멈춤(N6) — 잠금은 2분 · 그 뒤 보험이 회수�
   assert.deepEqual([again.action, again.mode, again.events], ['send', 'single', stuck.events])
   const orphan = b.log().find((l) => l.type === 'send' && l.sendId === stuck.sendId && l.status === 'unknown')
   assert.equal(orphan.note, 'no-finish')
-  A.sendFinish(b.at(3.2), INS, again.sendId, 'requested'); A.ack(b.at(3.2), INS, 'all')
+  A.sendFinish(b.at(3.2), INS, again.sendId, 'requested', { attempt: again.attempt }); A.ack(b.at(3.2), INS, 'all')
   assert.equal(A.insurance(b.at(4)).action, 'none')
   assert.equal(A.sendBegin(b.at(10), me).action, 'none') // 옛 창이 풀려도 다시 보내지 않음
   const st = A.alertStats(b.at(10))
@@ -434,9 +439,9 @@ test('skipped-active(👤 이 PC 사용 중) 재시도 — 24시간 안 최대 3
   for (const [k, m] of [[1, 121], [2, 241], [3, 361]]) {
     b.fresh(m - 1, two)
     assert.equal(A.insurance(b.at(m)).action, 'send', `재시도 ${k}`)
-    const r = push(b.at(m), INS, 'skipped-active')
+    const r = push(b.at(m), insR(k), 'skipped-active')
     assert.deepEqual([r.mode, r.events.length], ['retry', 2]) // 미전송 2건 = 묶음 1건
-    assert.equal(push(b.at(m), INS, 'skipped-active').action, 'none') // 한 회차에 한 번
+    assert.equal(push(b.at(m), insR(k), 'skipped-active').action, 'none') // 한 회차에 한 번
   }
   b.fresh(480, two)
   const over = A.insurance(b.at(481))
@@ -493,7 +498,7 @@ test('월요일 시험 경보 — 시험 표시 · 실제 정지 집계·하루 
   const t = A.sendBegin(b.atMs(mon + MIN), INS)
   assert.deepEqual([t.mode, t.events.length], ['test', 1])
   assert.match(t.text, /^\[시험\] 총괄 경보 길 주간 점검/)
-  A.sendFinish(b.atMs(mon + MIN), INS, t.sendId, 'requested'); A.ack(b.atMs(mon + MIN), INS, 'all')
+  A.sendFinish(b.atMs(mon + MIN), INS, t.sendId, 'requested', { attempt: t.attempt }); A.ack(b.atMs(mon + MIN), INS, 'all')
   A.tick(b.atMs(mon + 2 * MIN), me, s.token)
   fresh(mon + 2 * MIN)
   assert.equal(A.insurance(b.atMs(mon + 2.5 * MIN)).action, 'none') // 같은 날 두 번째 시험 없음
@@ -504,15 +509,16 @@ test('월요일 시험 경보 — 시험 표시 · 실제 정지 집계·하루 
   assert.equal(exitOf(() => A.sendFinish(b.atMs(mon + 5 * MIN), me, t.sendId, 'received')), A.EXIT.USAGE) // 👤 확인 표시 없이는 거부
   assert.equal(exitOf(() => A.sendFinish(b.atMs(mon + 5 * MIN), INS, t.sendId, 'received', { humanConfirmed: true })), A.EXIT.USAGE) // 보험은 received 를 못 쓴다
   assert.equal(A.sendFinish(b.atMs(mon + 5 * MIN), me, t.sendId, 'received', { humanConfirmed: true }).status, 'received')
-  const last = A.lastReceived(b.atMs(mon + 6 * MIN))
+  assert.equal(A.lastReceived(b.atMs(mon + 6 * MIN)), null) // 시험 경보 수신은 「실제 경보 마지막 수신」이 아니다(따로 싣는다)
+  const last = A.status(b.atMs(mon + 6 * MIN)).lastTestReceived
   assert.deepEqual([last.at, last.test, last.ageMin], [iso(mon + MIN), true, 5]) // 시각 = 보낸 시각
-  assert.equal(A.sendFinish(b.atMs(mon + 7 * MIN), me, t.sendId, 'unknown').unchanged, true) // received 는 내려가지 않는다
+  assert.equal(A.sendFinish(b.atMs(mon + 7 * MIN), INS, t.sendId, 'unknown', { attempt: t.attempt }).unchanged, true) // received 는 내려가지 않는다
   // 시험 뒤에도 실제 경보 4건은 낱건으로 나간다(상한에 시험이 안 들어감)
   const items = []
   for (let i = 1; i <= 4; i++) { items.push(item('pa', i)); fresh(mon + (10 + i) * MIN, items); A.check(b.atMs(mon + (10 + i) * MIN), me); assert.deepEqual(drain(b.atMs(mon + (10 + i) * MIN), me).map((x) => x.mode), ['single']) }
   st = A.alertStats(b.atMs(mon + 20 * MIN))
   assert.deepEqual([st.real.pushes, st.test.pushes, st.test.received], [4, 1, 1])
-  // orch-scan(O2)의 읽는 법(「received 가 든 마지막 줄의 첫 시각」)과도 맞는다 — received 낱말은 받은 줄에만
+  // received 낱말은 받은 줄에만 · 그 줄의 첫 시각 = 보낸 시각
   const lines = readFileSync(join(b.dir, 'alerts.log'), 'utf8').split('\n').filter((l) => /received/.test(l))
   assert.equal(lines.length, 1)
   assert.equal(/(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/.exec(lines[0])[1], iso(mon + MIN))
@@ -553,13 +559,13 @@ test('자유 문장 주입(불변식 7) — 읽은 글은 한 줄 인용만 · �
   assert.equal(/[\r\n\u2028\u2029]/.test(sb.text), false) // 한 줄
   assert.ok(Array.from(sb.text).length <= 240)
   assert.equal(sb.text, '[총괄] Alpha 사람 확인 필요(high) — 러너가 사람 손을 기다립니다 · 내용은 PC 총괄 보고에서 확인') // 읽은 글은 한 글자도 나가지 않는다
-  A.sendFinish(b.at(1), me, sb.sendId, 'requested'); A.ack(b.at(1), me, 'all')
+  A.sendFinish(b.at(1), me, sb.sendId, 'requested', { attempt: sb.attempt }); A.ack(b.at(1), me, 'all')
   // 총괄 폴더 안에는 정해진 이름만
   const names = Object.keys(fingerprint(b.dir)).sort()
   assert.deepEqual(names.map((n) => n.replace(/^events\/new-[a-f0-9]{16}\.json$/, 'events/<id>.json').replace(/\.lock\.\d+$/, '.lock.<n>')), ['alerts.lock.<n>', 'alerts.log', 'baseline.json', 'events/<id>.json', 'loop.json', 'loop.lock.<n>']) // 잠금은 이름마다 마지막 번호 1개만 남는다
   // 총괄 폴더 밖은 그대로(상태 폴더·projects.json 포함) · 주입 글이 가리킨 파일은 안 생김
   const after = fingerprint(b.root)
-  for (const k of Object.keys(after)) if (!k.startsWith('.orchestrator-t/')) assert.equal(after[k], outside[k], k)
+  for (const k of Object.keys(after)) if (!k.startsWith('.orchestrator/')) assert.equal(after[k], outside[k], k)
   assert.equal(existsSync(marker), false)
   assert.equal(Object.keys(after).some((k) => /orch-level|queue|pwned/.test(k)), false)
   // 세대·주인은 그대로 · 기록에는 읽은 글이 한 글자도 안 들어감
@@ -593,15 +599,15 @@ test('허용 폴더 밖 쓰기 거부 — 운영은 ~/.orchestrator 고정 · �
   assert.equal(prod.dir.toLowerCase().replace(/\\/g, '/'), join(homedir(), '.orchestrator').toLowerCase().replace(/\\/g, '/')); assert.equal(prod.test, false)
   assert.equal(exitOf(() => A.openContext({ configPath: b.config, env: {} })), A.EXIT.REFUSED)
   const open = (dir) => exitOf(() => A.openContext({ testDir: dir, configPath: b.config }))
-  assert.equal(open(join(homedir(), '.orchestrator-x')), A.EXIT.REFUSED) // 시험 주입이라도 임시 폴더 밖은 거부
+  assert.equal(open(join(homedir(), 'orch-no-such-test', '.orchestrator')), A.EXIT.REFUSED) // 시험 주입이라도 임시 폴더 밖은 거부
   assert.equal(open(join(homedir(), '.orchestrator')), A.EXIT.REFUSED)
   assert.equal(open(b.states.pa), A.EXIT.REFUSED) // 러너 상태 폴더
-  assert.equal(open(join(b.states.pa, '.orchestrator-x')), A.EXIT.REFUSED) // 그 안
-  assert.equal(open(join(b.root, 'cl-pb', '.orchestrator-x')), A.EXIT.REFUSED) // 러너 클론 안
-  assert.equal(open(b.root), A.EXIT.REFUSED) // 이름이 .orchestrator-<이름> 이 아님(러너 폴더를 품는 폴더이기도)
-  for (const seg of ['queue-orch', 'queue', 'gitrunner', 'runner-feed', 'x-auto', 'x-runner', 'orch-level.json']) assert.equal(open(join(b.root, seg, '.orchestrator-x')), A.EXIT.REFUSED, seg)
+  assert.equal(open(join(b.states.pa, '.orchestrator')), A.EXIT.REFUSED) // 그 안
+  assert.equal(open(join(b.root, 'cl-pb', '.orchestrator')), A.EXIT.REFUSED) // 러너 클론 안
+  assert.equal(open(b.root), A.EXIT.REFUSED) // 이름이 .orchestrator 가 아님(러너 폴더를 품는 폴더이기도)
+  for (const seg of ['queue-orch', 'queue', 'gitrunner', 'runner-feed', 'x-auto', 'x-runner', 'orch-level.json']) assert.equal(open(join(b.root, seg, '.orchestrator')), A.EXIT.REFUSED, seg)
   assert.equal(exitOf(() => A.openContext({ configPath: b.config, env: { ORCH_TEST_DIR: b.states.pb } })), A.EXIT.REFUSED) // 환경변수로 줘도 같다
-  assert.equal(A.openContext({ configPath: b.config, env: { ORCH_TEST_DIR: b.dir } }).dir.toLowerCase().endsWith('.orchestrator-t'), true)
+  assert.equal(A.openContext({ configPath: b.config, env: { ORCH_TEST_DIR: b.dir } }).dir.toLowerCase().endsWith('.orchestrator'), true)
   const ctx = b.at(0)
   for (const rel of ['../x.json', 'orch-level.json', 'events/../../x.json', 'events/../loop.json', 'queue/x.json', 'queue-orch/r.json', 'gitrunner/queue/r.json', 'handover.md', 'mode.json', 'metrics/2026-12-21.json', 'events/a/b.json', 'C:/Windows/x.json', '/etc/passwd', 'alerts.lock', 'loop.lock', 'alerts.lock.x', 'alerts.lock.1/x']) {
     assert.equal(exitOf(() => A.guarded(ctx, rel)), A.EXIT.REFUSED, rel)
@@ -609,7 +615,7 @@ test('허용 폴더 밖 쓰기 거부 — 운영은 ~/.orchestrator 고정 · �
   assert.ok(A.guarded(ctx, 'events/new-0123456789abcdef.json')); assert.ok(A.guarded(ctx, 'alerts.lock.12'))
   // 명령줄: 거부되면 종료 코드 5 · 아무것도 안 만든다
   const before = fingerprint(b.root)
-  for (const [args, dir] of [[['takeover', '--owner', 'w1', '--expect-gen', '0'], b.states.pa], [['check', '--insurance'], join(b.states.pc, 'gitrunner', '.orchestrator-x')], [['insurance'], join(b.root, 'queue-orch', '.orchestrator-x')], [['status', '--dir', b.dir], b.dir]]) {
+  for (const [args, dir] of [[['takeover', '--owner', 'w1', '--expect-gen', '0'], b.states.pa], [['check', '--insurance'], join(b.states.pc, 'gitrunner', '.orchestrator')], [['insurance'], join(b.root, 'queue-orch', '.orchestrator')], [['status', '--dir', b.dir], b.dir]]) {
     const p = spawnSync(process.execPath, [LIB, ...args, '--config', b.config], { encoding: 'utf8', env: { ...process.env, ORCH_TEST_DIR: dir } })
     assert.equal(p.status, A.EXIT.REFUSED, args.join(' ')); assert.equal(JSON.parse(p.stdout).ok, false)
   }
@@ -638,11 +644,13 @@ test('명령줄 한 바퀴 — takeover → check(10) → events → send-begin 
   assert.equal(run('events', ...now).out.events[0].id, c.out.newEvents[0])
   const sb = run('send-begin', ...me, ...now)
   assert.equal(sb.out.action, 'send')
-  assert.deepEqual([run('send-check', sb.out.sendId, ...me, ...now).out.go, run('send-check', 's-other', ...me, ...now).code], [true, A.EXIT.BUSY]) // 푸시 직전 확인
+  const tok = ['--attempt', sb.out.attempt]
+  assert.deepEqual([run('send-check', sb.out.sendId, ...tok, ...me, ...now).out.go, run('send-check', 's-other', ...tok, ...me, ...now).code, run('send-check', sb.out.sendId, ...me, ...now).code], [true, A.EXIT.BUSY, A.EXIT.BUSY]) // 푸시 직전 확인(시도 토큰 필수)
   assert.equal(run('send-finish', sb.out.sendId, 'received', '--human-confirmed', ...me, ...now).code, 2) // 아직 보내는 중인 발송은 received 로 못 올린다
   assert.equal(run('send-finish', sb.out.sendId, 'received', ...me, ...now).code, 2) // --human-confirmed 없이 received 거부
-  assert.equal(run('send-finish', sb.out.sendId, 'delivered', ...me, ...now).code, 2) // 모르는 결과
-  assert.equal(run('send-finish', sb.out.sendId, 'requested', ...me, ...now).code, 0)
+  assert.equal(run('send-finish', sb.out.sendId, 'delivered', ...tok, ...me, ...now).code, 2) // 모르는 결과
+  assert.equal(run('send-finish', sb.out.sendId, 'requested', ...me, ...now).code, 2) // 시도 토큰 없이 확정 거부
+  assert.equal(run('send-finish', sb.out.sendId, 'requested', ...tok, ...me, ...now).code, 0)
   assert.equal(run('send-finish', sb.out.sendId, 'received', '--human-confirmed', ...me, ...now).out.status, 'received')
   assert.deepEqual(run('ack', '--all', ...me, ...now).out.acked, c.out.newEvents)
   const st = run('status', ...now).out
@@ -651,14 +659,34 @@ test('명령줄 한 바퀴 — takeover → check(10) → events → send-begin 
   for (const bad of [['check'], ['check', '--owner', 'a b', '--gen', '1'], ['check', '--owner', 'w1'], ['tick', ...me], ['ack', ...me], ['takeover'], ['takeover', '--owner', 'w2'], ['nope'], ['status', '--now', 'xx']]) assert.equal(run(...bad).code, 2, bad.join(' '))
 })
 
-test('설정(projects.json)을 못 읽으면 — 눈이 먼 채 조용히 돌지 않고 사건으로 알린다', () => {
-  const b = box()
+test('설정(projects.json) 실패 = 쓰기·발송 중단(2차 sol·astra high) — 잠금·사건·기준·세대·기록을 하나도 쓰지 않고 저하 코드 6 · 「경보 길 이상」 푸시도 만들지 않는다', () => {
+  const b = box(); b.fresh(0)
   take(b.at(0), 'w1'); const me = owner('w1', 1)
-  writeFileSync(b.config, '{ 깨짐')
-  const r = A.check(b.at(1), me)
-  assert.deepEqual([r.exit, r.configError], [A.EXIT.EVENTS, true])
-  assert.match(A.sendBegin(b.at(1), me).text, /^\[총괄\] 경보 길 이상 — 설정\(projects\.json\)을 읽지 못해 검사가 멈춤/)
-  assert.equal(A.check(b.at(2), me).exit, 0) // 같은 날은 한 번
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me) // 보낼 사건이 이미 1건 있다(설정이 깨져도 이 사건이 나가면 안 된다)
+  const good = readFileSync(b.config, 'utf8')
+  const one = (over) => JSON.stringify({ projects: [{ id: 'pa', clone: join(b.root, 'cl-pa'), state: b.states.pa, ...over }] })
+  for (const [why, broken] of [['JSON 아님', '{ 깨짐'], ['빈 목록', JSON.stringify({ projects: [] })], ['clone 없음', one({ clone: undefined })], ['상대 경로', one({ clone: 'rel/clone' })], ['state 글자 아님', one({ state: 7 })], ['id 모양', one({ id: 'A B' })]]) {
+    writeFileSync(b.config, broken)
+    b.nh('pa', 2, [item('pa', 0), item('pa', 1.5)]) // 새 항목이 생겨도 사건을 만들지 않는다
+    const before = fingerprint(b.dir)
+    for (const [name, fn] of [
+      ['check', () => A.check(b.at(2), me)], ['send-begin', () => A.sendBegin(b.at(2), me)], ['보험 send-begin', () => A.sendBegin(b.at(2), INS)], ['ack', () => A.ack(b.at(2), me, 'all')],
+      ['test-alert', () => A.testAlert(b.at(2), me)], ['takeover', () => A.takeover(b.at(2), 'w2', 1)], ['loop-start', () => A.loopStart(b.at(2), me)], ['보험 check', () => A.check(b.at(2), INS)],
+      ['send-check', () => A.sendCheck(b.at(2), me, 's-x', 'x')], ['insurance', () => A.insurance(b.at(2))],
+    ]) assert.equal(codeOf(fn), A.EXIT.DEGRADED, `${why} · ${name}`)
+    const ins = A.insurance(b.at(2))
+    assert.equal(ins.action, 'none'); assert.match(ins.line, /^총괄 경보 보험: 저하 — 설정\(projects\.json\) 오류/)
+    assert.equal(A.sendCheck(b.at(2), me, 's-x', 'x').go, false)
+    assert.deepEqual(fingerprint(b.dir), before, `${why} — 총괄 폴더에 아무것도 쓰지 않음(잠금 파일 포함)`)
+    assert.deepEqual(A.status(b.at(2)).degraded, ['config-error'], why) // 읽기만 하는 status 는 저하를 알린다(보고 맨 위 표시의 재료)
+    assert.equal(A.events(b.at(2)).events.length, 1)
+  }
+  // 명령줄도 코드 6 · 설정이 돌아오면 그대로 이어진다
+  const p = spawnSync(process.execPath, [LIB, 'check', '--owner', 'w1', '--gen', '1', '--config', b.config, '--now', iso(T0 + 2 * MIN)], { encoding: 'utf8', env: b.env() })
+  assert.equal(p.status, A.EXIT.DEGRADED); assert.match(JSON.parse(p.stdout).why, /설정\(projects\.json\) 오류/)
+  assert.equal(readdirSync(join(b.dir, 'events')).some((n) => n.startsWith('loop-anomaly-')), false) // 설정 오류 사건(푸시감)을 만들지 않는다
+  writeFileSync(b.config, good)
+  assert.equal(A.check(b.at(3), me).newEvents.length, 1)
 })
 
 // ── 교차 검토(sol 6.2 · astra 6.3) 지적 재현 시험 ───────────────────────────────
@@ -681,7 +709,7 @@ test('ack — 요청이 실제로 나간 사건만 닫는다(재시도 대기·�
   assert.deepEqual([wait.action, wait.held.retryWait, wait.unackedOver15], ['none', 1, [first]])
   assert.match(wait.line, /^총괄 경보 보험: 발송 없음 · 상한 대기 0 · 재시도 대기 1 · 포기 0 /)
   // 재시도 3회를 다 쓰면: 발송 없이 끝나는 회차에도 포기 기록이 남고 끝줄에 보인다
-  for (const m of [121, 241, 361]) { b.fresh(m - 1, keep); assert.equal(A.insurance(b.at(m)).action, 'send', `${m}분`); push(b.at(m), INS, 'skipped-active'); assert.deepEqual(A.ack(b.at(m), INS, 'all').acked, []) }
+  for (const m of [121, 241, 361]) { b.fresh(m - 1, keep); assert.equal(A.insurance(b.at(m)).action, 'send', `${m}분`); push(b.at(m), insR(m), 'skipped-active'); assert.deepEqual(A.ack(b.at(m), insR(m), 'all').acked, []) }
   b.fresh(480, keep)
   const gone = A.insurance(b.at(481))
   assert.deepEqual([gone.action, gone.gaveUp, gone.held.gaveUp], ['none', [first], 1])
@@ -694,7 +722,7 @@ test('ack — 요청이 실제로 나간 사건만 닫는다(재시도 대기·�
   assert.equal(A.insurance(b.at(601)).line, '총괄 경보 보험: 이상 없음')
 })
 
-test('묶음·재전송 — 실제 정지를 먼저 싣고(프로젝트·종류별 건수) · 문장에 실린 사건에만 발송 기록을 잇는다', () => {
+test('묶음·재전송 — 실제 정지를 먼저 싣고(프로젝트·종류별 건수) · 문장에 실린 사건에만 발송 기록을 잇는다 · 보험 회차당 재시도 묶음 1건', () => {
   const b = box(); for (const id of ['pa', 'pb', 'pc']) b.nh(id, 0)
   take(b.at(0), 'w1'); const me = owner('w1', 1)
   writeFileSync(join(b.states.pb, 'needs-human.json'), '{ 깨진') // 먼저 생긴 사건 = 읽기 오류
@@ -716,9 +744,11 @@ test('묶음·재전송 — 실제 정지를 먼저 싣고(프로젝트·종류�
   for (let i = 0; i < 12; i++) assert.equal(push(c.at(1), me, 'skipped-active').action, 'send')
   for (const id of ids) c.nh(id, 120, [item(id, 0)])
   const sentIds = []; let rounds = 0
-  for (; rounds < 12; rounds++) {
-    const s = push(c.at(121), INS)
+  for (; rounds < 12; rounds++) { // 보험 회차마다 재시도 묶음 1건 — 문장에 못 실린 사건은 다음 회차로 넘어간다(2차 sol high · N6)
+    const s = push(c.at(121), insR(rounds))
     if (s.action !== 'send') break
+    const more = push(c.at(121), insR(rounds)) // 같은 회차가 다시 불러도 두 번째 묶음은 나가지 않는다
+    assert.equal(more.action, 'none'); assert.equal(more.held.retryWait, 12 - sentIds.length - s.events.length)
     assert.equal(s.mode, 'retry'); assert.ok(Array.from(s.text).length <= A.TEXT_MAX)
     assert.ok(s.events.length >= 1 && s.events.length < 12)
     for (const id of s.events) assert.ok(s.text.includes(`${c.event(id).name} 사람 확인 필요(high) 1건`), id) // 기록에 이은 사건은 전부 문장에 있다
@@ -730,7 +760,7 @@ test('묶음·재전송 — 실제 정지를 먼저 싣고(프로젝트·종류�
   assert.deepEqual(A.status(c.at(121)).unsent, [])
 })
 
-test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른다 · 못 읽으면 발송 판정을 멈추고 저하로 알린다 · 깨진 낱줄은 연결을 잃지 않는다', () => {
+test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른다 · 못 읽으면 발송 판정을 멈추고 저하로 알린다 · 깨진 낱줄이 있어도 발송을 멈춘다(연결은 잃지 않는다)', () => {
   const b = box(); for (const id of ['pa', 'pb', 'pc']) b.nh(id, 0)
   assert.deepEqual(A.status(b.at(0)).degraded, []) // 처음(파일 없음)은 빈 이력
   take(b.at(0), 'w1'); const me = owner('w1', 1)
@@ -754,11 +784,12 @@ test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른
   // ③ 발송 시작 줄 하나만 깨짐 → 확정 줄에도 연결이 있어 이미 보낸 사건을 다시 보내지 않는다 · 숨기지 않고 저하로 표시
   writeFileSync(logPath, good.split('\n').map((l) => (l.includes('"pending":true') ? '{ 깨진 시작 줄' : l)).join('\n'))
   b.fresh(30, { pa: [item('pa', 0)] })
-  assert.equal(A.sendBegin(b.at(31), me).action, 'none')
+  assert.equal(exitOf(() => A.sendBegin(b.at(31), me)), A.EXIT.DEGRADED) // 깨진 줄이 1줄이라도 있으면 발송 판정을 멈춘다(2차 sol·astra high)
+  assert.equal(b.held('alerts.lock'), false)
   const st3 = A.status(b.at(31))
   assert.deepEqual([st3.degraded, st3.awaitingConfirm.length, st3.unsent], [['log-corrupt-lines:1'], 1, []])
   const ins3 = A.insurance(b.at(31))
-  assert.equal(ins3.action, 'none'); assert.match(ins3.line, /저하\(발송 기록 깨진 줄 1\)$/)
+  assert.deepEqual([ins3.exit, ins3.action], [A.EXIT.DEGRADED, 'none']); assert.match(ins3.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\)에 깨진 줄 1개/)
   // ④ 쓰다 끊긴 마지막 줄(줄바꿈 없음)에 다음 기록이 붙어 함께 깨지지 않는다
   appendFileSync(logPath, '{"at":"2026-12-22T03:3')
   b.nh('pa', 32, [item('pa', 0), item('pa', 31)]); const made = A.check(b.at(32), me).newEvents
@@ -789,7 +820,7 @@ test('깨진 사건 파일 — 같은 사건이 다시 잡히면 되살리고 ·
   assert.deepEqual([ins.action, ins.reasons, ins.held.broken], ['send', ['broken-events'], 1])
   const sb = A.sendBegin(b.at(3), INS)
   assert.equal(sb.text, '[총괄] 경보 길 이상 — 사건 기록 손상 · 경보가 빠졌을 수 있음 · PC 에서 확인')
-  A.sendFinish(b.at(3), INS, sb.sendId, 'requested'); A.ack(b.at(3), INS, 'all')
+  A.sendFinish(b.at(3), INS, sb.sendId, 'requested', { attempt: sb.attempt }); A.ack(b.at(3), INS, 'all')
   const after = A.insurance(b.at(4))
   assert.equal(after.action, 'none'); assert.match(after.line, / 사건 손상 1 /) // 깨진 파일이 남아 있는 동안은 「이상 없음」이 아니다
   assert.equal(A.check(b.at(5), me).exit, 0) // 같은 손상을 되풀이해 알리지 않는다
@@ -821,20 +852,21 @@ test('발송 직전 확인(send-check) — 세대가 바뀌었거나 발송 잠�
   b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
   const sb = A.sendBegin(b.at(1), me)
   const before = fingerprint(b.dir)
-  const ok = A.sendCheck(b.at(1.5), me, sb.sendId)
+  const ok = A.sendCheck(b.at(1.5), me, sb.sendId, sb.attempt)
   assert.deepEqual([ok.go, ok.exit, ok.leftSec], [true, 0, 90])
-  assert.equal(A.sendCheck(b.at(1.5), INS, sb.sendId).go, false) // 남의 발송권
-  assert.equal(A.sendCheck(b.at(1.5), me, 's-other').go, false)
-  const late = A.sendCheck(b.at(2.5), me, sb.sendId) // 만료 30초 전 — 푸시 도중 회수될 수 있다
+  assert.equal(A.sendCheck(b.at(1.5), INS, sb.sendId, sb.attempt).go, false) // 남의 발송권
+  assert.equal(A.sendCheck(b.at(1.5), me, 's-other', sb.attempt).go, false)
+  assert.equal(A.sendCheck(b.at(1.5), me, sb.sendId, 'f'.repeat(16)).go, false) // 다른 시도 토큰
+  const late = A.sendCheck(b.at(2.5), me, sb.sendId, sb.attempt) // 만료 30초 전 — 푸시 도중 회수될 수 있다
   assert.deepEqual([late.go, late.exit], [false, A.EXIT.BUSY])
   assert.deepEqual(fingerprint(b.dir), before) // 읽기만
   // 창이 send-begin 뒤 멈춘 사이 보험이 잠금을 회수해 다시 보냄 → 깨어난 창은 옛 문장을 보내지 못한다
   const ins = A.sendBegin(b.at(3.1), INS)
   assert.equal(ins.action, 'send')
-  assert.deepEqual([A.sendCheck(b.at(3.2), me, sb.sendId).go, A.sendCheck(b.at(3.2), INS, ins.sendId).go], [false, true])
+  assert.deepEqual([A.sendCheck(b.at(3.2), me, sb.sendId, sb.attempt).go, A.sendCheck(b.at(3.2), INS, ins.sendId, ins.attempt).go], [false, true])
   // 새 창이 인계한 뒤 깨어난 옛 창
   take(b.at(3.3), 'w2')
-  const old = A.sendCheck(b.at(3.4), me, sb.sendId)
+  const old = A.sendCheck(b.at(3.4), me, sb.sendId, sb.attempt)
   assert.deepEqual([old.go, old.exit], [false, A.EXIT.NOT_OWNER])
 })
 
@@ -844,15 +876,17 @@ test('잠금 — 만료된 발송 잠금의 회수는 한 곳만 이긴다(실�
     take(b.at(0), 'w1'); const me = owner('w1', 1)
     b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
     const stuck = A.sendBegin(b.at(1), me) // 잠금을 쥔 채 멈춤 → 10분 뒤에는 만료돼 있다
-    const run = () => new Promise((res) => { let out = ''; const p = spawn(process.execPath, [LIB, 'send-begin', '--insurance', '--config', b.config, '--now', iso(T0 + 10 * MIN)], { env: b.env() }); p.stdout.on('data', (d) => { out += d }); p.on('close', (code) => res({ code, out: JSON.parse(out) })) })
+    const run = (_, i) => new Promise((res) => { let out = ''; const p = spawn(process.execPath, [LIB, 'send-begin', '--insurance', '--round', `r-p${i}`, '--config', b.config, '--now', iso(T0 + 10 * MIN)], { env: b.env() }); p.stdout.on('data', (d) => { out += d }); p.on('close', (code) => res({ code, out: JSON.parse(out) })) })
     const results = await Promise.all(Array.from({ length: 6 }, run))
     assert.equal(results.filter((x) => x.out.action === 'send').length, 1, JSON.stringify(results))
     assert.equal(results.filter((x) => x.code === A.EXIT.BUSY).length, 5, JSON.stringify(results))
-    assert.equal(b.log().filter((l) => l.type === 'send' && l.pending && l.actor === 'insurance').length, 1)
+    assert.equal(b.log().filter((l) => l.type === 'send' && l.pending && l.actor.startsWith('insurance:r-p')).length, 1)
     assert.equal(b.log().filter((l) => l.note === 'no-finish').length, 1)
     const win = results.find((x) => x.out.action === 'send').out
     assert.equal(b.lock('alerts.lock').sendId, win.sendId)
-    A.sendFinish(b.at(10), me, stuck.sendId, 'requested') // 옛 창의 늦은 확정
+    const lateFinish = A.sendFinish(b.at(10), me, stuck.sendId, 'requested', { attempt: stuck.attempt }) // 옛 창의 늦은 확정
+    assert.deepEqual([lateFinish.exit, lateFinish.status], [A.EXIT.BUSY, 'unknown']) // 이미 unknown 으로 확정된 발송은 되돌리지 않는다
+    assert.equal(b.log().filter((l) => l.sendId === stuck.sendId && l.status === 'requested' && !l.pending).length, 0)
     assert.deepEqual([b.held('alerts.lock'), b.lock('alerts.lock').sendId], [true, win.sendId]) // 보험이 쥔 잠금은 그대로
   }
 })
@@ -864,7 +898,7 @@ test('received — 그 발송이 requested 로 확정된 뒤에만(보내는 중
   b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
   const s1 = A.sendBegin(b.at(1), me)
   assert.equal(confirm(b.at(1), s1.sendId), A.EXIT.USAGE) // 아직 보내는 중(푸시 전)
-  A.sendFinish(b.at(1), me, s1.sendId, 'skipped-active')
+  A.sendFinish(b.at(1), me, s1.sendId, 'skipped-active', { attempt: s1.attempt })
   assert.equal(confirm(b.at(2), s1.sendId), A.EXIT.USAGE) // 휴대폰에 간 적이 없다
   assert.equal(A.lastReceived(b.at(2)), null)
   b.nh('pb', 3, [item('pb', 2)]); A.check(b.at(3), me); const s2 = push(b.at(3), me)
@@ -888,13 +922,11 @@ test('외부 푸시 문장 — 고정 문장뿐: 읽은 글(요청·근거·오�
   b.nh('pa', 2, [bad('critical')]); A.check(b.at(2), me); send(b.at(2)) // 심각도 상승
   b.nh('pa', 3, []); A.check(b.at(3), me); send(b.at(3)) // 해결
   writeFileSync(join(b.states.pb, 'needs-human.json'), `{ "${SECRET}": `); A.check(b.at(4), me); send(b.at(4)) // 읽기 오류(오류 글에 파일 내용 조각이 든다)
-  writeFileSync(b.config, `{ "${SECRET}" 깨짐`); A.check(b.at(5), me); send(b.at(5)) // 설정 오류(5번째라 묶음으로)
   assert.deepEqual(texts, [
     '[총괄] Alpha 사람 확인 필요(high) — 러너가 사람 손을 기다립니다 · 내용은 PC 총괄 보고에서 확인',
     '[총괄] Alpha 심각도 상승 high→critical — 내용은 PC 총괄 보고에서 확인',
     '[총괄] Alpha 해결됨 — 사람 확인 항목 1건이 사라짐',
     '[총괄] Beta 사람 필요 파일 읽기 오류 — 정지를 못 볼 수 있음 · PC 에서 확인',
-    '[총괄] 경보 상한(하루 4건) 초과 묶음 — 경보 길 이상 1건',
   ])
   for (const t of texts) assert.equal(/SECRET|sk-|승인|토큰|배포|「/.test(t), false, t)
   assert.equal(readFileSync(join(b.dir, 'alerts.log'), 'utf8').includes('SECRET'), false)
@@ -904,21 +936,23 @@ test('외부 푸시 문장 — 고정 문장뿐: 읽은 글(요청·근거·오�
   assert.equal(forged, '[총괄] 프로젝트 사람 확인 필요(?) — 러너가 사람 손을 기다립니다 · 내용은 PC 총괄 보고에서 확인')
   assert.equal(A.textOf({ kind: `x ${SECRET}`, project: 'pa', name: 'Alpha' }), '[총괄] Alpha 알 수 없는 사건 — PC 에서 확인')
   assert.equal(A.textOf({ kind: 'loop-anomaly', code: SECRET, quote: { detail: SECRET } }), '[총괄] 경보 길 이상 — 점검 필요 · PC 에서 확인')
+  assert.equal(A.textOf({ kind: 'loop-anomaly', code: 'config-error' }), '[총괄] 경보 길 이상 — 점검 필요 · PC 에서 확인') // 설정 오류 푸시 문장은 없앴다(설정 실패 = 발송 중단 · 보고가 알린다)
   assert.equal(A.textOf({ kind: 'producer-stale', name: 'Alpha', quote: { ageMin: `1; ${SECRET}` } }), '[총괄] Alpha 감시자 기록이 ?분째 멈춤 — 정지를 못 볼 수 있음(경보 경로 고장 의심)')
 })
 
 test('쓰기 대상 확인 — alerts.log 가 다른 파일의 하드링크면 쓰지 않는다(그 파일은 그대로)', () => {
   const b = box(); for (const id of ['pa', 'pb', 'pc']) b.nh(id, 0)
   take(b.at(0), 'w1'); const me = owner('w1', 1)
-  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
+  b.nh('pa', 1, [item('pa', 0)]); const sentId = A.check(b.at(1), me).newEvents[0]; push(b.at(1), me) // 요청이 나간 사건 1건
+  b.nh('pa', 2, [item('pa', 0), item('pa', 1.5)]); A.check(b.at(2), me) // 아직 안 보낸 사건 1건
   const logPath = join(b.dir, 'alerts.log'); const victim = join(b.states.pa, 'watchdog.log') // 러너 쪽 파일이라고 치자
   copyFileSync(logPath, victim); rmSync(logPath)
   let linked = true
   try { linkSync(victim, logPath) } catch { linked = false }
   if (!linked) return // 하드링크가 안 되는 파일 시스템
   const before = readFileSync(victim, 'utf8')
-  assert.equal(exitOf(() => A.sendBegin(b.at(1), me)), A.EXIT.REFUSED)
-  assert.equal(exitOf(() => A.ack(b.at(1), me, [A.events(b.at(1)).events[0].id])), A.EXIT.REFUSED)
+  assert.equal(exitOf(() => A.sendBegin(b.at(2), me)), A.EXIT.REFUSED)
+  assert.equal(exitOf(() => A.ack(b.at(2), me, [sentId])), A.EXIT.REFUSED)
   assert.equal(readFileSync(victim, 'utf8'), before)
   assert.equal(b.held('alerts.lock'), false) // 거부돼도 잠금은 놓는다
 })
@@ -968,4 +1002,214 @@ test('주 1회 모드 — 한 세대의 루프는 인계 뒤 26시간까지만(�
   assert.equal(A.loopStart(b.at(26 * 60 + 2), me).exit, A.EXIT.EXPIRED) // 다시 켜지 않는다
   rmSync(join(b.dir, 'mode.json'))
   assert.equal(A.loopStart(b.at(27 * 60), me).exit, 0) // 매일 모드에는 세대 수명 제한이 없다
+})
+
+// ── 2차 교차 검토(sol 6.2 · astra 6.3) 지적 재현 시험 ───────────────────────────────
+
+test('경보 기록 공통 판독기(2차 sol·astra high) — 줄마다 필수 칸 검증 · 깨진 줄이 1줄이라도 있으면 발송 보류 · 크기 상한 초과 = 모름 · 마지막 수신 = 실제 경보의 확인된 발송', () => {
+  const b = box(); b.fresh(0)
+  const logPath = join(b.dir, 'alerts.log')
+  assert.deepEqual([A.readAlertLog(logPath).state, A.readAlertLog(logPath).lines], ['absent', []])
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me); const s1 = push(b.at(1), me)
+  b.nh('pb', 2, [item('pb', 1)]); A.check(b.at(2), me); const s2 = push(b.at(2), me)
+  A.sendFinish(b.at(5), me, s1.sendId, 'received', { humanConfirmed: true })
+  const good = readFileSync(logPath, 'utf8')
+  const ok = A.readAlertLog(logPath)
+  assert.deepEqual([ok.state, ok.corrupt, ok.lines.length], ['ok', 0, good.split('\n').filter(Boolean).length])
+  assert.deepEqual(A.receivedOf(A.replaySends(ok.lines), T0 + 6 * MIN), { real: { at: iso(T0 + MIN), sendId: s1.sendId, test: false, ageMin: 5 }, test: null })
+  // 줄 하나씩 망가뜨린다 — 전부 「깨진 줄 1」(나머지 줄은 그대로 읽힌다)
+  const at = iso(T0 + 6 * MIN)
+  for (const line of [
+    '{ 깨진 줄', 'null', '[]', JSON.stringify({ type: 'send' }), JSON.stringify({ at: '언젠가', type: 'ack', id: 'x' }), JSON.stringify({ at, type: 'mystery' }),
+    JSON.stringify({ at, type: 'send', status: 'requested', events: [], keys: [] }), // sendId 없음
+    JSON.stringify({ at, type: 'send', sendId: 's-x', status: 'delivered', events: [], keys: [] }), // 모르는 상태
+    JSON.stringify({ at, type: 'send', sendId: 's-x', status: 'requested' }), // 사건 연결 칸 없음
+    JSON.stringify({ at, type: 'send', sendId: 's-forged', status: 'received', events: [], keys: [] }), // 확정된 requested 없이 온 received
+    JSON.stringify({ at, type: 'send', sendId: s2.sendId, status: 'received', test: 'yes', events: [], keys: [] }), // 칸 자료형
+    JSON.stringify({ at, type: 'takeover', gen: '2', owner: 'w2' }), JSON.stringify({ at, type: 'event', kind: 'new' }),
+  ]) {
+    writeFileSync(logPath, `${good}${line}\n`)
+    const r = A.readAlertLog(logPath)
+    assert.deepEqual([r.state, r.corrupt, r.lines.length], ['damaged', 1, ok.lines.length], line)
+  }
+  // 깨진 줄 1줄 → 발송 판정 보류(빠진 이력으로 상한·중복을 판정하지 않는다) · 잠금 파일도 만들지 않는다 · 사건 기록은 계속
+  writeFileSync(logPath, `${good}{ 깨진 줄\n`)
+  b.fresh(7, { pa: [item('pa', 0)], pb: [item('pb', 1)], pc: [item('pc', 6)] })
+  assert.equal(A.check(b.at(7), me).newEvents.length, 1)
+  const before = fingerprint(b.dir)
+  assert.equal(exitOf(() => A.sendBegin(b.at(7), me)), A.EXIT.DEGRADED)
+  assert.equal(exitOf(() => A.sendBegin(b.at(7), INS)), A.EXIT.DEGRADED)
+  const ins = A.insurance(b.at(30))
+  assert.deepEqual([ins.exit, ins.action], [A.EXIT.DEGRADED, 'none']); assert.match(ins.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\)에 깨진 줄 1개/)
+  assert.deepEqual(fingerprint(b.dir), before)
+  const st = A.status(b.at(30))
+  assert.deepEqual([st.degraded, st.lastReceived.sendId, st.lastTestReceived], [['log-corrupt-lines:1'], s1.sendId, null])
+  // 사람이 그 줄을 고치면 다시 나간다 · 이미 시작한 발송의 결과 확정은 깨진 줄이 있어도 된다(나간 푸시의 결과를 잃지 않게)
+  writeFileSync(logPath, good)
+  const s3 = A.sendBegin(b.at(31), me)
+  assert.equal(s3.action, 'send')
+  appendFileSync(logPath, '{ 깨진 줄\n')
+  assert.equal(A.sendFinish(b.at(31), me, s3.sendId, 'requested', { attempt: s3.attempt }).status, 'requested')
+  // 크기 상한 초과 = 끝부분만 읽어 판정하지 않고 「모름」
+  writeFileSync(logPath, `${good}${' '.repeat(A.LOG_MAX_BYTES)}\n`)
+  assert.equal(A.readAlertLog(logPath).state, 'too-big')
+  assert.equal(exitOf(() => A.sendBegin(b.at(40), me)), A.EXIT.DEGRADED)
+  assert.deepEqual(A.status(b.at(40)).degraded, ['log-unreadable'])
+})
+
+test('사건 파일 필수 칸(2차 astra high) — notify·key 칸이 빠진 사건은 「알림 대상 아님」으로 조용히 빠지지 않고 손상으로 잡힌다', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); const id = A.check(b.at(1), me).newEvents[0]
+  const file = join(b.dir, 'events', `${id}.json`); const ev = b.event(id)
+  for (const drop of ['notify', 'key']) {
+    const rest = { ...ev }; delete rest[drop]
+    writeFileSync(file, JSON.stringify(rest))
+    assert.deepEqual(A.status(b.at(2)).brokenEvents, [id], drop)
+    assert.equal(A.sendBegin(b.at(2), me).held.broken, 1, drop)
+  }
+})
+
+test('발송 결과는 시도 토큰에 묶인다(2차 sol·astra high) — 토큰 없이·옛 시도·다른 주인은 확인·확정을 못 한다 · 확정된 결과는 되돌리지 않는다', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
+  const s1 = A.sendBegin(b.at(1), me)
+  assert.match(s1.attempt, /^[a-f0-9]{16}$/); assert.equal(b.lock('alerts.lock').attempt, s1.attempt)
+  assert.equal(exitOf(() => A.sendFinish(b.at(1), me, s1.sendId, 'requested')), A.EXIT.USAGE) // 토큰 없이는 확정하지 못한다
+  assert.equal(A.sendCheck(b.at(1), me, s1.sendId).go, false)
+  assert.equal(A.sendFinish(b.at(1), me, s1.sendId, 'requested', { attempt: 'f'.repeat(16) }).exit, A.EXIT.BUSY) // 틀린 토큰
+  assert.equal(A.sendFinish(b.at(1), INS, s1.sendId, 'requested', { attempt: s1.attempt }).exit, A.EXIT.BUSY) // 토큰이 맞아도 다른 주인
+  assert.equal(b.sendLines('requested').filter((l) => !l.pending).length, 0)
+  // 이어받기 = 새 시도: 옛 토큰은 죽는다(멈췄다 깨어난 옛 흐름이 결과를 확정하지 못한다)
+  const s2 = A.sendBegin(b.at(3.1), me)
+  assert.deepEqual([s2.resumed, s2.sendId, s2.attempt === s1.attempt], [true, s1.sendId, false])
+  assert.equal(A.sendCheck(b.at(3.2), me, s1.sendId, s1.attempt).go, false)
+  assert.equal(A.sendFinish(b.at(3.2), me, s1.sendId, 'requested', { attempt: s1.attempt }).exit, A.EXIT.BUSY)
+  assert.equal(A.sendCheck(b.at(3.2), me, s2.sendId, s2.attempt).go, true)
+  assert.equal(A.sendFinish(b.at(3.2), me, s2.sendId, 'skipped-active', { attempt: s2.attempt }).status, 'skipped-active')
+  assert.equal(b.held('alerts.lock'), false)
+  // 확정된 결과는 뒤로 되돌리지 않는다(같은 결과를 다시 부르면 그대로)
+  const flip = A.sendFinish(b.at(3.3), me, s2.sendId, 'requested', { attempt: s2.attempt })
+  assert.deepEqual([flip.exit, flip.ok, flip.status], [A.EXIT.BUSY, false, 'skipped-active'])
+  assert.equal(A.sendFinish(b.at(3.3), me, s2.sendId, 'skipped-active', { attempt: s2.attempt }).unchanged, true)
+  assert.deepEqual([b.sendLines('requested').filter((l) => !l.pending).length, b.sendLines('skipped-active').length], [0, 1])
+  // 잠금이 만료된 뒤라도, 아무도 닫지 않은 내 시도의 늦은 확정은 받는다(실제로 나간 푸시의 결과)
+  b.nh('pb', 10, [item('pb', 9)]); A.check(b.at(10), me)
+  const s3 = A.sendBegin(b.at(10), me)
+  assert.equal(A.sendFinish(b.at(15), me, s3.sendId, 'requested', { attempt: s3.attempt }).status, 'requested')
+})
+
+test('보험 회차(2차 sol·astra high) — 새 보험 창은 옛 회차가 끝맺지 못한 발송을 같은 발송으로 이어받아 다시 푸시하지 않는다 · unknown 으로 닫고 재시도 예산으로 넘긴다', () => {
+  const b = box(); b.fresh(0)
+  b.nh('pa', 1, [item('pa', 0)])
+  const i1 = A.insurance(b.at(2))
+  assert.equal(i1.action, 'send'); assert.match(i1.round, /^r-\d{14}-[a-f0-9]{8}$/)
+  const r1 = { role: 'insurance', round: i1.round }
+  const s1 = A.sendBegin(b.at(2), r1) // 푸시 도구를 불렀는지 모르는 채 보험 창이 끝남(send-finish 없음)
+  assert.deepEqual([s1.action, b.lock('alerts.lock').holder], ['send', `insurance:${i1.round}`])
+  assert.equal(codeOf(() => A.sendBegin(b.at(2), { role: 'insurance' })), A.EXIT.USAGE) // 회차 id 없이는 보험 발송을 못 한다
+  b.fresh(121, { pa: [item('pa', 0)] })
+  const i2 = A.insurance(b.at(122)) // 2시간 뒤 새 보험 창
+  assert.equal(i2.action, 'send'); assert.notEqual(i2.round, i1.round)
+  const r2 = { role: 'insurance', round: i2.round }
+  const s2 = A.sendBegin(b.at(122), r2)
+  assert.deepEqual([s2.action, s2.resumed ?? false, s2.mode, s2.sendId === s1.sendId, s2.events], ['send', false, 'retry', false, s1.events]) // 이어받기가 아니라 재전송 표시가 붙은 새 발송(재시도 1회 사용)
+  assert.match(s2.text, /^\[총괄·재전송\]/)
+  const closed = b.log().find((l) => l.type === 'send' && l.sendId === s1.sendId && l.status === 'unknown')
+  assert.equal(closed.note, 'no-finish')
+  // 옛 회차가 뒤늦게 깨어나도 그 발송을 푸시·확정하지 못한다
+  assert.equal(A.sendCheck(b.at(122), r1, s1.sendId, s1.attempt).go, false)
+  assert.equal(A.sendFinish(b.at(122), r1, s1.sendId, 'requested', { attempt: s1.attempt }).exit, A.EXIT.BUSY)
+  assert.equal(A.sendFinish(b.at(122), r2, s2.sendId, 'requested', { attempt: s2.attempt }).status, 'requested')
+  // 같은 회차 안에서는(잠금 만료 뒤) 한 번 이어받을 수 있다 — 그 창은 자기가 푸시했는지 안다
+  const c = box(); c.fresh(0); c.nh('pa', 1, [item('pa', 0)])
+  const rc = { role: 'insurance', round: A.insurance(c.at(2)).round }
+  const first = A.sendBegin(c.at(2), rc); const again = A.sendBegin(c.at(4.1), rc)
+  assert.deepEqual([again.resumed, again.sendId, again.attempt === first.attempt], [true, first.sendId, false])
+})
+
+test('보고 창의 id 단위 ack(2차 astra high) — 상한 대기·재시도 대기 사건은 id 로 짚어도 닫히지 않는다(보고 완료 ≠ 발송 완료) · 그 뒤 발송이 그대로 나간다', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  // ① 재시도 대기
+  b.nh('pa', 1, [item('pa', 0)]); const waitId = A.check(b.at(1), me).newEvents[0]
+  push(b.at(1), me, 'skipped-active')
+  assert.deepEqual(A.status(b.at(2)).unsent.map((e) => e.id), [waitId]) // 보고 맨 위에 실리는 미전송
+  const a = A.ack(b.at(2), me, [waitId]) // 보고 창이 보고에 실은 뒤 id 로 ack
+  assert.deepEqual([a.acked, a.open], [[], [waitId]]); assert.equal(b.event(waitId).ack, null)
+  b.fresh(120, { pa: [item('pa', 0)] })
+  assert.equal(A.insurance(b.at(121)).action, 'send') // 보험 재시도가 빠지지 않는다
+  assert.deepEqual(push(b.at(121), insR(1)).events, [waitId])
+  assert.deepEqual(A.ack(b.at(122), me, [waitId]).acked, [waitId]) // 요청이 나간 뒤에는 닫힌다
+  // ② 상한 대기
+  const c = box(); c.fresh(0); take(c.at(0), 'w1')
+  const items = []
+  for (let i = 1; i <= 5; i++) { items.push(item('pa', i)); c.fresh(i + 0.5, { pa: items }); A.check(c.at(i + 0.5), me); assert.equal(drain(c.at(i + 0.5), me).length, 1) } // 낱건 4 + 묶음 1
+  items.push(item('pa', 10)); c.fresh(10.5, { pa: items }); const capId = A.check(c.at(10.5), me).newEvents[0]
+  assert.deepEqual(A.sendBegin(c.at(10.5), me).capped, [capId])
+  assert.deepEqual(A.ack(c.at(11), me, [capId]).open, [capId]); assert.equal(c.event(capId).ack, null)
+  const later = push(c.at(24 * 60 + 2), me) // 자리가 나면 그대로 나간다
+  assert.deepEqual([later.action, later.events], ['send', [capId]])
+})
+
+test('잠금 번호는 오르기만 한다(2차 sol·astra high) — 청소된 지난 번호를 늦게 다시 만든 획득자는 자기 파일을 치우고 물러난다', () => {
+  const b = box(); b.fresh(0); take(b.at(0), 'w1')
+  const ctx = b.at(1)
+  const doc = (seq) => ({ holder: 'late', token: 'a'.repeat(16), seq, acquiredAt: iso(T0), expiresAt: iso(T0 + 10 * MIN) })
+  writeFileSync(join(b.dir, 'alerts.lock.7'), JSON.stringify(doc(7))) // 다른 곳이 6·7 을 차례로 얻고 지난 번호(≤6)를 치운 뒤
+  assert.equal(A.claimLock(ctx, 'alerts.lock', 6, doc(6)), false) // 5 를 보고 6 을 만들러 온 늦은 획득자
+  assert.equal(existsSync(join(b.dir, 'alerts.lock.6')), false)
+  assert.equal(b.lock('alerts.lock').seq, 7)
+  assert.equal(A.claimLock(ctx, 'alerts.lock', 7, doc(7)), false) // 같은 번호는 한 곳만
+  assert.equal(A.claimLock(ctx, 'alerts.lock', 8, doc(8)), true)
+})
+
+test('쓰기 확정 직전 소유권 재확인(2차 sol·astra high) — 쥐고 있던 loop.lock 을 잃은(만료·회수) 옛 작업은 사건·기준·기록을 쓰지 못한다(실제 프로세스)', async () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); A.check(b.at(0), owner('w1', 1))
+  for (const id of ['pa', 'pb', 'pc']) writeFileSync(join(b.states[id], 'needs-human.json'), '{ 깨진') // 검사가 잠금을 잡고 첫 쓰기까지 약 0.3초 걸리게(다시 읽기 대기)
+  const seqs = () => readdirSync(b.dir).filter((n) => /^loop\.lock\.\d+$/.test(n)).map((n) => Number(n.slice(10)))
+  const base = Math.max(...seqs())
+  const keep = () => [existsSync(join(b.dir, 'events')), readFileSync(join(b.dir, 'baseline.json'), 'utf8'), readFileSync(join(b.dir, 'alerts.log'), 'utf8')]
+  const before = keep()
+  const child = new Promise((res) => { let out = ''; const p = spawn(process.execPath, [LIB, 'check', '--owner', 'w1', '--gen', '1', '--config', b.config], { env: b.env() }); p.stdout.on('data', (d) => { out += d }); p.on('close', (code) => res({ code, out: JSON.parse(out) })) })
+  for (let i = 0; i < 5000 && !(Math.max(...seqs()) > base); i++) await new Promise((r) => setTimeout(r, 2)) // 자식이 잠금(다음 번호)을 잡을 때까지
+  await new Promise((r) => setTimeout(r, 60))
+  const mine = Math.max(...seqs())
+  // 그 잠금이 만료돼 다른 곳이 회수한 것처럼 더 큰 번호의 살아 있는 잠금을 놓는다
+  writeFileSync(join(b.dir, `loop.lock.${mine + 1}`), JSON.stringify({ holder: 'loop', token: 'b'.repeat(16), seq: mine + 1, acquiredAt: iso(Date.now()), expiresAt: iso(Date.now() + 60000) }))
+  const r = await child
+  assert.equal(r.code, A.EXIT.LOCKED, JSON.stringify(r)); assert.match(r.out.why, /쓰기 직전 확인/)
+  assert.deepEqual(keep(), before) // 사건 폴더·기준·기록 그대로
+})
+
+test('실제 정지 푸시 집계(2차 sol·astra medium) — 확정된 실제 정지 푸시만: 보내는 중·경로 장애·해결·시험·미전송은 세지 않는다', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  const pushes = (m) => A.status(b.at(m)).statsToday.real.pushes
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
+  const s1 = A.sendBegin(b.at(1), me)
+  assert.equal(pushes(1), 0) // 보내는 중(푸시 도구를 부르기 전)은 아직 푸시가 아니다
+  A.sendFinish(b.at(1), me, s1.sendId, 'requested', { attempt: s1.attempt })
+  assert.equal(pushes(1), 1)
+  writeFileSync(join(b.states.pb, 'needs-human.json'), '{ 깨진'); A.check(b.at(2), me)
+  assert.match(push(b.at(2), me).text, /읽기 오류/) // 경로 장애
+  b.nh('pa', 3, []); A.check(b.at(3), me)
+  assert.match(push(b.at(3), me).text, /해결됨/) // 해결
+  A.testAlert(b.at(4), me)
+  assert.equal(push(b.at(4), me).mode, 'test') // 시험
+  b.nh('pc', 5, [item('pc', 4)]); A.check(b.at(5), me)
+  assert.equal(push(b.at(5), me, 'skipped-active').mode, 'single') // 실제 정지지만 휴대폰에 안 감
+  const st = A.status(b.at(6)).statsToday
+  assert.deepEqual([st.real.pushes, st.real.requested, st.real['skipped-active'], st.test.pushes], [1, 3, 1, 1])
+})
+
+test('시험 폴더 규칙은 한 곳(2차 sol·astra medium) — 임시 폴더 아래 시험 폴더 안의 .orchestrator 만 · orch-record·orch-scan 도 같은 함수(testRoot)를 쓴다', () => {
+  const root = mkdtempSync(join(tmpdir(), 'o4-root-')); roots.push(root)
+  assert.equal(A.testRoot(join(root, '.orchestrator')).toLowerCase().endsWith('.orchestrator'), true)
+  for (const bad of [join(root, '.orchestrator-x'), join(root, '.orchestratorX'), root, join(tmpdir(), '.orchestrator'), join(homedir(), '.orchestrator'), join(homedir(), 'orch-no-such-test', '.orchestrator'), '.orchestrator', '', null, undefined, 42]) assert.equal(A.testRoot(bad), null, String(bad))
+  for (const f of ['orch-record.mjs', 'orch-scan.mjs']) assert.match(readFileSync(join(HERE, f), 'utf8'), /import \{[^}]*\btestRoot\b[^}]*\} from '\.\/alert-lib\.mjs'/, f)
+  assert.equal(A.EXIT.LOCKED, 8) // loop.lock 시간 초과는 중복 기동(4)과 다른 코드
 })

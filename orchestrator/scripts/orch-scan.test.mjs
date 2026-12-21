@@ -10,8 +10,9 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import {
   scan, readGuard, git, classifyGapSubject, readRetro, validObservation, readNeedsHumanLocal, parseMainMerge, isUnknown, localDay,
-  checkPair, repoOf, setReadRoots, GIT_ENV, readLiveness, readAlertPath,
+  checkPair, repoOf, setReadRoots, GIT_ENV, readLiveness, readAlertPath, readPlannerObs, scanProject,
 } from './orch-scan.mjs'
+import * as SC from './orch-scan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = readFileSync(join(HERE, 'orch-scan.mjs'), 'utf8')
@@ -21,6 +22,7 @@ const stamp = (ms) => { const d = new Date(ms); const p = (n) => String(n).padSt
 const H = 3600000
 const ROOT = mkdtempSync(join(tmpdir(), 'orch-scan-test-'))
 process.on('exit', () => { try { rmSync(ROOT, { recursive: true, force: true }) } catch { /* 임시 폴더 */ } })
+const ORCH = join(ROOT, 'box', '.orchestrator') // 시험용 총괄 폴더(ORCH_TEST_DIR 규칙 — 임시 폴더 아래 시험 폴더 안의 .orchestrator)
 
 const SPRINT = (doneCount) => [
   'development_status:',
@@ -91,6 +93,7 @@ function makeProject(kind) {
   writeFileSync(join(state, 'epic-retro.json'), JSON.stringify({ 1: { attempts: 0 } }))
   writeFileSync(join(state, 'gap-apply.log'), commits.map((c, i) => `${stamp(NOW - (3 - i) * 24 * H)} [gap-apply] 커밋 ${c} (이전 0000000)`).join('\n') + '\n')
   writeFileSync(join(state, 'claude-oauth-token.txt'), 'SECRET-SHOULD-NOT-BE-READ')
+  writeFileSync(join(state, 'main-merge.log'), `2026-12-18 19:54 ✅ main 올림 aaaaaaa → ${commits.at(-1)}\n`) // 성공 줄의 커밋 번호 = 짧은 9자
   return { dir, clone, state, kind }
 }
 
@@ -98,7 +101,7 @@ const KINDS = ['normal', 'lock-dead', 'watchdog-stopped', 'needs-human', 'planne
 const PROJECTS = Object.fromEntries(KINDS.map((k) => [k, makeProject(k)]))
 const CONFIG = join(ROOT, 'projects.json')
 writeFileSync(CONFIG, JSON.stringify({
-  schema: 'orch-projects/1', orchestratorDir: join(ROOT, 'orch'),
+  schema: 'orch-projects/1', orchestratorDir: join(ROOT, 'orch'), // 수집기는 이 칸을 읽지 않는다(총괄 폴더 = 고정 · 시험은 testDir)
   projects: KINDS.map((k) => ({ id: k, name: k, clone: PROJECTS[k].clone, state: PROJECTS[k].state, configProject: 'fake', remote: 'test/fake', gapLogs: ['gap-apply.log'], release: { mode: 'main-merge', mainMergeLog: join(PROJECTS[k].state, 'main-merge.log') } })),
 }))
 
@@ -111,7 +114,7 @@ function fingerprint(dir) {
 }
 
 const before = fingerprint(ROOT)
-const { res, code } = await scan({ configPath: CONFIG, nowMs: NOW, days: 7, network: false, devstatus: false })
+const { res, code } = await scan({ configPath: CONFIG, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: ORCH })
 const byId = Object.fromEntries(res.projects.map((p) => [p.id, p]))
 
 test('① 정상 — 감시자 판정·편성 관측·needs-human·대기열·회고·날짜별 done', () => {
@@ -136,6 +139,7 @@ test('① 정상 — 감시자 판정·편성 관측·needs-human·대기열·�
 test('② lock 죽음 — pid 사망 + 심박 30분 초과', () => {
   const l = byId['lock-dead'].liveness.lock
   assert.equal(l.pidAlive, false); assert.equal(l.dead, true); assert.ok(l.hbAgeMin > 30)
+  assert.equal(l.hbAt, iso(NOW - 2 * H), '원본 심박 시각을 함께 낸다(보고 창이 보고 시각으로 다시 잰다 · 2차 sol·astra high)')
   assert.equal(byId['lock-dead'].watchdog.verdict, 'ok', '감시자 판정은 감시자 일지 그대로 — 참고 사실과 섞지 않는다')
 })
 
@@ -196,20 +200,20 @@ test('쓰기 0 — 실행 전후 가짜 폴더(.git 포함) 지문 동일 · 결
   assert.equal(fingerprint(ROOT), before)
   // dev-status 까지 켠 실행도 색인(.git/index) 등 아무것도 안 바꾼다(GIT_OPTIONAL_LOCKS=0)
   const b2 = fingerprint(ROOT)
-  const { res: r2 } = await scan({ configPath: CONFIG, only: 'normal', nowMs: NOW, network: false, devstatus: true })
+  const { res: r2 } = await scan({ configPath: CONFIG, only: 'normal', nowMs: NOW, network: false, devstatus: true, testDir: ORCH })
   assert.ok(!isUnknown(r2.projects[0].devStatus), `dev-status 가 실제로 돌아야 증명됨: ${r2.projects[0].devStatus?.why}`)
   assert.equal(fingerprint(ROOT), b2)
 })
 
 test('명령줄 — AUTO_* 를 미리 넣은 새 프로세스에서도 결과 같음 · 표준 출력은 JSON 한 줄', () => {
-  const env = { ...process.env, AUTO_BATCH_STATE_DIR: join(ROOT, 'nowhere'), AUTO_RUNNER_DIR: join(ROOT, 'nowhere'), GIT_DIR: join(ROOT, 'nowhere') }
+  const env = { ...process.env, AUTO_BATCH_STATE_DIR: join(ROOT, 'nowhere'), AUTO_RUNNER_DIR: join(ROOT, 'nowhere'), GIT_DIR: join(ROOT, 'nowhere'), ORCH_TEST_DIR: ORCH }
   const out = execFileSync(process.execPath, [join(HERE, 'orch-scan.mjs'), '--config', CONFIG, '--project', 'normal', '--no-network', '--no-devstatus'], { env, encoding: 'utf8', windowsHide: true })
   const lines = out.split('\n').filter(Boolean)
   assert.equal(lines.length, 1)
   const j = JSON.parse(lines[0])
   assert.equal(j.projects[0].pairOk, true); assert.equal(j.projects[0].watchdog.verdict, 'ok'); assert.equal(j.writes, 0)
   let code = 0; let bad = ''
-  try { execFileSync(process.execPath, [join(HERE, 'orch-scan.mjs'), '--config', CONFIG, '--days', '0'], { encoding: 'utf8', windowsHide: true }) } catch (e) { code = e.status; bad = e.stdout }
+  try { execFileSync(process.execPath, [join(HERE, 'orch-scan.mjs'), '--config', CONFIG, '--days', '0'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, ORCH_TEST_DIR: ORCH } }) } catch (e) { code = e.status; bad = e.stdout }
   assert.equal(code, 2); assert.match(JSON.parse(bad).configError, /days/)
 })
 
@@ -249,14 +253,15 @@ test('비밀 파일 — 이름 규칙에 걸리면 읽기 거부 · 결과에 �
 test('환경변수 무시 — AUTO_* 를 바꿔도 결과 같음', async () => {
   process.env.AUTO_BATCH_STATE_DIR = join(ROOT, 'nowhere'); process.env.AUTO_RUNNER_DIR = join(ROOT, 'nowhere')
   try {
-    const { res: r2 } = await scan({ configPath: CONFIG, only: 'normal', nowMs: NOW, network: false, devstatus: false })
+    const { res: r2 } = await scan({ configPath: CONFIG, only: 'normal', nowMs: NOW, network: false, devstatus: false, testDir: ORCH })
     assert.equal(r2.projects[0].watchdog.verdict, 'ok'); assert.equal(r2.projects[0].pairOk, true)
   } finally { delete process.env.AUTO_BATCH_STATE_DIR; delete process.env.AUTO_RUNNER_DIR }
 })
 
 test('설정 파일이 잘못되면 종료 코드 2 + JSON', async () => {
-  const { res: r, code: c } = await scan({ configPath: join(ROOT, 'no-such.json'), network: false, devstatus: false })
+  const { res: r, code: c } = await scan({ configPath: join(ROOT, 'no-such.json'), network: false, devstatus: false, testDir: ORCH })
   assert.equal(c, 2); assert.match(r.configError, /projects.json/)
+  assert.deepEqual(r.alertPath, { degraded: ['config'] }, '같은 설정을 읽는 경보 길도 멈춘다 — 보고가 맨 위에 올릴 낱말(2차 sol·astra high)')
 })
 
 test('계산 규칙 — 틈 적용 분류 · 회고 상한 · 관측 유효성 · main-merge 일지 · needs-human 짝', () => {
@@ -273,7 +278,7 @@ test('계산 규칙 — 틈 적용 분류 · 회고 상한 · 관측 유효성 �
   assert.deepEqual(off.due, [1]); assert.deepEqual(off.runnable, [], '회고 꺼짐 = 실행 가능 0')
   assert.ok(isUnknown(readRetro('development_status:\n', null, {}, '2026-12-20')), '스토리 줄 0 = 모름')
   assert.ok(isUnknown(readRetro(SPRINT(3), [1], {}, '2026-12-20')), '장부 구조 이상 = 모름')
-  const good = { at: iso(NOW), rehearsal: false, validation: 'ok', keylessErrors: 0, batches: 0, picked: 0, excluded: [] }
+  const good = { at: iso(NOW), runId: 'r-good', rehearsal: false, validation: 'ok', keylessErrors: 0, batches: 0, picked: 0, excluded: [{ key: '1-1-a', why: 'x' }, { key: '1-2-a', cls: 3 }, { key: '1-3-a', cls: 'scope' }] }
   assert.deepEqual(validObservation(good), { ok: true })
   assert.equal(validObservation({ ...good, batches: null }).ok, false, 'batches null = 대기열 못 읽음 → 유효 아님')
   assert.equal(validObservation({ at: iso(NOW), rehearsal: false, validation: 'missing', keylessErrors: null }).ok, false)
@@ -281,12 +286,17 @@ test('계산 규칙 — 틈 적용 분류 · 회고 상한 · 관측 유효성 �
   // 손상(판독 불가)과 N7 로 빼는 줄을 가른다 — excluded·picked 가 빠진 줄을 「제외 0건」으로 읽지 않는다(sol·astra high)
   const dmg = (o) => validObservation(o).damaged === true
   for (const bad of [{ ...good, excluded: undefined }, { ...good, excluded: null }, { ...good, excluded: 'x' }, { ...good, excluded: {} }, { ...good, excluded: [null] }, { ...good, excluded: [[]] }, { ...good, picked: undefined }, { ...good, picked: '0' }, { ...good, picked: -1 }, { ...good, picked: 1.5 },
-    { ...good, at: 'x' }, { ...good, batches: null }, { ...good, keylessErrors: null }, { ...good, rehearsal: 'false' }, { ...good, rehearsal: undefined }, { ...good, validation: undefined }, { ...good, validation: true }, null, 7, 'x', []]) assert.equal(dmg(bad), true, JSON.stringify(bad))
-  for (const skip of [{ ...good, rehearsal: true }, { rehearsal: true }, { ...good, validation: 'fail' }, { ...good, validation: 'missing', keylessErrors: null, batches: null }, { ...good, keylessErrors: 3 }]) { assert.equal(validObservation(skip).ok, false); assert.equal(dmg(skip), false, JSON.stringify(skip)) }
+    { ...good, at: 'x' }, { ...good, batches: null }, { ...good, keylessErrors: null }, { ...good, rehearsal: 'false' }, { ...good, rehearsal: undefined }, { ...good, validation: undefined }, { ...good, validation: true }, null, 7, 'x', [],
+    // 2차 sol·astra high: 모르는 validation 값 · runId 없음 · cls 자료형 이상 · 칸이 빠진 리허설 줄은 「건너뜀」이 아니라 손상
+    { ...good, validation: 'weird' }, { ...good, validation: 'OK' }, { ...good, validation: '' }, { ...good, runId: undefined }, { ...good, runId: '' }, { ...good, runId: ' ' }, { ...good, runId: 7 }, { ...good, keylessErrors: -1 }, { ...good, keylessErrors: 0.5 },
+    { ...good, excluded: [{ key: 'a', cls: null }] }, { ...good, excluded: [{ key: 'a', cls: true }] }, { ...good, excluded: [{ key: 'a', cls: {} }] }, { ...good, excluded: [{ key: 'a', cls: [3] }] }, { ...good, excluded: [{ key: 'a', cls: '' }] }, { ...good, excluded: [{ key: 'a', cls: NaN }] },
+    { rehearsal: true }, { ...good, rehearsal: true, runId: undefined }, { ...good, rehearsal: true, validation: 'weird' }]) assert.equal(dmg(bad), true, JSON.stringify(bad))
+  for (const skip of [{ ...good, rehearsal: true }, { ...good, validation: 'fail' }, { ...good, validation: 'missing', keylessErrors: null, batches: null }, { ...good, keylessErrors: 3 }]) { assert.equal(validObservation(skip).ok, false); assert.equal(dmg(skip), false, JSON.stringify(skip)) }
   const mm = parseMainMerge('2026-12-18 19:54 ✅ main 올림 a → b\n2026-12-19 ❌ 검사 실패\n2026-12-20 ❌ fetch 실패')
   assert.equal(mm.failsSinceSuccess, 2); assert.match(mm.lastSuccess, /✅/)
   const nhPath = join(PROJECTS['needs-human'].state, 'needs-human.json')
   assert.equal(readNeedsHumanLocal(nhPath, { now: NOW, project: 'other' }).status, 'read-error', '다른 프로젝트 항목 = 짝 어긋남')
+  assert.equal(readNeedsHumanLocal(nhPath, { now: NOW, project: 'fake' }).status, 'active')
 })
 
 test('lock 「없음」과 「조회 오류」 구분(sol high) — 조회에 실패한 lock 을 없는 것으로 치지 않음', () => {
@@ -296,14 +306,106 @@ test('lock 「없음」과 「조회 오류」 구분(sol high) — 조회에 �
   assert.equal(readLiveness(PROJECTS.normal.state, NOW).lock.present, true)
 })
 
-test('경보 경로 마지막 수신(astra high) — 상태 칸이 정확히 received 인 줄만 · 글 속 낱말은 안 셈', () => {
+test('경보 경로 마지막 수신(2차 sol·astra high) — O4 와 같은 판독기: 실제 경보의 확정 발송 → 수신 확인만 · 기록 끝부분만 보지 않음 · 깨진 줄 = 모름(기록 손상)', () => {
   const dir = join(ROOT, 'alerts'); mkdirSync(dir, { recursive: true })
   const line = (o) => JSON.stringify(o)
   const write = (lines) => writeFileSync(join(dir, 'alerts.log'), lines.join('\n') + '\n')
-  write([line({ at: iso(NOW - 5 * H), type: 'send', sendId: 'a', status: 'requested' }), line({ at: iso(NOW - 4 * H), type: 'send', sendId: 'a', status: 'unknown', note: 'not received yet' }),
-    `${iso(NOW - 3 * H)} received id=x`, line({ at: iso(NOW - 2 * H), type: 'event', status: 'undeliverable', evidence: 'received' }), line({ at: iso(NOW - H), status: 'RECEIVED' }), line({ at: iso(NOW - H), status: ['received'] }), line('received')])
-  assert.ok(isUnknown(readAlertPath(dir, [], NOW).lastReceived), '수신 확인이 한 건도 없으면 모름')
-  write([line({ at: iso(NOW - 9 * H), confirmedAt: iso(NOW - 8 * H), type: 'send', sendId: 'b', status: 'received' }), line({ at: iso(NOW - 30 * H), type: 'send', sendId: 'c', status: 'received' }), line({ at: iso(NOW - H), type: 'send', sendId: 'd', status: 'requested', note: 'received' })])
-  const r = readAlertPath(dir, [], NOW).lastReceived
-  assert.equal(r.at, iso(NOW - 9 * H), '가장 늦게 보낸 수신 확인 — 뒤에 적힌 옛 수신 줄·미확인 줄에 끌려가지 않음'); assert.equal(r.ageMin, 540)
+  const send = (agoH, sendId, status, extra = {}) => line({ at: iso(NOW - agoH * H), type: 'send', sendId, status, events: ['e1'], keys: ['k1'], ...extra })
+  const filler = Array.from({ length: 4500 }, (_, i) => line({ at: iso(NOW - 7 * H), type: 'event', id: `fake:runner-stopped:${i}`, kind: 'new' })) // 약 300KB — 옛 판은 끝 256KB 만 봤다
+  const good = [
+    send(30, 'c', 'requested'), send(29, 'c', 'received'), // 옛 실제 경보 수신
+    send(9, 'b', 'requested'), send(8, 'b', 'received'), // 가장 늦게 보낸 실제 경보 수신 = 9시간 전에 보낸 것
+    ...filler,
+    send(5, 'a', 'requested'), send(4, 'a', 'unknown', { note: 'not received yet' }), // 수신 확인 없음
+    send(2, 't', 'requested', { test: true }), send(1, 't', 'received', { test: true }), // 시험 경보 수신 — 실제 경보 수신으로 치지 않는다
+    send(0.5, 'd', 'requested', { pending: true, note: 'received' }), // 보내는 중
+  ]
+  write(good)
+  const ok = readAlertPath(dir, [], NOW)
+  assert.equal(ok.lastReceived.at, iso(NOW - 9 * H), '실제 경보 중 가장 늦게 보낸 수신 — 시험 수신·미확인 줄·기록 앞쪽이라는 위치에 끌려가지 않음'); assert.equal(ok.lastReceived.ageMin, 540)
+  assert.equal(ok.lastTestReceived.at, iso(NOW - 2 * H), '시험 경보 수신은 따로 낸다')
+  assert.deepEqual(ok.log, { state: 'ok', corrupt: 0 }); assert.deepEqual(ok.degraded, [])
+  write([send(5, 'a', 'requested'), send(4, 'a', 'unknown'), send(2, 't', 'requested', { test: true }), send(1, 't', 'received', { test: true })])
+  const none = readAlertPath(dir, [], NOW)
+  assert.ok(isUnknown(none.lastReceived), '실제 경보 수신 확인이 한 건도 없으면 모름(시험 수신만 있어도)'); assert.equal(none.lastTestReceived.at, iso(NOW - 2 * H))
+  // 깨진 줄이 1줄이라도 있으면: 마지막 수신 = 모름(기록 손상) + 저하 낱말(경보 길은 발송을 보류한다)
+  for (const [name, bad] of Object.entries({
+    'JSON 아님': `${iso(NOW - 3 * H)} received id=x`, '찢긴 줄': '{"at":"2026-12-21T00:00:00.000Z","type":"send","sen', '모르는 종류': line({ at: iso(NOW - H), status: 'RECEIVED' }), '글 한 낱말': line('received'),
+    '발송 연결 칸 없음': line({ at: iso(NOW - H), type: 'send', sendId: 'z', status: 'requested' }), '확정 발송 없이 온 수신': send(1, 'y', 'received'),
+  })) {
+    write([...good, bad])
+    const r = readAlertPath(dir, [], NOW)
+    assert.ok(isUnknown(r.lastReceived), name); assert.match(r.lastReceived.why, /기록 손상/, name); assert.equal(r.lastTestReceived, undefined, name)
+    assert.deepEqual(r.degraded, ['log-damaged'], name); assert.deepEqual(r.log, { state: 'damaged', corrupt: 1 }, name)
+  }
+  // 크기 상한(8MB) 초과 = 끝부분만 읽어 판정하지 않고 모름
+  writeFileSync(join(dir, 'alerts.log'), `${send(9, 'b', 'requested')}\n${send(8, 'b', 'received')}\n${' '.repeat(8 * 1024 * 1024)}\n`)
+  const big = readAlertPath(dir, [], NOW)
+  assert.ok(isUnknown(big.lastReceived)); assert.deepEqual(big.degraded, ['log-too-big'])
+  // 설정(projects.json) 오류 = 경보 길이 쓰기·발송을 멈추는 사유 — 저하 낱말로 낸다(보고가 맨 위에 올린다)
+  write(good)
+  const badCfg = join(dir, 'bad-projects.json'); writeFileSync(badCfg, JSON.stringify({ projects: [{ id: 'a', clone: 'relative/clone', state: PROJECTS.normal.state }] }))
+  assert.deepEqual(readAlertPath(dir, [], NOW, badCfg).degraded, ['config'], '러너 경로가 절대 경로가 아님')
+  assert.deepEqual(readAlertPath(dir, [], NOW, join(dir, 'no-such.json')).degraded, ['config'])
+  assert.deepEqual(readAlertPath(dir, [], NOW, CONFIG).degraded, [])
+  assert.deepEqual(res.alertPath.degraded, [], '정상 수집 결과에도 칸이 있다'); assert.deepEqual(res.alertPath.log, { state: 'absent', corrupt: 0 })
+})
+
+test('편성 기록의 같은 runId(2차 sol high) — 내용이 같으면 무해 · 내용이 다르면 손상(판정 보류) · 조용히 건너뛰지 않음', () => {
+  const state = join(ROOT, 'dup-runid'); mkdirSync(state, { recursive: true })
+  const obs = (agoMin, runId, picked) => JSON.stringify({ at: iso(NOW - agoMin * 60000), runId, rehearsal: false, validation: 'ok', validationErrors: 0, keylessErrors: 0, batches: 0, picked, excluded: [{ key: '1-3-a', cls: 3 }] })
+  const run = (lines) => { writeFileSync(join(state, 'human-gates.log.jsonl'), lines.join('\n') + '\n'); return readPlannerObs(state, NOW, 7) }
+  const same = run([obs(90, 'r1', 0), obs(60, 'r2', 0), obs(60, 'r2', 0)])
+  assert.equal(same.validCount, 2); assert.equal(same.invalid['같은 runId 중복'], 1); assert.deepEqual(same.damaged, { total: 0, sinceRecent2: 0, since3Days: 0 })
+  const diff = run([obs(90, 'r1', 0), obs(60, 'r2', 0), obs(30, 'r2', 5)]) // 같은 편성 번호인데 「0건」과 「5건」 — 옛 판은 뒤 줄을 버리고 「편성 0 연속」으로 판정했다
+  assert.equal(diff.validCount, 2); assert.equal(diff.invalid['같은 runId 인데 내용이 다름'], 1)
+  assert.deepEqual(diff.damaged, { total: 1, sinceRecent2: 1, since3Days: 1 }, '판정 구간의 손상으로 센다 — 보고가 바닥·완료 단계를 보류한다')
+  const skipDup = run([obs(90, 'r1', 0), obs(60, 'r2', 0), JSON.stringify({ ...JSON.parse(obs(30, 'r2', 5)), rehearsal: true })]) // 리허설 줄이 유효 줄의 runId 를 다시 씀 = 역시 충돌
+  assert.equal(skipDup.damaged.sinceRecent2, 1)
+})
+
+test('needs-human 검사기 일치(2차 astra high) — O4 와 같은 검사기: 생산자·버전·항목 형식이 틀리면 「빈 항목 = 정상」이 아니라 읽기 오류', () => {
+  const dir = join(ROOT, 'nh-lib'); mkdirSync(dir, { recursive: true })
+  const p = join(dir, 'needs-human.json')
+  const head = { schema: 'needs-human/1', producer: 'watchdog', version: '1', writtenAt: iso(NOW - 10 * 60000), items: [] }
+  const read = (doc) => { writeFileSync(p, JSON.stringify(doc)); return readNeedsHumanLocal(p, { now: NOW, project: 'fake' }) }
+  assert.equal(read(head).status, 'empty'); assert.equal(read(head).stale, false); assert.equal(read(head).writtenAt, head.writtenAt)
+  const { producer, ...noProducer } = head; const { version, ...noVersion } = head
+  for (const [name, doc] of Object.entries({ '생산자 없음': noProducer, '다른 생산자': { ...head, producer: 'someone' }, '버전 없음': noVersion, '로컬 시각': { ...head, writtenAt: '2026-12-21 08:00:00' },
+    '항목 칸 빠짐': { ...head, items: [{ id: 'fake:x:y', project: 'fake' }] }, '모르는 심각도': { ...head, items: [{ id: `fake:runner-stopped:${iso(NOW - H)}`, project: 'fake', at: iso(NOW), kind: 'runner-stopped', since: iso(NOW - H), severity: 'urgent', evidence: 'e', ask: 'a' }] } })) {
+    const r = read(doc)
+    assert.equal(r.status, 'read-error', name); assert.ok(r.errors.length >= 1, name)
+  }
+  assert.match(SRC, /import \{ readNeedsHuman \} from '\.\/needs-human-lib\.mjs'/)
+})
+
+test('커밋 번호는 전체 40자로 대조(2차 astra high) — 앞부분이 같은 다른 커밋을 「같다」고 하지 않음 · 못 풀면 모름', async () => {
+  const clone = PROJECTS.normal.clone
+  const full = gitT(clone, ['rev-parse', 'HEAD']).trim(); const short9 = full.slice(0, 9)
+  const twin = short9 + (full[9] === 'f' ? '0' : 'f').repeat(31) // 앞 9자만 같은 다른 번호
+  assert.equal(SC.fullSha(clone, short9), full); assert.equal(SC.fullSha(clone, full), full)
+  for (const bad of ['0000000', 'HEAD', '', null, 'zzzzzzz', short9.slice(0, 6)]) assert.equal(SC.fullSha(clone, bad), null, String(bad))
+  assert.equal(SC.matchReleaseRecord(clone, full, short9).match, true)
+  assert.notEqual(SC.matchReleaseRecord(clone, twin, short9).match, true, '옛 판: 원격 main 이 짧은 번호로 시작하기만 하면 일치')
+  assert.ok(isUnknown(SC.matchReleaseRecord(clone, full, '0000000')), '성공 줄의 번호를 못 풀면 모름')
+  const p = JSON.parse(readFileSync(CONFIG, 'utf8')).projects.find((x) => x.id === 'normal')
+  const rel = async (remote) => (await scanProject(p, { nowMs: NOW, days: 7, remote })).release
+  const same = await rel(full)
+  assert.equal(same.remoteMain, full, '원격 main 은 전체 번호 그대로 낸다(보고가 전체로 대조)'); assert.equal(same.lastSuccessMatchesRemote, true)
+  assert.equal((await rel(twin)).lastSuccessMatchesRemote, false, '앞부분만 같은 원격 main = 불일치')
+})
+
+test('시험 폴더 규칙 통일(2차 sol·astra medium) — 수집기도 ORCH_TEST_DIR(testRoot)로만 총괄 폴더를 바꾼다 · 설정의 orchestratorDir 칸은 안 읽음', async () => {
+  const d2 = join(ROOT, 'box2', '.orchestrator'); mkdirSync(d2, { recursive: true })
+  writeFileSync(join(d2, 'loop.json'), JSON.stringify({ owner: 's', gen: 7, hb: iso(NOW - 60000) }))
+  const opts = { configPath: CONFIG, only: 'missing', nowMs: NOW, network: false, devstatus: false }
+  const { res: r } = await scan({ ...opts, testDir: d2 })
+  assert.equal(r.alertPath.loop.gen, 7); assert.equal(r.alertPath.loop.hbAt, iso(NOW - 60000), '루프 심박의 원본 시각')
+  for (const bad of [join(ROOT, 'box2'), join(ROOT, 'box2', '.orchestrator-x'), join(tmpdir(), '.orchestrator'), '.orchestrator']) {
+    const { res: x, code: c } = await scan({ ...opts, testDir: bad })
+    assert.equal(c, 2, bad); assert.match(x.configError, /ORCH_TEST_DIR/); assert.deepEqual(x.projects, [])
+  }
+  const out = execFileSync(process.execPath, [join(HERE, 'orch-scan.mjs'), '--config', CONFIG, '--project', 'missing', '--no-network', '--no-devstatus'], { env: { ...process.env, ORCH_TEST_DIR: d2 }, encoding: 'utf8', windowsHide: true })
+  assert.equal(JSON.parse(out).alertPath.loop.gen, 7)
+  assert.match(SRC, /import \{[^}]*\btestRoot\b[^}]*\} from '\.\/alert-lib\.mjs'/); assert.doesNotMatch(SRC, /cfg\.orchestratorDir/)
 })

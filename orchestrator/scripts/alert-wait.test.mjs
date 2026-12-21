@@ -28,7 +28,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 function box() {
   const root = mkdtempSync(join(tmpdir(), 'o4w-'))
   roots.push(root)
-  const b = { root, dir: join(root, '.orchestrator-w'), config: join(root, 'projects.json'), state: join(root, 'st-pa') }
+  const b = { root, dir: join(root, '.orchestrator'), config: join(root, 'projects.json'), state: join(root, 'st-pa') }
   mkdirSync(b.state); mkdirSync(join(root, 'cl-pa'))
   writeFileSync(b.config, JSON.stringify({ schema: 'orch-projects/1', projects: [{ id: 'pa', name: 'Alpha', clone: join(root, 'cl-pa'), state: b.state, configProject: 'cfg-pa' }] }))
   b.nh = (items = []) => writeFileSync(join(b.state, 'needs-human.json'), JSON.stringify({ schema: 'needs-human/1', producer: 'watchdog', version: 't', writtenAt: iso(Date.now()), items }))
@@ -115,4 +115,14 @@ test('실제 루프 — 주 1회 모드에서 세대 수명(인계 뒤 26시간)
   const r = await start(b, 'mon', 1).done
   assert.equal(r.code, 0, r.out); assert.match(r.out, /^ALERT-WAIT-EXPIRED gen=1 mode=weekly final=1/)
   assert.equal(existsSync(join(b.dir, 'loop.run')), false)
+})
+
+test('잠금 시간 초과 ≠ 중복 기동(2차 sol·astra medium) — 다른 쓰기가 loop.lock 을 쥐고 있어 못 켠 루프는 LOCKED(종료 코드 8)로 끝난다 · 「이미 돎」(4)으로 읽히지 않는다', { skip, timeout: 60000 }, async () => {
+  const b = box()
+  b.take('w1')
+  const seq = Math.max(...readdirSync(b.dir).filter((n) => /^loop\.lock\.\d+$/.test(n)).map((n) => Number(n.slice(10)))) + 1
+  writeFileSync(join(b.dir, `loop.lock.${seq}`), JSON.stringify({ holder: 'loop', token: 'c'.repeat(16), seq, acquiredAt: iso(Date.now()), expiresAt: iso(Date.now() + 60000) })) // 다른 쓰기가 잠금을 쥔 채 멈춰 있다(도는 루프는 없다)
+  const r = await start(b, 'w1', 1).done
+  assert.equal(r.code, 8, r.out); assert.match(r.out, /^ALERT-WAIT-LOCKED gen=1/)
+  assert.equal(existsSync(join(b.dir, 'loop.run')), false) // 루프는 켜지지 않았다 → 창은 잠시 뒤 다시 켠다
 })

@@ -29,6 +29,11 @@ export const MAX_TURNS = 3
 export const LOOP_STALE_MIN = 5 // 루프 심박은 1분마다(PLAN 4절) — 5분 넘게 없으면 저하 구간(보험 경로만)
 export const MERGE_FAIL_TURN = 3 // main 반영 연속 실패가 이 횟수 이상이면 👤 차례에 올린다
 export const SCAN_FRESH_MIN = 30 // 수집 결과가 이보다 오래됐으면 「바닥」·완료 단계 같은 긍정 판정을 보류한다(보고 시각 기준으로 다시 본다)
+// 유효기간(orch-scan 과 같은 값 — 시험이 대조한다 · 이 파일은 자식 프로세스를 쓰는 orch-scan 을 불러오지 않는다)
+export const OBS_STALE_MS = 24 * 3600000 // 편성 관측
+export const WATCHDOG_STALE_MIN = 90 // 감시자 판정·진단(예약 상태 포함)
+export const NEEDS_HUMAN_STALE_MIN = 90
+export const LOCK_DEAD_HB_MIN = 30
 export const METRICS_SCHEMA = 'orch-metrics/1'
 const MAX_READ = 2 * 1024 * 1024
 
@@ -50,6 +55,7 @@ const DOW = ['일', '월', '화', '수', '목', '금', '토']
 const dowOf = (day) => new Date(utc(day)).getUTCDay()
 const md = (day) => day.slice(5)
 const isoMs = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
+const localMs = (v) => { const t = typeof v === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v) ? new Date(v.replace(' ', 'T')).getTime() : NaN; return Number.isFinite(t) ? t : null } // 감시자 일지 시각 = 이 PC 지역 시각
 const dur = (min) => (!num(min) ? '모름' : min < 90 ? `${Math.max(0, Math.round(min))}분` : min < 48 * 60 ? `${Math.round(min / 60)}시간` : `${Math.round(min / 1440)}일`)
 
 // ── 읽은 글 다루기(불변식 7) ───────────────────────────────────────────────────
@@ -227,9 +233,9 @@ export function entryConditions(p) {
   else if (rel?.mode === 'ops-line') c.c4 = tri(U('개발선 origin 대조 재료 없음'), '개발선 origin 대조는 러너 창 확인')
   else {
     // ahead/behind 는 로컬 origin/main 기준이라, 그 origin/main 이 방금 조회한 원격 main(ls-remote)과 같을 때만 믿는다 — 못 읽었으면 「모름」
-    const sha = (v) => (typeof v === 'string' && /^[0-9a-f]{7,40}$/.test(v) ? v : null)
+    const sha = (v) => (typeof v === 'string' && /^[0-9a-f]{40}$/.test(v) ? v : null) // 전체 40자만 — 짧은 번호는 대조 재료가 아니다(앞부분만 같은 다른 커밋을 같다고 하지 않게)
     const rm = sha(rel?.remoteMain); const om = sha(git.originMain)
-    c.c4 = tri(all3([zero(git.dirty), zero(git.ahead), zero(git.behind), rm && om ? rm.startsWith(om) || om.startsWith(rm) : U('')]), 'origin/main 과 같음 · origin/main = 최신 원격 main')
+    c.c4 = tri(all3([zero(git.dirty), zero(git.ahead), zero(git.behind), rm && om ? rm === om : U('')]), 'origin/main 과 같음 · origin/main = 최신 원격 main')
   }
   const keys = Object.keys(ENTRY_NAME)
   return { ...c, met: keys.filter((k) => c[k].ok === true).length, unmet: keys.filter((k) => c[k].ok === false).map((k) => ENTRY_NAME[k]), unknown: keys.filter((k) => isUnknown(c[k].ok)).map((k) => ENTRY_NAME[k]) }
@@ -294,6 +300,42 @@ export function completionStage(p) {
   const evidence = releaseEvidence(p)
   return out(evidence === true ? 'handover-ready' : 'entry-ok', { entry, evidence })
 }
+
+// ── 보고 시각 기준 재판정 · 경보 길 저하 ───────────────────────────────────────
+/**
+ * 수집 결과 속 「유효기간이 있는 판정」을 **보고(기록) 시각**으로 다시 낸다 — 원본 시각 칸으로 잰다(2차 sol·astra high):
+ *   편성 관측 24시간(planner.last.at) · 감시자 판정 90분(watchdog.verdictAt — 예약 상태 진단도 그 판정에 딸려 온다)
+ *   · needs-human 90분(writtenAt) · lock 심박(hbAt). 수집 뒤 시간이 흘러 낡아진 것을 수집 때 판정 그대로 쓰지 않는다.
+ * 원본 시각 칸이 없으면 「새것」으로 치지 않는다(모름). lock 이 있는지·pid 가 살았는지 같은 그때의 사실은 다시 잴 수 없다 — 수집 최신성(SCAN_FRESH_MIN)이 막는다.
+ */
+export function reageProject(p, nowMs) {
+  if (!obj(p) || p.pairOk !== true) return p
+  const out = { ...p }
+  const age = (ms) => Math.round(((nowMs - ms) / 60000) * 10) / 10
+  const pl = p.planner
+  if (obj(pl) && !isUnknown(pl) && obj(pl.last)) {
+    const at = isoMs(pl.last.at)
+    out.planner = { ...pl, last: { ...pl.last, ...(at === null ? { stale24h: U('관측 시각 모름') } : { ageMin: age(at), stale24h: nowMs - at > OBS_STALE_MS }) } }
+  }
+  const wd = p.watchdog
+  if (obj(wd) && !isUnknown(wd) && wd.status === 'reporting') {
+    const at = localMs(wd.verdictAt)
+    out.watchdog = at === null ? { ...wd, status: 'no-verdict' } : { ...wd, verdictAgeMin: age(at), status: age(at) > WATCHDOG_STALE_MIN ? 'watchdog-stopped' : 'reporting' }
+  }
+  const nh = p.needsHuman
+  if (obj(nh) && !isUnknown(nh) && ['active', 'empty', 'resolved'].includes(nh.status)) {
+    const at = isoMs(nh.writtenAt)
+    out.needsHuman = at === null ? { ...nh, stale: U('기록 시각 모름') } : { ...nh, ageMin: age(at), stale: age(at) > NEEDS_HUMAN_STALE_MIN }
+  }
+  const lock = p.liveness?.lock; const hb = obj(lock) && !isUnknown(lock) && lock.present === true ? isoMs(lock.hbAt) : null
+  if (hb !== null) out.liveness = { ...p.liveness, lock: { ...lock, hbAgeMin: age(hb), dead: lock.pidAlive === false && age(hb) > LOCK_DEAD_HB_MIN } }
+  return out
+}
+
+/** 경보 길이 **휴대폰 발송을 멈추는 사유** — orch-scan alertPath.degraded 의 정해진 낱말만 본다(글로 판정하지 않는다). */
+const STOP_TEXT = { config: '설정 오류', 'log-damaged': '발송 기록 손상', 'log-too-big': '발송 기록이 너무 큼', 'log-unreadable': '발송 기록 못 읽음' }
+export const alertStopCodes = (scan) => (obj(scan) && obj(scan.alertPath) && Array.isArray(scan.alertPath.degraded) ? Object.keys(STOP_TEXT).filter((c) => scan.alertPath.degraded.includes(c)) : [])
+const alertStopText = (codes) => (codes.length ? `⚠ 경보 길 저하(${codes.map((c) => STOP_TEXT[c]).join(' · ')}) — 휴대폰 경보 발송 멈춤` : null)
 
 // ── 프로젝트 한 줄 + 👤 차례 ──────────────────────────────────────────────────
 const SEV = ['low', 'medium', 'high', 'critical']
@@ -391,15 +433,22 @@ function projectView(p, i, nowMs, fresh) {
 // ── 경보 경로 줄 ──────────────────────────────────────────────────────────────
 function alertView(scan, views, nowMs, metrics, today) {
   const ap = obj(scan.alertPath) && !isUnknown(scan.alertPath) ? scan.alertPath : {}
-  const a = { lastReceivedAt: null, lastReceivedAgeMin: null, loop: 'unknown', degraded: [], gaps: [], producerUnknown: 0 }
+  const a = { lastReceivedAt: null, lastReceivedAgeMin: null, lastTestReceivedAt: null, loop: 'unknown', stopped: alertStopCodes(scan), degraded: [], gaps: [], producerUnknown: 0 }
+  for (const c of a.stopped) a.degraded.push(`${STOP_TEXT[c]}(휴대폰 발송 멈춤)`)
+  const tr = ap.lastTestReceived; const trMs = obj(tr) && !isUnknown(tr) ? isoMs(tr.at) : null // 시험 경보 수신 — 실제 경보 수신으로 치지 않고 따로 적는다
+  if (trMs !== null) a.lastTestReceivedAt = new Date(trMs).toISOString()
+  const logBad = ['damaged', 'too-big', 'unreadable'].includes(ap.log?.state)
   const lr = ap.lastReceived; const atMs = obj(lr) && !isUnknown(lr) ? isoMs(lr.at) : null
   const loopKnown = obj(ap.loop) && !isUnknown(ap.loop)
   let head
   if (atMs !== null) { a.lastReceivedAt = new Date(atMs).toISOString(); a.lastReceivedAgeMin = Math.round((nowMs - atMs) / 60000); head = `경보 경로: 마지막 received ${md(localDay(atMs))} ${hm(atMs)}(${dur(a.lastReceivedAgeMin)} 전)` }
+  else if (logBad) head = '경보 경로: 마지막 received = 모름(기록 손상)'
+  else if (trMs !== null) head = `경보 경로: 실제 경보 수신 기록 없음 · 시험 경보 수신 ${md(localDay(trMs))} ${hm(trMs)}(${dur((nowMs - trMs) / 60000)} 전)`
   else head = loopKnown ? '경보 경로: 마지막 received = 모름(기록 없음)' : '경보 경로 = 모름(O4 전 · received 기록 없음)'
   if (loopKnown) {
-    a.loop = num(ap.loop.hbAgeMin) ? (ap.loop.hbAgeMin > LOOP_STALE_MIN ? 'stale' : 'ok') : 'unknown'
-    if (a.loop === 'stale') a.degraded.push(`루프 심박 ${dur(ap.loop.hbAgeMin)}째 없음(보험 경로만)`)
+    const hbMs = isoMs(ap.loop.hbAt); const hbAge = hbMs === null ? null : (nowMs - hbMs) / 60000 // 보고 시각 기준(원본 심박 시각)
+    a.loop = hbAge !== null ? (hbAge > LOOP_STALE_MIN ? 'stale' : 'ok') : 'unknown'
+    if (a.loop === 'stale') a.degraded.push(`루프 심박 ${dur(hbAge)}째 없음(보험 경로만)`)
     else if (a.loop === 'unknown') a.degraded.push('루프 심박 모름')
   } else a.degraded.push('모름(루프 기록 없음)')
   const hb = obj(ap.needsHumanHeartbeat) ? ap.needsHumanHeartbeat : {}
@@ -451,13 +500,17 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const actions = { feedRequest: false, refillRequest: false, lastCheckRequest: false, why: '이 판(O3)은 몇 단계든 0단계 동작만 — 요청서 대기열 쓰기는 1단계 승격 + O7 뒤' }
   if (!obj(scan) || scan.schema !== SCAN_SCHEMA || !Array.isArray(scan.projects) || !scan.projects.length) {
     const why = obj(scan) && typeof scan.configError === 'string' ? ` — ${quote(scan.configError, 60)}` : ''
-    const text = `${head} — 결론: ⚠ 상태 수집 결과를 못 읽음(orch-scan 출력 없음·모양 다름)${why} · 👤 차례 1건: 총괄 설정·수집 스크립트 확인`
+    const stop = alertStopText(alertStopCodes(scan)) // 설정을 못 읽은 수집 결과 = 같은 설정을 읽는 경보 길도 멈춤 — 1줄 보고에서도 맨 앞에
+    const text = `${head} — 결론: ${stop ? `${stop} · ` : ''}⚠ 상태 수집 결과를 못 읽음(orch-scan 출력 없음·모양 다름)${why} · 👤 차례 1건: 총괄 설정·수집 스크립트 확인`
     return { ok: false, text, json: { schema: SCHEMA, ok: false, now: new Date(nowMs).toISOString(), day: today, level, actions, conclusion: { code: 'broken', text }, projects: [], humanTurns: { total: 1, shown: [], waiting: 0 }, lines: 1, text } }
   }
   const fresh = scanFreshness(scan, nowMs)
-  const views = scan.projects.map((p, i) => projectView(p, i, nowMs, fresh))
+  const projects = scan.projects.map((p) => reageProject(p, nowMs)) // 유효기간은 수집 시각이 아니라 보고 시각으로 다시 본다
+  const views = projects.map((p, i) => projectView(p, i, nowMs, fresh))
   // 급한 순서 → (정지 항목은 프로젝트를 가리지 않고) 심각도 높은 것 → 오래된 것 → 프로젝트 순
-  const turns = views.flatMap((v) => v.turns).map((t, i) => ({ ...t, i })).sort((a, b) => a.pri - b.pri || b.sev - a.sev || a.since - b.since || a.i - b.i).map(({ i, sev, since, ...t }) => t)
+  const stopCodes = alertStopCodes(scan); const stopText = alertStopText(stopCodes)
+  const alertTurn = stopText ? [{ pri: 8, sev: 0, since: 0, project: 'orch', kind: 'alert-degraded', text: cut(`[총괄] 경보 길 저하(${stopCodes.map((c) => STOP_TEXT[c]).join(' · ')}) — 러너가 멈춰도 휴대폰 알림이 안 간다 · PC 에서 ${stopCodes.includes('config') ? '총괄 projects.json' : '~/.orchestrator/alerts.log 의 깨진 줄'} 확인`) }] : []
+  const turns = [...alertTurn, ...views.flatMap((v) => v.turns)].map((t, i) => ({ ...t, i })).sort((a, b) => a.pri - b.pri || b.sev - a.sev || a.since - b.since || a.i - b.i).map(({ i, sev, since, ...t }) => t)
   const shown = turns.slice(0, MAX_TURNS); const waiting = turns.length - shown.length
   // 결론 1줄
   const stops = views.filter((v) => v.state === 'stop'); const warns = views.filter((v) => v.state === 'warn' || v.state === 'broken')
@@ -469,6 +522,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   else if (turns.length) { code = 'turns'; concl = `러너 이상 없음 · 👤 차례 ${turns.length}건` }
   else { code = 'ok'; concl = `이상 없음 — ${views.length}개 프로젝트 정상 · 👤 차례 0건` }
   if (!fresh.ok) concl += ` · ⚠ ${fresh.why}`
+  if (stopText) { concl = `${stopText} · ${concl}`; if (code === 'turns') code = 'warn' } // 맨 위(결론 줄 맨 앞)에 올린다 — 15줄 상한에도 안 밀린다
   const alert = alertView(scan, views, nowMs, metrics, today)
   // P6 — 재료는 검증한 날짜별 기록(metrics)뿐(인수인계 글의 숫자로 빈 날을 채우지 않는다)
   const prev = handover && typeof handover === 'object' ? handover : null
@@ -485,7 +539,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   else prevLine = `이전 창(${md(prev.date)}): 👤 말 건 횟수 ${prev.userTurns ?? '모름'}${prev.conclusion ? ` · 결론 ${quote(prev.conclusion, 40)}` : ''}${prev.remaining.length ? ` · 남은 일 ${prev.remaining.length}건(첫 줄 ${quote(prev.remaining[0], 30)})` : ''}`
   // 모름
   const groups = {}
-  scan.projects.forEach((p, i) => { if (views[i].state === 'broken') { groups['설정'] = (groups['설정'] ?? 0) + 1; return } for (const path of unknownPaths(p)) { const g = UNKNOWN_GROUP[path[0]] ?? '그 밖'; groups[g] = (groups[g] ?? 0) + 1 } })
+  projects.forEach((p, i) => { if (views[i].state === 'broken') { groups['설정'] = (groups['설정'] ?? 0) + 1; return } for (const path of unknownPaths(p)) { const g = UNKNOWN_GROUP[path[0]] ?? '그 밖'; groups[g] = (groups[g] ?? 0) + 1 } })
   const apUnknown = unknownPaths(scan.alertPath ?? {}).length; if (apUnknown) groups['경보 경로'] = apUnknown
   const unknownCount = Object.values(groups).reduce((s, n) => s + n, 0)
   const levelLine = level.effective === 0

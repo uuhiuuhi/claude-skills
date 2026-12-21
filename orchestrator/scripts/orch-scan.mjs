@@ -8,6 +8,8 @@
  *
  * 지키는 것
  *  - 경로는 orchestrator/projects.json 만 믿는다(환경변수 AUTO_* 무시) · clone ↔ state 짝을 매번 검증 · 어긋나면 그 프로젝트 전부 「모름」.
+ *  - 총괄 폴더 = `~/.orchestrator` 고정. 시험만 환경변수 ORCH_TEST_DIR(alert-lib testRoot — alert-lib·orch-record 와 같은 규칙 하나)로 바꾼다.
+ *  - 경보 기록(alerts.log)·needs-human.json 은 O4 와 **같은 판독기·검사기**(alert-lib readAlertLog · needs-human-lib readNeedsHuman)로 읽는다(두 곳의 판정이 달라지지 않게).
  *  - 러너·깃러너·클론·상태 폴더는 읽기만. git 은 읽기 명령만(GIT_ALLOWED) + GIT_OPTIONAL_LOCKS=0(색인 새로 쓰기 막음).
  *  - 토큰·비밀값 파일은 열지 않는다(readGuard — 이름 규칙에 걸리면 읽기 자체를 거부).
  *  - 자료가 없거나 못 읽으면 0 이 아니라 { unknown: true, why } (「모름」).
@@ -22,6 +24,8 @@ import { execFile, execFileSync } from 'node:child_process'
 import { join, resolve, dirname, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { epicsDueForRetro, retroConfig } from '../../batch-24-multiAG/engine/epic-retro.mjs'
+import { readNeedsHuman } from './needs-human-lib.mjs'
+import { testRoot, loadConfig, readAlertLog, replaySends, receivedOf } from './alert-lib.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..', '..')
@@ -44,7 +48,7 @@ export const isUnknown = (v) => !!v && typeof v === 'object' && v.unknown === tr
 const SECRET_NAME = /(token|secret|oauth|credential|password|passwd|netrc|^id_(rsa|dsa|ecdsa|ed25519)|^keys?\.(json|txt)$|\.env($|\.)|\.(pem|key|p12|pfx|kdbx)$|api[-_]?key|^accounts?($|\.))/i
 const SECRET_DIR = /^(\.ssh|\.gnupg|\.aws|\.azure|\.kube|accounts?|secrets?|a9(-copy)?)$/i
 const realOr = (p) => { try { return realpathSync.native(p) } catch { return resolve(p) } }
-let READ_ROOTS = null // scan() 이 정한다: 짝 검증을 통과한 clone·state + orchestratorDir — 그 밖(링크로 빠져나간 곳 포함)은 열지 않는다
+let READ_ROOTS = null // scan() 이 정한다: 짝 검증을 통과한 clone·state + 총괄 폴더 — 그 밖(링크로 빠져나간 곳 포함)은 열지 않는다
 export function setReadRoots(roots) { READ_ROOTS = roots ? roots.filter(Boolean).map((r) => norm(realOr(r))) : null }
 /** 비밀값으로 보이는 이름·폴더, 허용 뿌리 밖 경로(실제 경로 기준)는 열기 전에 거부한다. */
 export function readGuard(path) {
@@ -250,7 +254,7 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
       const hb = Date.parse(l.hb ?? l.at)
       const alive = checkPid ? pidAlive(Number(l.pid)) : 'unknown'
       const hbAge = Number.isFinite(hb) ? ageMin(hb, nowMs) : null
-      out.lock = { present: true, pid: l.pid ?? null, pidAlive: alive, hbAgeMin: hbAge ?? U('심박 시각 없음'), dead: alive === false && hbAge !== null && hbAge > LOCK_DEAD_HB_MIN }
+      out.lock = { present: true, pid: l.pid ?? null, pidAlive: alive, hbAt: Number.isFinite(hb) ? new Date(hb).toISOString() : null, hbAgeMin: hbAge ?? U('심박 시각 없음'), dead: alive === false && hbAge !== null && hbAge > LOCK_DEAD_HB_MIN } // hbAt = 원본 시각(보고 창이 보고 시각으로 다시 잰다)
     } catch (e) { out.lock = { present: true, ...U(`runner.lock 읽기 실패: ${e.message}`) } }
   }
   const sl = statOrNull(join(state, 'slots.log'))
@@ -264,50 +268,39 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
 }
 
 // ── needs-human 읽기 ─────────────────────────────────────────────────────────
-// 【O1 합칠 때 바꿀 자리】 O1 의 orchestrator/scripts/needs-human-lib.mjs 가 들어오면
-//   이 함수 몸통을 `import { readNeedsHuman } from './needs-human-lib.mjs'` 의
-//   `readNeedsHuman(path, { now, project })` 호출 한 줄로 바꾼다(prev 는 보고 창이 넘길 몫 · orch-scan 은 상태를 저장하지 않으므로 없음).
-//   반환 모양은 O1 결과의 부분집합(status·stale·ageMin·writtenAt·items·errors)으로 맞춰 두어 아래 호출부는 그대로 둔다.
+// O4(alert-lib)와 **같은 검사기**(needs-human-lib readNeedsHuman — 생산자·버전·형식·항목 규칙)로 읽는다:
+//   O4 가 「읽기 오류」로 보는 파일을 여기서 「빈 항목 = 정상」으로 읽어 소진 판정이 나가지 않게(2차 astra high).
+//   prev(비교 기준)는 넘기지 않는다 — orch-scan 은 상태를 저장하지 않는다. 반환은 그 결과의 부분집합(status·stale·ageMin·writtenAt·items·errors).
 export function readNeedsHumanLocal(path, { now = Date.now(), project = null } = {}) {
-  const r = { status: null, stale: false, ageMin: null, writtenAt: null, items: [], errors: [] }
-  let raw
-  try { raw = readText(path) } catch (e) {
-    if (e?.code === 'ENOENT') { r.status = 'not-installed'; return r }
-    r.status = 'read-error'; r.errors.push(`읽기 실패: ${e.message}`); return r
-  }
-  let doc
-  try { doc = JSON.parse(raw) } catch (e) { r.status = 'read-error'; r.errors.push(`깨진 JSON: ${e.message}`); return r }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) { r.status = 'read-error'; r.errors.push('최상위가 객체가 아님'); return r }
-  if (doc.schema !== 'needs-human/1') r.errors.push(`schema 「${doc.schema}」`)
-  if (!Array.isArray(doc.items)) r.errors.push('items 가 배열이 아님')
-  const w = Date.parse(doc.writtenAt)
-  if (Number.isFinite(w)) { r.writtenAt = doc.writtenAt; r.ageMin = ageMin(w, now); r.stale = r.ageMin > NEEDS_HUMAN_STALE_MIN } else r.errors.push('writtenAt 없음')
-  for (const x of Array.isArray(doc.items) ? doc.items : []) {
-    if (!x || typeof x.id !== 'string') { r.errors.push('id 없는 항목'); continue }
-    if (project && x.project !== project) { r.errors.push(`항목 project 「${x.project}」 ≠ 「${project}」(경로 짝 어긋남)`); continue }
-    r.items.push({ id: x.id, project: x.project, at: x.at, kind: x.kind, since: x.since, severity: x.severity, evidence: String(x.evidence ?? '').slice(0, 300), ask: String(x.ask ?? '').slice(0, 300) })
-  }
-  r.status = r.errors.length ? 'read-error' : r.items.length ? 'active' : 'empty'
-  return r
+  readGuard(path) // 비밀 이름·검증된 폴더 밖이면 열지 않는다(검사기는 파일을 직접 연다)
+  const r = readNeedsHuman(path, { now, project })
+  return { status: r.status, stale: r.stale, ageMin: r.ageMin, writtenAt: r.writtenAt, items: r.items.map((x) => ({ ...x, evidence: x.evidence.slice(0, 300), ask: x.ask.slice(0, 300) })), errors: r.errors }
 }
 
 // ── 편성기 관측(E0 의 human-gates.log.jsonl) ───────────────────────────────────
 /** 유효 관측 = rehearsal:false ∧ validation 'ok' ∧ keylessErrors 0 ∧ batches 숫자 (PLAN 12절 N7 · E0 형식 메모).
- *  칸 이름 = E0 의 writeHumanGates 기록(at·runId·rehearsal·validation('ok'|'fail'|'missing')·validationErrors·keylessErrors·batches·picked·excluded). */
+ *  칸 이름 = E0 의 writeHumanGates 기록(at·runId·rehearsal·validation('ok'|'fail'|'missing')·validationErrors·keylessErrors·batches·picked·excluded).
+ *  건너뛰는 것은 **명시적 N7 제외 사유 셋뿐**(리허설 · validation 이 정해진 실패값 fail/missing · 키 없는 오류 > 0). 그 밖의 형식 이상
+ *  (runId 없음 · 모르는 validation 값 · 필수 칸 자료형 이상)은 전부 「손상」 = 판정 보류(2차 sol·astra high). 칸 모양 검사가 제외 사유보다 먼저다. */
+const VALIDATION_VALUES = new Set(['ok', 'fail', 'missing']) // E0 writeHumanGates 가 쓰는 값 전부
+const clsOk = (v) => v === undefined || (typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.trim() !== '') // 엔진 값 = 1·2·3·'scope'·'other' 또는 생략
 export function validObservation(o) {
   const skip = (why) => ({ ok: false, why }) // N7 로 빼는 줄(리허설·검증 실패·키 없는 오류) — 판정에서 그냥 뺀다
   const dmg = (why) => ({ ok: false, why, damaged: true }) // 판독 불가 — 판정에 필요한 구간에 있으면 「바닥」·완료 단계를 보류한다
   if (!o || typeof o !== 'object' || Array.isArray(o)) return dmg('줄이 객체가 아님')
-  if (o.rehearsal === true) return skip('리허설')
-  if (o.rehearsal !== false) return dmg('rehearsal 칸 없음')
+  if (typeof o.rehearsal !== 'boolean') return dmg('rehearsal 칸 없음')
+  if (typeof o.runId !== 'string' || !o.runId.trim()) return dmg('runId 없음') // 어느 편성의 기록인지 모르는 줄은 관측으로 치지 않는다
   if (typeof o.validation !== 'string') return dmg('validation 칸 없음')
+  if (!VALIDATION_VALUES.has(o.validation)) return dmg('모르는 validation 값') // 모르는 값을 「검증 실패」로 여겨 조용히 건너뛰지 않는다
+  if (o.rehearsal) return skip('리허설')
   if (o.validation !== 'ok') return skip(`validation 「${o.validation}」`)
-  if (typeof o.keylessErrors !== 'number') return dmg('키 없는 오류 수 모름') // null 을 0 으로 읽지 않는다
+  if (!Number.isInteger(o.keylessErrors) || o.keylessErrors < 0) return dmg('키 없는 오류 수 모름') // null 을 0 으로 읽지 않는다
   if (o.keylessErrors !== 0) return skip(`키 없는 오류 ${o.keylessErrors}`)
   if (typeof o.batches !== 'number') return dmg('배치 수 모름(대기열 파일 못 읽음)') // E0 형식 메모: batches null = 유효 관측 아님
   if (!Number.isFinite(Date.parse(o.at))) return dmg('at 없음')
   if (!Number.isInteger(o.picked) || o.picked < 0) return dmg('picked 칸 없음·숫자 아님')
   if (!Array.isArray(o.excluded) || o.excluded.some((e) => !e || typeof e !== 'object' || Array.isArray(e))) return dmg('excluded 칸 없음·배열 아님') // 빠진 칸을 「제외 0건」으로 읽지 않는다
+  if (o.excluded.some((e) => !clsOk(e.cls))) return dmg('excluded 의 cls 칸 자료형 이상') // null·참거짓·객체를 글자로 바꿔 세지 않는다
   return { ok: true }
 }
 const clsCounts = (excluded) => { const c = {}; for (const e of Array.isArray(excluded) ? excluded : []) { const k = e?.cls === undefined ? '(생략)' : String(e.cls); c[k] = (c[k] ?? 0) + 1 } return c }
@@ -326,7 +319,8 @@ export function readPlannerObs(state, nowMs, days) {
     let covered = cur.covered; let text = cur.text
     const curFirst = cur.text.split('\n').map(jsonDay).find(Boolean)
     if (statOrNull(rotated) && (!curFirst || curFirst >= fromDay)) { const r = tailSince(rotated, fromDay, jsonDay); text = `${r.text}\n${text}`; covered = r.covered }
-    const seen = new Set()
+    const seen = new Map() // runId → 그 줄 원문(리허설·검증 실패 줄 포함) · validIds = 유효 관측의 runId
+    const validIds = new Set()
     let lineNo = 0; const damagedAt = []; const lineOf = new Map() // 판독 불가 줄의 순번 · 유효 관측 → 줄 순번(추가 전용 일지라 순번 = 시간 순서)
     for (const line of text.split('\n')) {
       if (!line.trim()) continue
@@ -335,11 +329,16 @@ export function readPlannerObs(state, nowMs, days) {
       const at = Date.parse(o?.at)
       if (Number.isFinite(at) && at < since) continue
       if (Number.isFinite(at) && at > nowMs + 10 * 60000) { invalid['미래 시각'] = (invalid['미래 시각'] ?? 0) + 1; damagedAt.push(lineNo); continue }
+      // 같은 runId 가 또 나옴: 원문이 같으면 그냥 겹쳐 적힌 줄(무해) · 다르면 어느 쪽이 맞는지 모른다 = 손상(조용히 건너뛰지 않는다 · 2차 sol high)
+      if (typeof o?.runId === 'string' && o.runId) {
+        const first = seen.get(o.runId)
+        if (first !== undefined) { const why = first === line.trim() ? '같은 runId 중복' : '같은 runId 인데 내용이 다름'; invalid[why] = (invalid[why] ?? 0) + 1; if (first !== line.trim()) damagedAt.push(lineNo); continue }
+        seen.set(o.runId, line.trim())
+      }
       const v = validObservation(o)
       if (!v.ok) { invalid[v.why] = (invalid[v.why] ?? 0) + 1; if (v.damaged) damagedAt.push(lineNo); continue }
-      if (o.runId && seen.has(o.runId)) { invalid['같은 runId 중복'] = (invalid['같은 runId 중복'] ?? 0) + 1; continue }
-      if (o.runId) seen.add(o.runId)
-      const x = { at: o.at, runId: o.runId ?? null, picked: o.picked, batches: o.batches, cls: clsCounts(o.excluded) }
+      validIds.add(o.runId)
+      const x = { at: o.at, runId: o.runId, picked: o.picked, batches: o.batches, cls: clsCounts(o.excluded) }
       lineOf.set(x, lineNo); valid.push(x)
     }
     valid.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
@@ -361,7 +360,7 @@ export function readPlannerObs(state, nowMs, days) {
     out.damaged = { total: damagedAt.length, sinceRecent2: damagedAfter(valid.at(-2)), since3Days: damagedAfter(day3 ? lastOfDay.get(day3) : null) }
     out.lastByDay = [...lastOfDay].map(([day, x]) => ({ day, ...x })) // O3 추가: 6절 「서로 다른 3일의 최신 편성 기록」 판정 재료(날짜별 마지막 유효 관측의 picked·cls)
     out.recent = valid.slice(-6)
-    out._runIds = seen
+    out._runIds = validIds
   }
   // 현재 human-gates.json 은 참고만(rehearsal·validation 칸이 없으면 완료·보충 판정에 못 씀 — N7)
   const hgP = join(state, 'human-gates.json')
@@ -564,7 +563,7 @@ function devStatus(clone, enabled, state) {
         res({
           note: '현황판 참고 지표(dev-status) — 감시자 판정이 아님',
           runner: { lock: r.lock ?? null, running: r.running ?? null, stale: r.stale ?? null, ageMin: r.ageMin ?? null, queueSize: r.queueSize ?? null, today: r.today ?? null, batch: r.batch?.label ?? null },
-          git: { branch: g.branch ?? null, head: short(g.head), originMain: short(g.originMain), ahead: g.ahead ?? null, behind: g.behind ?? null, dirty: g.dirty ?? null },
+          git: { branch: g.branch ?? null, head: short(g.head), originMain: g.originMain, /* 전체 40자 그대로 — 원격 main 과 접두사가 아니라 전체로 대조한다 */ ahead: g.ahead ?? null, behind: g.behind ?? null, dirty: g.dirty ?? null },
           drift: Array.isArray(j.drift) ? j.drift.length : null, warnings: Array.isArray(j.warnings) ? j.warnings.length : null,
           stateDir: j.batch?.stateDir ?? null, error: j.error ?? null,
         })
@@ -576,13 +575,21 @@ function devStatus(clone, enabled, state) {
 /** 깃러너 마지막 성공(배포 커밋 H)이 원격 main 과 맞나 — 원격 main = H, 또는 원격 main 이 RELEASE-LOG 기록 커밋(LH)이고
  *  그 부모 = H ∧ 바꾼 파일이 RELEASE-LOG 뿐(PLAN 11절 R3-2 · 12절 R4-1). 아니면 다른 경로가 main 을 움직인 것 = 「판정 불가」. */
 export function matchReleaseRecord(clone, remote, hShort) {
-  if (remote.startsWith(hShort)) return { match: true, how: '원격 main = 배포 커밋' }
+  const h = fullSha(clone, hShort)
+  if (!h) return U('성공 줄의 커밋 번호를 전체 번호로 못 풂(클론에 없음·여럿과 겹침) — 앞부분만으로 대조하지 않는다')
+  if (remote === h) return { match: true, how: '원격 main = 배포 커밋' }
   try {
     const [, parent] = git(clone, ['log', '-1', '--format=%H %P', remote]).trim().split(' ')
     const files = git(clone, ['show', '--name-only', '--format=', remote]).split('\n').filter(Boolean)
-    if (parent?.startsWith(hShort) && files.length && files.every((f) => /RELEASE-LOG/i.test(f))) return { match: true, how: '원격 main = 기록 커밋(부모 = 배포 커밋 · RELEASE-LOG 만 바꿈)' }
-    return { match: false, how: `판정 불가 — 원격 main ${short(remote)} 의 부모 ${short(parent)} ≠ 배포 ${hShort} 또는 기록 밖 파일 변경(다른 경로가 main 을 움직임)` }
+    if (parent === h && files.length && files.every((f) => /RELEASE-LOG/i.test(f))) return { match: true, how: '원격 main = 기록 커밋(부모 = 배포 커밋 · RELEASE-LOG 만 바꿈)' }
+    return { match: false, how: `판정 불가 — 원격 main ${short(remote)} 의 부모 ${short(parent)} ≠ 배포 ${short(h)} 또는 기록 밖 파일 변경(다른 경로가 main 을 움직임)` }
   } catch { return U('원격 main 커밋이 클론에 없어 비교 못 함') }
+}
+/** 일지에 적힌 커밋 번호(짧을 수 있음) → 전체 40자. 클론에서 풀어 본다(읽기 명령) — 못 풀면 null(없음·여럿과 겹침). 원격 main 과는 **전체 번호끼리만** 대조한다(2차 astra high). */
+export function fullSha(clone, s) {
+  if (typeof s !== 'string' || !/^[0-9a-f]{7,40}$/.test(s)) return null
+  if (s.length === 40) return s
+  try { const out = git(clone, ['rev-parse', '--verify', '--quiet', `${s}^{commit}`]).trim(); return /^[0-9a-f]{40}$/.test(out) ? out : null } catch { return null }
 }
 
 /** 반영 상태 — 프로젝트별 방식이 다르다(research-inside A1·B). */
@@ -590,7 +597,7 @@ function readRelease(p, remote) {
   const r = p.release ?? {}
   let tip = null
   try { tip = git(p.clone, ['rev-parse', 'HEAD']).trim() } catch { tip = null }
-  const base = { mode: r.mode ?? U('release.mode 없음'), remoteMain: isUnknown(remote) ? remote : short(remote), runnerTip: tip ? short(tip) : U('HEAD 읽기 실패') }
+  const base = { mode: r.mode ?? U('release.mode 없음'), remoteMain: remote, runnerTip: tip ? short(tip) : U('HEAD 읽기 실패') } // remoteMain = 전체 40자(또는 「모름」)
   // 러너 끝이 원격 main 에 들어 있나 — 원격 main 커밋이 로컬에 없으면 「모름」(fetch 는 쓰기라 하지 않음)
   if (!isUnknown(remote) && tip) {
     let have = true
@@ -604,7 +611,8 @@ function readRelease(p, remote) {
   if (r.mode === 'main-merge') {
     try { base.mainMerge = parseMainMerge(readText(r.mainMergeLog)) } catch (e) { base.mainMerge = U(`main-merge.log 읽기 실패: ${e.message}`) }
     const to = isUnknown(base.mainMerge?.lastSuccess) ? null : /→ ([0-9a-f]{7,})/.exec(base.mainMerge?.lastSuccess ?? '')?.[1]
-    base.lastSuccessMatchesRemote = to && !isUnknown(remote) ? remote.startsWith(to) : U('비교 재료 모름')
+    const toFull = to ? fullSha(p.clone, to) : null
+    base.lastSuccessMatchesRemote = !to || isUnknown(remote) ? U('비교 재료 모름') : toFull ? remote === toFull : U('성공 줄의 커밋 번호를 전체 번호로 못 풂(클론에 없음·여럿과 겹침)')
   } else if (r.mode === 'ops-line') {
     base.note = '개발선은 main 에 자동으로 합치지 않음(정상 · RELEASE-LINES §0) — 운영선 반영만 본다'
     base.gitrunner = readGitrunnerDirs(r.gitrunnerDir, r.gitrunnerDirs ?? ['queue', 'running', 'held'])
@@ -649,26 +657,35 @@ export async function scanProject(p, { nowMs, days, checkPid = true, remote = U(
   return out
 }
 
-/** 경보 경로 상태(전역) — O4 전에는 대부분 「모름」. */
-export function readAlertPath(orchDir, projects, nowMs) {
-  const out = { needsHumanHeartbeat: {} }
+/**
+ * 경보 경로 상태(전역). configPath = 총괄 설정(projects.json) — 경보 길(alert-lib)과 같은 검사기(loadConfig)로 본다.
+ * degraded = 경보 길이 **발송을 멈추는 사유**의 정해진 낱말 목록(보고가 맨 위에 「경보 길 저하」로 올린다 · 글이 아니라 이 낱말로 판정):
+ *   'config'(설정 오류 = 쓰기·발송 중단) · 'log-damaged'(깨진 줄 ≥1 = 발송 보류) · 'log-too-big' · 'log-unreadable'.
+ */
+export function readAlertPath(orchDir, projects, nowMs, configPath = null) {
+  const out = { needsHumanHeartbeat: {}, degraded: [] }
+  if (configPath !== null && loadConfig(configPath).error) out.degraded.push('config')
   for (const p of projects) {
     if (!p.pairOk) { out.needsHumanHeartbeat[p.id] = U('경로 짝 어긋남'); continue }
     const n = p.needsHuman
     out.needsHumanHeartbeat[p.id] = isUnknown(n) ? n : n.status === 'not-installed' ? U('needs-human.json 없음(생산자 미설치)') : { status: n.status, stale: n.stale, ageMin: n.ageMin }
   }
   const alerts = join(orchDir, 'alerts.log')
-  if (!statOrNull(alerts)) out.lastReceived = U('alerts.log 없음(O4 전)')
+  // alerts.log = O4 와 같은 판독기·재생기(alert-lib)로 통째로 읽는다 — 끝부분만 보지 않는다. 마지막 수신 = 실제 경보(시험 아님)의
+  // 발송 중 👤 이 받았다고 확인한 것(확정된 requested → received)의 **보낸 시각** 최댓값. 깨진 줄이 1줄이라도 있으면 「모름(기록 손상)」.
+  readGuard(alerts)
+  const log = readAlertLog(alerts)
+  out.log = { state: log.state, corrupt: log.corrupt }
+  if (log.state === 'absent') out.lastReceived = U('alerts.log 없음(O4 전)')
+  else if (log.state !== 'ok') { out.degraded.push(`log-${log.state}`); out.lastReceived = U(`기록 손상 — ${log.why}`) }
   else {
-    // alerts.log = 한 줄 JSON(O4 alert-lib) — 상태 칸(status)이 정확히 received 인 줄만 센다(글 어딘가에 received 라는 낱말이 든 줄은 수신이 아니다)
-    const got = tailText(alerts, 256 * 1024).split('\n').map((l) => { try { return JSON.parse(l) } catch { return null } })
-      .filter((o) => o && typeof o === 'object' && o.status === 'received' && typeof o.at === 'string' && Number.isFinite(Date.parse(o.at)))
-    const at = got.map((o) => o.at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null
-    out.lastReceived = at ? { at, ageMin: ageMin(Date.parse(at), nowMs) } : U('received 기록 없음')
+    const got = receivedOf(replaySends(log.lines), nowMs)
+    out.lastReceived = got.real ? { at: got.real.at, ageMin: ageMin(Date.parse(got.real.at), nowMs) } : U('received 기록 없음')
+    if (got.test) out.lastTestReceived = { at: got.test.at, ageMin: ageMin(Date.parse(got.test.at), nowMs) } // 시험 경보 수신은 따로(실제 경보 수신으로 치지 않는다)
   }
   const loopP = join(orchDir, 'loop.json')
   if (!statOrNull(loopP)) out.loop = U('loop.json 없음(O4 전)')
-  else { try { const l = readJson(loopP); const hb = Date.parse(l.hb ?? l.at); out.loop = { owner: l.owner ?? null, gen: l.gen ?? null, hbAgeMin: Number.isFinite(hb) ? ageMin(hb, nowMs) : U('심박 모름') } } catch (e) { out.loop = U(`loop.json 읽기 실패: ${e.message}`) } }
+  else { try { const l = readJson(loopP); const hb = Date.parse(l.hb ?? l.at); out.loop = { owner: l.owner ?? null, gen: l.gen ?? null, hbAt: Number.isFinite(hb) ? new Date(hb).toISOString() : null, hbAgeMin: Number.isFinite(hb) ? ageMin(hb, nowMs) : U('심박 모름') } } catch (e) { out.loop = U(`loop.json 읽기 실패: ${e.message}`) } }
   return out
 }
 
@@ -679,18 +696,22 @@ export function listUnknowns(obj, path = '', acc = []) {
   return acc
 }
 
-export async function scan({ configPath = join(HERE, '..', 'projects.json'), only = null, nowMs = Date.now(), days = 7, network = true, devstatus = true, checkPid = true } = {}) {
+/** testDir = 시험 전용 총괄 폴더(ORCH_TEST_DIR · alert-lib testRoot 규칙) — 안 주면 `~/.orchestrator` 고정(설정 파일의 orchestratorDir 칸은 읽지 않는다 — orch-record 가 고정 폴더와 같은지 검사한다). */
+export async function scan({ configPath = join(HERE, '..', 'projects.json'), only = null, nowMs = Date.now(), days = 7, network = true, devstatus = true, checkPid = true, testDir = null } = {}) {
   const res = { schema: SCHEMA, generatedAt: new Date().toISOString(), now: Number.isFinite(nowMs) ? new Date(nowMs).toISOString() : null, days, config: configPath, writes: 0, projects: [], partial: false }
   if (!Number.isFinite(nowMs)) { res.configError = '--now 시각을 읽지 못함'; res.partial = true; return { res, code: 2 } }
   if (!Number.isInteger(days) || days < 1 || days > 60) { res.configError = '--days 는 1~60 정수'; res.partial = true; return { res, code: 2 } }
   let cfg
   try { setReadRoots(null); cfg = readJson(configPath); if (!Array.isArray(cfg.projects) || !cfg.projects.length) throw new Error('projects 배열이 비었음') } catch (e) {
-    res.configError = `projects.json 읽기 실패: ${e.message}`; res.partial = true; return { res, code: 2 }
+    res.configError = `projects.json 읽기 실패: ${e.message}`; res.partial = true
+    res.alertPath = { degraded: ['config'] } // 같은 설정을 읽는 경보 길도 쓰기·발송을 멈춘다 — 보고가 맨 위에 올린다
+    return { res, code: 2 }
   }
   const list = cfg.projects.filter((p) => !only || p.id === only)
   if (only && !list.length) { res.configError = `프로젝트 「${only}」 없음`; res.partial = true; return { res, code: 2 } }
   // 순서: ① 짝 검증 ② 원격 main 을 한 곳씩 차례로(동시에 부르면 인증 도우미가 빈 결과를 낸 실측 · 12-20) ③ dev-status 는 자식 프로세스로 동시에 ④ 나머지 읽기
-  const orchDir = cfg.orchestratorDir ?? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.orchestrator')
+  const orchDir = testDir === null ? join(process.env.USERPROFILE ?? process.env.HOME ?? '', '.orchestrator') : testRoot(testDir)
+  if (!orchDir) { res.configError = 'ORCH_TEST_DIR 가 시험 폴더 규칙(임시 폴더 아래 시험 폴더 안의 .orchestrator)에 안 맞음'; res.partial = true; return { res, code: 2 } }
   setReadRoots(list.map((p) => (typeof p?.clone === 'string' ? p.clone : null))) // 짝 검증 중엔 clone 설정 파일만 읽는다
   const pairs = list.map((p) => safe(() => checkPair(p)))
   setReadRoots([...list.filter((_, i) => !isUnknown(pairs[i]) && pairs[i].ok).flatMap((p) => [p.clone, p.state]), orchDir])
@@ -702,7 +723,7 @@ export async function scan({ configPath = join(HERE, '..', 'projects.json'), onl
     const p = list[i]
     res.projects.push(await scanProject(p, { nowMs, days, checkPid, remote: remotes[i], dev: devs[i], pair: pairs[i] }).catch((e) => ({ id: p.id, name: p.name, ...U(`프로젝트 수집 실패: ${e.message}`) })))
   }
-  res.alertPath = safe(() => readAlertPath(orchDir, res.projects, nowMs))
+  res.alertPath = safe(() => readAlertPath(orchDir, res.projects, nowMs, configPath))
   setReadRoots(null)
   res.unknowns = listUnknowns({ projects: Object.fromEntries(res.projects.map((p) => [p.id, p])), alertPath: res.alertPath })
   res.partial = res.unknowns.length > 0 || res.projects.some((p) => p.pairOk === false)
@@ -721,6 +742,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     days: val('--days') === undefined ? 7 : Number(val('--days')),
     network: !a.includes('--no-network'),
     devstatus: !a.includes('--no-devstatus'),
+    testDir: process.env.ORCH_TEST_DIR || null, // 시험 전용 — testRoot 를 통과해야 한다
   }
   if (opts.configPath === undefined) delete opts.configPath
   const { res, code } = await scan(opts)

@@ -42,10 +42,10 @@ main 푸시 · 배포 · 운영 DB · 외부 발송 · 결제 · 비밀값 · **
 `<skill>` = 이 스킬 폴더 · `<임시>` = 이 창의 임시 폴더(총괄 폴더·러너 폴더 아님).
 
 ① **경보 루프 기동(O4)** — 창의 첫 동작(새 창에서 한 번만). 명령·끝줄별 할 일·발송 덩어리의 정본 = `references/alert-path.md` 「창이 부르는 명령」 — 여기엔 요약만 둔다(`LIB` = `node <skill>/scripts/alert-lib.mjs` · `S` = 이 창 세션 id):
-1. `LIB status` → `currentGen` 을 `N` 으로(`null` 이면 인계하지 않고 보고 맨 위에 「경보 길 저하」).
+1. `LIB status` → `currentGen` 을 `N` 으로(`null` 이거나 `degraded` 에 `config-error` 가 있으면 인계·루프 기동을 하지 않고 보고 맨 위에 「경보 길 저하」 — 설정 오류면 경보 길은 쓰기·발송을 전부 멈춘다).
 2. `LIB takeover --owner S --expect-gen N` → 출력 `gen` = `G`(종료 코드 3 = 다른 새 창이 먼저 인계 → 루프를 켜지 않는다).
 3. Bash 백그라운드(`timeout: 7200000`)로 `ALERT_WAIT_MAX_MIN=110 bash <skill>/scripts/alert-wait.sh S G`.
-4. 루프가 끝나 깨어나면 끝줄대로 — 사건이면 `send-begin` → `send-check`(`go:true` 일 때만) → 푸시 도구에 `text` 글자 그대로 → `send-finish` → 반복 → `ack --all` → 3 으로 다시 켜기. `ALERT-WAIT-RETIRED` 면 아무것도 하지 않는다.
+4. 루프가 끝나 깨어나면 끝줄대로 — 사건이면 `send-begin`(출력의 `sendId`·`attempt` = 시도 토큰을 기억) → `send-check <sendId> --attempt <attempt>`(`go:true` 일 때만) → 푸시 도구에 `text` 글자 그대로 → `send-finish <sendId> <결과> --attempt <attempt>` → 반복 → `ack --all` → 3 으로 다시 켜기(명령마다 `--owner S --gen G`). `ALERT-WAIT-RETIRED` 면 아무것도 하지 않는다 · `ALERT-WAIT-LOCKED`(종료 코드 8 = 루프가 안 켜짐)면 1분 뒤 3 으로 다시 켠다 · 명령이 종료 코드 6(설정 오류·발송 기록 손상)이면 멈추고 보고 맨 위에 「경보 길 저하」.
 `<skill>/scripts/alert-wait.sh` 가 없는 설치본이면 건너뛴다(보고의 경보 줄이 「모름」으로 나온다).
 
 ② **상태 수집** — 스크립트는 러너·총괄 폴더에 아무것도 쓰지 않는다(쓰기 0) · 약 1분. 결과를 받는 `<임시>/orch-scan.json` 은 이 창의 임시 폴더에만 두고 창이 끝나면 버린다:
@@ -65,7 +65,8 @@ node <skill>/scripts/orch-report.mjs --scan <임시>/orch-scan.json \
 - 출력(15줄 이하)을 그대로 보고의 몸통으로 쓴다. 상태 폴더 경로는 `orchestrator/projects.json` 의 `state`.
 - 창이 덧붙일 수 있는 것: 👤 이 물었을 때의 설명 · 월요일의 주간 제안서 1장(5절). 덧붙여도 몸통 15줄·👤 차례 3건은 그대로 둔다.
 - 종료 코드 2(수집 결과를 못 읽음)여도 나온 1줄을 그대로 보고한다 — 조용히 넘어가지 않는다.
-- 수집한 지 30분이 넘은 결과로는 「일감 바닥」·완료 단계를 판정하지 않는다(첫 줄에 `⚠ 수집 결과가 …전 것`) — 나중에 다시 보고할 땐 ② 부터 다시 돌린다.
+- 수집한 지 30분이 넘은 결과로는 「일감 바닥」·완료 단계를 판정하지 않는다(첫 줄에 `⚠ 수집 결과가 …전 것`) — 나중에 다시 보고할 땐 ② 부터 다시 돌린다. 30분 안이어도 유효기간(편성 기록 24시간 · 감시자 판정 90분 · 정지 표시 파일 90분 · 잠금·루프 심박)은 **보고하는 지금 시각**으로 다시 잰다.
+- 결론 줄 맨 앞에 `⚠ 경보 길 저하(설정 오류·발송 기록 손상 …)` 가 나오면 그대로 둔다 — 휴대폰 경보 발송이 멈춘 상태다(👤 차례 첫 줄에도 나온다).
 - 틀·👤 차례 우선순위·견본 = `references/report-format.md` · `references/samples/`.
 
 ⑤ **인수인계·날짜별 기록 갱신** — `~/.orchestrator/` 안 두 파일만 쓴다(`metrics/YYYY-MM-DD.json` · `handover.md`). 쓰는 곳은 스크립트에 고정돼 있어 인수로 바꿀 수 없다:
@@ -73,8 +74,9 @@ node <skill>/scripts/orch-report.mjs --scan <임시>/orch-scan.json \
 node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns 0 [--notes-file <임시>/orch-notes.txt]
 ```
 - **남은 일 메모는 명령줄에 글로 붙이지 않는다** — 파일 쓰기 도구로 `<임시>/orch-notes.txt` 에 한 줄에 하나씩(10줄까지) 적고 경로만 넘긴다. 읽은 문장(needs-human·일지·인수인계)을 옮겨 적을 때도 같다 — 명령줄에는 경로와 숫자만 둔다(셸이 그 글을 해석할 틈을 주지 않는다).
-- **👤 이 이 창에 말을 걸 때마다** 답한 뒤 `--user-turns <오늘 누적 횟수>` 로 다시 돌린다(같은 날은 합쳐지고 관측은 중복되지 않는다). 다음 날 창이 이 숫자로 P6 를 센다.
-- 경보 푸시 횟수 = `LIB status` 출력의 `statsToday.real.pushes` · `statsToday.test.pushes` 를 `--real-pushes N --test-pushes N` 으로 넘긴다(실제 정지 푸시와 시험 푸시를 따로). `statsToday` 가 `null`(기록을 못 읽음)이면 주지 않는다 = 「모름」.
+- 기록도 **기록하는 지금 시각**으로 다시 판정한다(수집 시각으로 되돌리지 않는다) — 수집한 지 30분이 넘은 결과로 기록하면 인수인계에 「다시 수집 필요」·판정 불가로 남는다. **다시 기록할 땐 ② 수집부터** 다시 돌린다.
+- **👤 이 이 창에 말을 걸 때마다** 답한 뒤 (② 수집을 다시 하고) `--user-turns <오늘 누적 횟수>` 로 다시 돌린다(같은 날은 합쳐지고 관측은 중복되지 않는다). 다음 날 창이 이 숫자로 P6 를 센다.
+- 경보 푸시 횟수 = `LIB status` 출력의 `statsToday.real.pushes`(요청이 확정된 실제 정지 푸시만) · `statsToday.test.pushes` 를 `--real-pushes N --test-pushes N` 으로 넘긴다(실제 정지 푸시와 시험 푸시를 따로). `statsToday` 가 `null`(기록을 못 읽음)이면 주지 않는다 = 「모름」.
 - 스크립트가 거부(종료 코드 2)하면 손으로 대신 쓰지 않는다 — 사유를 보고에 적는다(출력의 `wrote` 에 파일이 있으면 그 파일만 바뀐 상태다 — 그것도 함께 적는다).
 
 ## 4. 판정 (스크립트가 내고, 창은 읽어 준다)
@@ -93,7 +95,7 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 | 파일 | 하는 일 |
 |---|---|
 | `projects.json` | 세 프로젝트의 클론↔상태 폴더 짝(명시 경로 · 환경변수 무시) |
-| `scripts/orch-scan.mjs` | 상태 수집(쓰기 0 · 결과 JSON 표준 출력) |
+| `scripts/orch-scan.mjs` | 상태 수집(쓰기 0 · 결과 JSON 표준 출력 · 경보 기록·정지 표시 파일은 경보 길과 같은 판독기·검사기로 읽는다) |
 | `scripts/needs-human-lib.mjs` | `needs-human.json` 읽기 계약·검사기(읽기 전용) |
 | `scripts/orch-report.mjs` | 보고 초안 + 판정(완료 단계·바닥·P6·👤 차례) — 쓰기 0 · `--json` 으로 판정 구조 |
 | `scripts/orch-record.mjs` | `~/.orchestrator/`(고정) 안 인수인계·날짜별 기록 쓰기(경로·링크 검사 · 러너 폴더 목록을 못 읽으면 중단 · 임시 파일 → 이름 바꾸기) |
