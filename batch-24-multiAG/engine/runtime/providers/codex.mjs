@@ -120,27 +120,32 @@ export function parseCodexEvents(text) {
 // (예약 BaroOS-codex-latest 가 갱신) · 장부가 없거나 깨지면 아래 내장 표(작성 시점 최신).
 export const CODEX_MODEL_FALLBACK = Object.freeze({ sol: 'gpt-6.2-sol', astra: 'gpt-6.3-astra', terra: 'gpt-6.1-terra' })
 const CODEX_ID_RE = /^gpt-\d+(?:\.\d+)*-([a-z]+)$/
+const codexVer = (id) => (/^gpt-(\d+(?:\.\d+)*)-/.exec(id)?.[1] ?? '0').split('.').map(Number)
+const codexVersionAtLeast = (id, base) => { const a = codexVer(id), b = codexVer(base); for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d > 0 } return true }
 
-/** 장부를 읽어 `{ map: {계열: id}, source }` — 계열 이름과 id 끝이 같은 줄만 받는다(엉뚱한 값 차단). */
+/** 장부를 읽어 `{ map: {계열: id}, source, path, missing }` — 계열 이름과 id 끝이 같은 줄만 받는다(엉뚱한 값 차단).
+ *  missing = 장부에서 못 읽어 내장 값을 쓴 계열(호출 쪽이 「장부 못 읽음」으로 기록 — 조용히 떨어지지 않게). */
 export function loadCodexModelVersions({ env = process.env, home = homedir() } = {}) {
   const path = env.MODEL_VERSIONS_JSON || join(home, '.baroos-auto', 'model-versions.json')
   const map = { ...CODEX_MODEL_FALLBACK }
-  let source = 'builtin'
+  const read = new Set()
   try {
     const j = JSON.parse(readFileSync(path, 'utf8'))
-    for (const [fam, v] of Object.entries(j?.models ?? {})) {
-      const id = String(v?.id ?? '')
-      if (CODEX_ID_RE.exec(id)?.[1] === fam) { map[fam] = id; source = path }
+    for (const fam of Object.keys(CODEX_MODEL_FALLBACK)) {
+      const id = j?.models?.[fam]?.id
+      // 문자열 · 같은 계열 · 내장 값보다 옛 판이 아닌 것만(장부가 실수로 옛 판을 가리켜도 내려가지 않게)
+      if (typeof id === 'string' && CODEX_ID_RE.exec(id)?.[1] === fam && codexVersionAtLeast(id, CODEX_MODEL_FALLBACK[fam])) { map[fam] = id; read.add(fam) }
     }
   } catch { /* 장부 없음·깨짐 → 내장 표 */ }
-  return { map, source }
+  const missing = Object.keys(CODEX_MODEL_FALLBACK).filter((f) => !read.has(f))
+  return { map, source: read.size ? path : 'builtin', path, missing }
 }
 
 /** `gpt-<판>-<계열>` 이면 같은 계열의 최신 id 로 · 그 밖(`gpt-5-codex`·빈 값·모르는 계열)은 그대로. */
 export function resolveCodexModel(model, map) {
   const s = String(model ?? '')
   const fam = CODEX_ID_RE.exec(s)?.[1]
-  return (fam && map?.[fam]) || s
+  return (fam && Object.hasOwn(CODEX_MODEL_FALLBACK, fam) && map?.[fam]) || s
 }
 
 /** 명령 — **실행파일과 argv 를 분리**한다(#6 · 셸 문자열 결합 없음). 역할이 샌드박스를 정한다.

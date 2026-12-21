@@ -100,7 +100,9 @@ export function crossReviewResult(manifest) {
   // claude 끼리는 여전히 미달(print 어댑터가 열람 증거를 못 낸다) · 모델 기록이 한쪽이라도 없으면 codex 끼리도 미달.
   const modelName = (m) => str(m).replace(/^codex:/, '')
   const devM = modelName(manifest?.workers?.dev?.model), revM = modelName(review.model)
-  const codexPair = devP === 'codex' && revP === 'codex' && Boolean(devM) && Boolean(revM) && devM !== revM
+  // (2026-12-21) 같은 계열(gpt-5.6-sol 과 gpt-6.2-sol)은 실행 때 판 장부의 같은 id 로 돈다 — 계열로 비교한다.
+  const fam = (m) => /^gpt-\d+(?:\.\d+)*-([a-z]+)$/.exec(m)?.[1] ?? m
+  const codexPair = devP === 'codex' && revP === 'codex' && Boolean(devM) && Boolean(revM) && fam(devM) !== fam(revM)
   // 👤 2026-11-18 claudeCross: 매니페스트에 실린 예외 설정(reviewPolicy.claudeCross · 엔진이 켜진 때만 적는다) 아래에서
   // Claude 구현(dev 목록) → 지정 Claude 검토 모델인 짝만 다른 눈이다. 설정 기록 없음·같은 모델·목록 밖·모델 기록 누락은 종전대로 미달.
   const claudePair = devP === 'claude' && revP === 'claude' && claudePairCross(manifest?.reviewPolicy?.claudeCross, devM, revM)

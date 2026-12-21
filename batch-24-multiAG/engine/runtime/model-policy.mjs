@@ -29,7 +29,9 @@ export function codexDevPolicy(policy = null) {
 /** 이 위험도의 구현을 Codex 에 줄 수 있는가(정책이 켜져 있고 상한 안). */
 export const codexDevAllowed = (risk, policy = null) => { const p = codexDevPolicy(policy); return p.enabled && Number(risk ?? 0) <= p.maxRisk; };
 /** codex 끼리의 교차 — 제공자가 같아도 **모델**이 다르면(sol ≠ astra) 다른 눈으로 인정한다. */
-export const codexPairCross = (a, b) => providerOf(canonicalModel(a)) === 'codex' && providerOf(canonicalModel(b)) === 'codex' && canonicalModel(a) !== canonicalModel(b);
+/** codex 계열(sol·astra·terra) — 실행 때 같은 계열은 판 장부의 같은 최신 id 로 돌므로(2026-12-21) 이름이 아니라 계열로 비교한다. */
+export const codexFamily = (m) => { const c = canonicalModel(m); return /^codex:gpt-\d+(?:\.\d+)*-([a-z]+)$/.exec(c)?.[1] ?? c; };
+export const codexPairCross = (a, b) => providerOf(canonicalModel(a)) === 'codex' && providerOf(canonicalModel(b)) === 'codex' && codexFamily(a) !== codexFamily(b);
 
 /** Claude 끼리의 교차 — 👤 2026-11-18 「코덱스 주간 한도 소진 · 코덱스 사용은 중단하고 fable 로 대체」.
  *  설정 `modelPolicy.claudeCross = { enabled, review, dev }` 가 켜져 있을 때만, **구현 모델이 dev 목록의 Claude 모델이고
