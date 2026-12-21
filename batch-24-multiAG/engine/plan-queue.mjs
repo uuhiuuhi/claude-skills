@@ -541,6 +541,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // 실패해도 throw 하지 않는다(밤이 서면 안 된다): 걸린 스토리만 빼고 사유를 큐에 남긴다.
   // 걸린 스토리를 뺀 뒤 남은 계획으로 **다시** 검증한다 — 앞 배치 선행이 빠지면 뒤 배치 후속은 첫 검증 때
   // 「같은 계획에서 먼저 돈다」 경고만 받아 선행 없이 남았다(2026-12-21 BarosBid 4-4 ③). 매 판 1건 이상 빠져야 다시 돈다.
+  // 이번 검증에서 뺀 키는 선행 충족으로 치지 않는다 — full 모드는 review 도 충족이라 빠진 review 선행의 후속이 남았다(sol 6.2 지적).
+  const droppedKeys = new Set()
   const check = () => validatePlan(
     { batches: batches.map((b) => ({ stories: b.map((c) => c.key), stages: b[0].stages, ...(modelsForBatch(b[0].kind, b) ? { models: modelsForBatch(b[0].kind, b) } : {}) })) },
     buildDag({
@@ -549,7 +551,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     }),
     {
       knownKeys: allRows.map((r) => r.key),
-      doneKeys: depSatisfiedKeys,
+      doneKeys: depSatisfiedKeys.filter((k) => !droppedKeys.has(k)),
       epicOrder: EPIC_ORDER_EFF,
       currentEpic,
       parallelAllow: PARALLEL_ALLOW,
@@ -557,6 +559,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       batchMax: Math.max(1, Math.min(6, Number(cfg.workers?.batchSize) || 2)),
     },
   )
+  // validation: ok = 첫 검증 결과(false = 검증으로 뺀 스토리가 있다) · errors = 모든 회차의 제외 사유 · warnings = **최종 계획** 기준
   const validation = check()
   for (let round = validation; !round.ok;) {
     const bad = new Map()
@@ -565,13 +568,14 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     for (let i = batches.length - 1; i >= 0; i--) {
       const keep = batches[i].filter((c) => !bad.has(c.key))
       if (keep.length === batches[i].length) continue
-      for (const c of batches[i]) if (bad.has(c.key)) { exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key), 'other'); dropped++ }
+      for (const c of batches[i]) if (bad.has(c.key)) { exclude(c.key, '계획 검증 실패 — ' + bad.get(c.key), 'other'); droppedKeys.add(c.key); dropped++ }
       if (keep.length > 0) batches[i] = keep
       else batches.splice(i, 1)
     }
     if (dropped === 0) break
     round = check()
-    if (round !== validation) validation.errors.push(...round.errors.filter((e) => !validation.errors.some((v) => v.code === e.code && v.key === e.key)))
+    validation.errors.push(...round.errors.filter((e) => !validation.errors.some((v) => v.code === e.code && v.key === e.key)))
+    validation.warnings = round.warnings
   }
 
   const KIND_LABEL = { recovery: (c) => '회수(' + c.status + ')', closeout: () => '마감 재검수(review→done 후보 · 규칙 10)', new: () => '신규(backlog)' }
