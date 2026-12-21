@@ -158,6 +158,8 @@ test('⑤ 편성 0 — 유효 관측만 셈(리허설·검증 실패·오류 수
   assert.equal(pl.invalid['리허설'], 1); assert.equal(pl.invalid['validation 「fail」'], 1); assert.equal(pl.invalid['키 없는 오류 수 모름'], 1)
   assert.equal(pl.invalid['미래 시각'], 1, '미래 시각 관측은 판정에서 뺀다')
   assert.ok(pl.pickedZeroDays.includes(localDay(NOW - 30 * 60000)))
+  const lastDay = pl.lastByDay.at(-1) // O3: 날짜별 마지막 유효 관측(리허설·검증 실패 줄은 안 들어감)
+  assert.equal(lastDay.day, localDay(NOW - 30 * 60000)); assert.equal(lastDay.picked, 0); assert.deepEqual(lastDay.cls, { 3: 1 }); assert.equal(lastDay.runId, 'r30')
   assert.equal(pl.last.stale24h, false)
   assert.equal(pl.currentSnapshot.usableForJudgement, false, '리허설이 덮어쓴 스냅샷은 판정에 못 씀')
 })

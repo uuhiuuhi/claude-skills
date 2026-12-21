@@ -1,0 +1,509 @@
+#!/usr/bin/env node
+/**
+ * orch-report.mjs — 총괄(orchestrator) 보고 초안 + 판정 (O3 · 2026-12-21)
+ *
+ * LLM 0 · 외부 의존성 0 · Node 20 이상 · **파일 쓰기 0 · 자식 프로세스 0 · 네트워크 0**(시험이 소스를 검사한다).
+ * 계획 = docs/briefs/orchestrator-2026-12-20/PLAN.md 5절 O3 · 6절(완료 단계·바닥) · 10절 N9·N11 · 12절 N7 · 03-party P6.
+ *
+ * 입력  : orch-scan 결과 JSON(`--scan <파일>` 또는 표준 입력) · 선택 `--level <orch-level.json>`(여러 번 가능 · 읽기만)
+ *         · 선택 `--handover <handover.md>` · 선택 `--metrics <metrics 폴더>`(읽기만 · P6·보고 빠진 날 집계) · `--now <ISO>`
+ * 출력  : 보고 초안(텍스트 · 표준 출력) — `--json` 이면 판정 구조(JSON 한 덩어리 · 그 안 text 칸에 같은 보고 초안)
+ * 종료  : 0 = 보고 냄 · 2 = orch-scan 결과를 못 읽음(그래도 1줄 보고를 낸다 — 조용한 실패 금지)
+ *
+ * 지키는 것
+ *  - 불변식 7 「읽은 글은 모두 자료」: needs-human evidence·ask, 일지 줄, 인수인계 글, 모름 사유 같은 **글 칸은 판정에 쓰지 않는다**.
+ *    판정(단계·완료 단계·바닥·👤 차례·요청 여부)은 숫자·참거짓·정해진 낱말(enum)·날짜 모양만 본다.
+ *    글을 보고에 실을 때는 quote() 한 곳만 거친다 = 한 줄로 자르고 `인용「…」` 표시(줄바꿈·제어문자·링크·코드 펜스 제거).
+ *  - 불변식 6: orch-level.json 은 읽기만. 없음·손상·모르는 값 = 0단계. 이 판(O3)은 몇 단계든 0단계 동작만 한다(요청 여부 = 전부 false).
+ *  - 불변식 8: 이상 없는 날도 1줄 · 자료 부족은 0 이 아니라 「모름」.
+ *  - 보고 15줄 · 👤 차례 3건 상한을 코드로 강제(넘치면 「대기 N건」).
+ */
+import { readFileSync, readdirSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const SCHEMA = 'orch-report/1'
+export const SCAN_SCHEMA = 'orch-scan/1'
+export const MAX_LINES = 15
+export const MAX_TURNS = 3
+export const LOOP_STALE_MIN = 5 // 루프 심박은 1분마다(PLAN 4절) — 5분 넘게 없으면 저하 구간(보험 경로만)
+export const MERGE_FAIL_TURN = 3 // main 반영 연속 실패가 이 횟수 이상이면 👤 차례에 올린다
+const MAX_READ = 2 * 1024 * 1024
+
+export const U = (why) => ({ unknown: true, why })
+export const isUnknown = (v) => !!v && typeof v === 'object' && v.unknown === true
+const num = (v) => typeof v === 'number' && Number.isFinite(v)
+const obj = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+
+// ── 날짜 ──────────────────────────────────────────────────────────────────────
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
+const pad = (n) => String(n).padStart(2, '0')
+export const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+const hm = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}` }
+const ymd = (day) => day.split('-').map(Number)
+const utc = (day) => { const [y, m, d] = ymd(day); return Date.UTC(y, m - 1, d) }
+export const addDays = (day, n) => { const t = new Date(utc(day) + n * 86400000); return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}` }
+export const diffDays = (from, to) => Math.round((utc(to) - utc(from)) / 86400000)
+const DOW = ['일', '월', '화', '수', '목', '금', '토']
+const dowOf = (day) => new Date(utc(day)).getUTCDay()
+const md = (day) => day.slice(5)
+const isoMs = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
+const dur = (min) => (!num(min) ? '모름' : min < 90 ? `${Math.max(0, Math.round(min))}분` : min < 48 * 60 ? `${Math.round(min / 60)}시간` : `${Math.round(min / 1440)}일`)
+
+// ── 읽은 글 다루기(불변식 7) ───────────────────────────────────────────────────
+/** 글을 한 줄로: 제어문자·줄바꿈·보이지 않는 글자 제거 · 링크·코드 펜스·꺾쇠·인용 괄호 무력화 · max 글자에서 자름. */
+export function oneLine(text, max = 60) {
+  let s = typeof text === 'string' ? text : num(text) ? String(text) : text == null ? '' : '(글 아님)'
+  s = s.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, '')
+    .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
+    .replace(/!?\[([^\]]*)\]\(([^)]*)\)/g, '$1') // [글](주소) → 글
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '(링크 생략)').replace(/\bwww\.\S+/gi, '(링크 생략)')
+    .replace(/[`~]/g, "'").replace(/\[/g, '〔').replace(/\]/g, '〕').replace(/</g, '‹').replace(/>/g, '›')
+    .replace(/「/g, '『').replace(/」/g, '』').replace(/[*|#]/g, '')
+    .replace(/\s+/g, ' ').trim()
+  const cp = [...s]
+  return cp.length > max ? `${cp.slice(0, max).join('').trimEnd()}…` : s
+}
+/** 보고에 글을 싣는 유일한 문 — 늘 `인용「…」` 로 감싼다. */
+export const quote = (text, max = 60) => `인용「${oneLine(text, max) || '(빈 글)'}」`
+/** 정해진 모양의 낱말만 통과(프로젝트 이름·kind 같은 짧은 식별자) — 아니면 null. */
+const token = (v, re = /^[\w가-힣.:-]{1,32}$/u) => (typeof v === 'string' && re.test(v) && v !== '__proto__' ? v : null)
+const cut = (line, max = 150) => { const cp = [...line]; return cp.length > max ? `${cp.slice(0, max - 1).join('')}…` : line }
+
+// ── 권한 단계(읽기만) ─────────────────────────────────────────────────────────
+/** orch-level.json 글 → { state, level, gen }. 없음·손상·모르는 값 = 0단계(불변식 6). level 은 0~3 정수(숫자 타입)만 인정. */
+export function parseLevel(raw) {
+  if (raw === null || raw === undefined) return { state: 'missing', level: 0, gen: null }
+  let doc
+  try { doc = JSON.parse(String(raw).replace(/^\uFEFF/, '')) } catch { return { state: 'broken', level: 0, gen: null } }
+  if (!obj(doc)) return { state: 'broken', level: 0, gen: null }
+  const gen = Number.isInteger(doc.gen) && doc.gen >= 0 ? doc.gen : null
+  if (!Number.isInteger(doc.level) || doc.level < 0 || doc.level > 3) return { state: 'unknown-value', level: 0, gen }
+  return { state: 'ok', level: doc.level, gen }
+}
+export function readLevelFile(path) {
+  let raw = null
+  try { raw = readFileSync(path, 'utf8') } catch (e) { if (e?.code !== 'ENOENT') return { state: 'broken', level: 0, gen: null } }
+  return raw !== null && raw.length > MAX_READ ? { state: 'broken', level: 0, gen: null } : parseLevel(raw)
+}
+/** 여러 프로젝트의 단계 기록 → 가장 낮은 값(하나라도 없음·손상이면 0). 경로를 안 주면 0단계. */
+export function effectiveLevel(levels) {
+  const list = Array.isArray(levels) ? levels : []
+  const eff = list.length ? Math.min(...list.map((l) => (l?.state === 'ok' && Number.isInteger(l.level) ? l.level : 0))) : 0
+  const count = (s) => list.filter((l) => l?.state === s).length
+  return { effective: eff, files: list.length, ok: count('ok'), missing: count('missing'), broken: count('broken') + count('unknown-value'), gens: list.map((l) => l?.gen ?? null) }
+}
+
+// ── 인수인계 파일(자료) ───────────────────────────────────────────────────────
+/** orch-record 가 쓴 handover.md 를 읽는다. 숫자 칸은 숫자 모양일 때만, 글 칸은 글 그대로(보고에 실을 땐 quote). */
+export function parseHandover(text) {
+  const r = { date: null, conclusion: null, userTurns: null, realStopPushes: null, testPushes: null, decisionsWaiting: null, remaining: [] }
+  if (typeof text !== 'string') return r
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
+  const first = (re) => { for (const l of lines) { const m = re.exec(l); if (m) return m } return null }
+  const n = (s) => (s !== undefined && /^\d{1,4}$/.test(s) ? Number(s) : null)
+  r.date = first(/^- 날짜: (\d{4}-\d{2}-\d{2})\s*$/)?.[1] ?? null
+  r.conclusion = first(/^- 결론: (.+)$/)?.[1] ?? null
+  r.userTurns = n(first(/^- 👤 말 건 횟수: (\d{1,4})\s*$/)?.[1])
+  const push = first(/^- 실제 정지 푸시: (\d{1,4}|모름) · 시험 푸시: (\d{1,4}|모름)\s*$/)
+  r.realStopPushes = n(push?.[1]); r.testPushes = n(push?.[2])
+  r.decisionsWaiting = n(first(/^- 결정 대기: (\d{1,4})\s*$/)?.[1])
+  const at = lines.findIndex((l) => /^- 남은 일:\s*$/.test(l))
+  if (at >= 0) for (let i = at + 1; i < lines.length && r.remaining.length < 20; i++) { const m = /^ {2}- (.+)$/.exec(lines[i]); if (!m) break; r.remaining.push(m[1]) }
+  return r
+}
+
+// ── 날짜별 기록(metrics · 읽기만) ─────────────────────────────────────────────
+/** metrics 폴더에서 최근 back 일의 P6 재료만 읽는다. 못 읽은 날은 빠진 것으로 둔다(0 으로 채우지 않음). */
+export function loadMetrics(dir, today, back = 14) {
+  let names
+  try { names = readdirSync(dir) } catch { return { given: true, readable: false, firstDay: null, days: [], records: [] } }
+  const days = names.map((n) => /^(\d{4}-\d{2}-\d{2})\.json$/.exec(n)?.[1]).filter(Boolean).sort()
+  const records = []
+  const cnt = (v) => (Number.isInteger(v) && v >= 0 ? v : null)
+  for (const day of days.filter((d) => d >= addDays(today, -back) && d <= today)) {
+    try {
+      const raw = readFileSync(join(dir, `${day}.json`), 'utf8')
+      if (raw.length > MAX_READ) continue
+      const p6 = JSON.parse(raw.replace(/^\uFEFF/, ''))?.p6
+      if (!obj(p6)) continue
+      records.push({ day, userTurns: cnt(p6.userTurns), realStopPushes: cnt(p6.realStopPushes), testPushes: cnt(p6.testPushes), decisionsWaiting: cnt(p6.decisionsWaiting) })
+    } catch { /* 그날 기록 못 읽음 = 빠진 날 */ }
+  }
+  return { given: true, readable: true, firstDay: days[0] ?? null, days, records }
+}
+
+// ── P6 집계(03-party P6 · DECISIONS D6) ───────────────────────────────────────
+/**
+ * records: [{ day, userTurns, realStopPushes, testPushes, decisionsWaiting }] (모르는 칸 = null)
+ * 전환(매일 → 주 1회) = 어제까지 7일 연속: 말 건 날 ≤1 ∧ 실제 정지 푸시 ≤1(시험 푸시 제외) ∧ 결정 대기 0 · 0단계 운영 14일 뒤부터.
+ * 복귀(주 1회 → 매일) 신호 = 이번 주(월요일~오늘) 실제 정지 푸시 ≥2 또는 지금 결정 대기 ≥3.
+ * 모르는 날이 끼면 「모름」(이미 아닌 것이 확실하면 false). 총괄은 **제안만** — mode.json 은 👤 몫.
+ */
+export function p6Tally(records, { today, decisionsNow = null, firstDay = null } = {}) {
+  const by = new Map((Array.isArray(records) ? records : []).filter((r) => r && DAY_RE.test(r.day ?? '')).map((r) => [r.day, r]))
+  const win = Array.from({ length: 7 }, (_, i) => addDays(today, i - 7)) // 오늘-7 … 어제
+  const cell = (day, k) => { const v = by.get(day)?.[k]; return Number.isInteger(v) && v >= 0 ? v : null }
+  let talkedDays = 0; let realStopPushes = 0; let testPushes = 0; let decisionZeroDays = 0; let decisionBusyDays = 0; const missing = new Set()
+  for (const d of win) {
+    const t = cell(d, 'userTurns'); const p = cell(d, 'realStopPushes'); const w = cell(d, 'decisionsWaiting')
+    if (t === null || p === null || w === null) missing.add(d)
+    if (t !== null && t >= 1) talkedDays++
+    if (p !== null) realStopPushes += p
+    testPushes += cell(d, 'testPushes') ?? 0
+    if (w === 0) decisionZeroDays++; else if (w !== null) decisionBusyDays++
+  }
+  const operatedDays = firstDay && DAY_RE.test(firstDay) ? diffDays(firstDay, today) : null
+  const no = []
+  if (talkedDays >= 2) no.push(`말 건 날 ${talkedDays}일`)
+  if (realStopPushes >= 2) no.push(`실제 정지 푸시 ${realStopPushes}건`)
+  if (decisionBusyDays > 0) no.push(`결정 대기 있던 날 ${decisionBusyDays}일`)
+  if (operatedDays !== null && operatedDays < 14) no.push(`운영 ${operatedDays}일째(14일 뒤부터 판단)`)
+  const unknown = []
+  if (missing.size) unknown.push(`기록 ${7 - missing.size}/7일`)
+  if (operatedDays === null) unknown.push('운영 시작일 모름')
+  const weeklyEligible = no.length ? false : unknown.length ? U(unknown.join(' · ')) : true
+  // 복귀 신호
+  const monday = addDays(today, -((dowOf(today) + 6) % 7))
+  let weekPushes = 0; let weekMissing = 0
+  for (let d = monday; d <= today; d = addDays(d, 1)) { const p = cell(d, 'realStopPushes'); if (p === null) { if (d < today) weekMissing++ } else weekPushes += p }
+  const dn = Number.isInteger(decisionsNow) && decisionsNow >= 0 ? decisionsNow : null
+  const returnSignal = weekPushes >= 2 || (dn !== null && dn >= 3) ? true : weekMissing > 0 || dn === null ? U('이번 주 기록 일부 없음') : false
+  return {
+    window: { from: win[0], to: win[6] }, talkedDays, realStopPushes, testPushes, decisionZeroDays, missingDays: [...missing], operatedDays,
+    weeklyEligible, notEligibleWhy: no, returnSignal, weekPushes, decisionsNow: dn,
+  }
+}
+
+// ── 바닥·완료 단계(PLAN 6절 · 10절 N11 · 12절 N7) ──────────────────────────────
+const clsCount = (cls, k) => (obj(cls) && num(cls[k]) ? cls[k] : 0)
+const clsOnly = (cls, allowed) => obj(cls) && Object.entries(cls).every(([k, v]) => allowed.includes(k) || !(num(v) ? v > 0 : true))
+/** 일감 바닥 = 최근 유효 관측 2라운드 연속 picked 0 ∧ 선행 대기(cls 1)·일일 상한(other)·체인 보류(cls 생략)가 없음. 사람 결정 없어 바닥 = 바닥 ∧ cls 3 ≥ 1. */
+export function floorState(planner) {
+  const unk = (why) => ({ floor: U(why), humanFloor: U(why) })
+  if (!obj(planner) || isUnknown(planner) || planner.status !== 'ok') return unk('편성 관측 모름')
+  if (planner.last?.stale24h !== false) return unk('최신 편성 기록이 24시간 넘게 낡음')
+  const two = (Array.isArray(planner.recent) ? planner.recent : []).slice(-2)
+  if (two.length < 2) return unk('유효 관측 2라운드 미만')
+  if (!two.every((o) => obj(o) && num(o.picked) && obj(o.cls))) return unk('관측 칸 모름')
+  const floor = two.every((o) => o.picked === 0 && clsOnly(o.cls, ['2', '3', 'scope']))
+  return { floor, humanFloor: floor && clsCount(two[1].cls, '3') >= 1 }
+}
+
+const DONE_STATUS = new Set(['done', 'cancelled', 'canceled'])
+export const STAGE_LABEL = { 'in-progress': '진행 중', unknown: '판정 불가', exhausted: '자동 편성 소진', 'human-wait': '사람 몫 대기', 'entry-ok': '입장 조건 4/4', 'handover-ready': '인계 가능' }
+const ENTRY_NAME = { c1: '①전부 done', c2: '②마지막 운영 반영', c3: '③러너 정지', c4: '④작업 트리·origin' }
+const tri = (ok, note) => ({ ok, note })
+const all3 = (list) => (list.some((x) => x === false) ? false : list.some((x) => x !== true) ? U('재료 일부 모름') : true)
+
+/** last-check 입장 조건 4개(last-check/SKILL.md:12) — 읽어서 대조만. 각 조건 = true / false / 「모름」. */
+export function entryConditions(p) {
+  const c = {}
+  // ① 취소 뺀 전부 done (「보류 확정」은 기계가 알 표식이 없어 남아 있으면 미충족으로 본다 — 👤 확인)
+  if (!obj(p.stories) || isUnknown(p.stories)) c.c1 = tri(U('상태표 모름'), '상태표 모름')
+  else { const left = Object.entries(p.stories).filter(([k]) => !DONE_STATUS.has(k)).reduce((s, [, v]) => s + (num(v) ? v : 0), 0); c.c1 = tri(left === 0, left ? `done 아닌 스토리 ${left}건` : '전부 done') }
+  // ② 개발선이 있으면(운영선 방식) 마지막 릴리스가 운영에 나감
+  const rel = obj(p.release) && !isUnknown(p.release) ? p.release : null
+  const g = rel && obj(rel.gitrunner) && !isUnknown(rel.gitrunner) ? rel.gitrunner : null
+  const zero = (v) => (num(v) ? v === 0 : U('모름'))
+  if (!rel) c.c2 = tri(U('반영 상태 모름'), '반영 상태 모름')
+  else if (rel.mode !== 'ops-line') c.c2 = tri(rel.mode === 'main-merge' || rel.mode === 'gitrunner-window' ? true : U('반영 방식 모름'), '개발선 없음(해당 없음)')
+  else c.c2 = tri(all3([g ? zero(g.queue) : U(''), g ? zero(g.running) : U(''), g ? zero(g.held) : U(''), rel.lastSuccessMatchesRemote?.match === true ? true : rel.lastSuccessMatchesRemote?.match === false ? false : U('')]), '운영선 깃러너 대기 0 · 마지막 성공 = 원격 main')
+  // ③ 러너 정지(lock 없음 ∧ 예약 꺼짐)
+  const lock = p.liveness?.lock; const task = token(p.watchdog?.task)
+  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), task === 'Disabled' ? true : task === null ? U('') : false]), 'lock 없음 · 예약 꺼짐')
+  // ④ 작업 트리 깨끗 · origin 과 같음(현황판 지표 — 안 돌렸으면 모름 · 운영선 방식은 개발선 origin 대조 재료가 없어 모름)
+  const git = obj(p.devStatus) && !isUnknown(p.devStatus) ? p.devStatus.git : null
+  if (!obj(git)) c.c4 = tri(U('현황판 안 돌림'), '현황판 안 돌림')
+  else if (num(git.dirty) && git.dirty > 0) c.c4 = tri(false, `미커밋 변경 ${git.dirty}`)
+  else if (rel?.mode === 'ops-line') c.c4 = tri(U('개발선 origin 대조 재료 없음'), '개발선 origin 대조는 러너 창 확인')
+  else c.c4 = tri(all3([zero(git.dirty), zero(git.ahead), zero(git.behind)]), 'origin/main 과 같음')
+  const keys = Object.keys(ENTRY_NAME)
+  return { ...c, met: keys.filter((k) => c[k].ok === true).length, unmet: keys.filter((k) => c[k].ok === false).map((k) => ENTRY_NAME[k]), unknown: keys.filter((k) => isUnknown(c[k].ok)).map((k) => ENTRY_NAME[k]) }
+}
+
+/** 반영 증거(6절 「인계 가능」) — 프로젝트별 방식대로. 최신 근거가 없으면 「모름」(= 보류). */
+export function releaseEvidence(p) {
+  const rel = obj(p.release) && !isUnknown(p.release) ? p.release : null
+  if (!rel) return U('반영 상태 모름')
+  const g = obj(rel.gitrunner) && !isUnknown(rel.gitrunner) ? rel.gitrunner : null
+  const zero = (v) => (num(v) ? v === 0 : U('모름'))
+  const yes = (v) => (v === true ? true : v === false ? false : U('모름'))
+  if (rel.mode === 'main-merge') return all3([yes(rel.lastSuccessMatchesRemote), obj(rel.mainMerge) && !isUnknown(rel.mainMerge) ? zero(rel.mainMerge.failsSinceSuccess) : U(''), yes(rel.tipInRemoteMain)])
+  if (rel.mode === 'gitrunner-window') return all3([yes(rel.tipInRemoteMain), ...['queue', 'waiting', 'running', 'held'].map((k) => (g ? zero(g[k]) : U('')))])
+  if (rel.mode === 'ops-line') return all3([yes(rel.lastSuccessMatchesRemote?.match), ...['queue', 'running', 'held'].map((k) => (g ? zero(g[k]) : U('')))])
+  return U('반영 방식 모름')
+}
+
+/**
+ * 완료 단계 판정(프로젝트 하나 · orch-scan 의 프로젝트 객체를 그대로 받는다).
+ * 「자동 편성 소진」 = 서로 다른 3일의 최신 유효 편성 기록이 모두 picked 0 ∧ cls 가 명시적으로 3 또는 scope 만
+ *   ∧ 미처리 일감 요청 0 ∧ 활성 needs-human 0 ∧ 회고 대기 0. 하나라도 확실히 아니면 「진행 중」, 재료가 모자라면 「판정 불가」.
+ * (리허설·검증 실패·키 없는 오류 관측은 orch-scan 이 유효 관측에서 이미 뺀다 — planner.lastByDay 는 유효 관측뿐.)
+ */
+export function completionStage(p) {
+  const no = []; const unknown = []
+  const out = (stage, extra = {}) => ({ stage, label: STAGE_LABEL[stage], notYet: no, unknown, humanItems: 0, entry: null, evidence: null, ...extra })
+  if (!obj(p) || p.pairOk !== true) { unknown.push('프로젝트 자료 모름'); return out('unknown') }
+  const pl = p.planner
+  let humanItems = 0
+  if (!obj(pl) || isUnknown(pl) || pl.status !== 'ok') unknown.push('편성 관측 모름')
+  else {
+    if (pl.last?.stale24h !== false) unknown.push('최신 편성 기록이 24시간 넘게 낡음')
+    if (!Array.isArray(pl.lastByDay)) unknown.push('날짜별 편성 기록 없음')
+    else {
+      const byDay = new Map()
+      for (const x of pl.lastByDay) if (obj(x) && DAY_RE.test(x.day ?? '')) byDay.set(x.day, x)
+      const top = [...byDay.keys()].sort().reverse().slice(0, 3).map((d) => byDay.get(d))
+      for (const x of top) {
+        if (!num(x.picked) || !obj(x.cls)) { unknown.push(`${md(x.day)} 편성 기록 칸 모름`); continue }
+        if (x.picked !== 0) no.push(`${md(x.day)} 편성 ${x.picked}건`)
+        else if (!clsOnly(x.cls, ['3', 'scope'])) no.push(`${md(x.day)} 사람 몫·범위 밖이 아닌 제외(선행·단계 B·상한·표식 없음)`)
+      }
+      if (top.length < 3) unknown.push(`유효 편성 기록 ${top.length}일(서로 다른 3일 필요)`)
+      if (top[0] && obj(top[0].cls)) humanItems = clsCount(top[0].cls, '3')
+    }
+  }
+  const fq = p.feedQueues
+  if (!obj(fq) || isUnknown(fq) || !num(fq.pending)) unknown.push('일감 요청 대기열 모름'); else if (fq.pending > 0) no.push(`미처리 일감 요청 ${fq.pending}건`)
+  const nh = p.needsHuman
+  if (obj(nh) && nh.status === 'active') no.push('활성 needs-human 있음')
+  else if (!obj(nh) || isUnknown(nh) || !['empty', 'resolved'].includes(nh.status) || nh.stale !== false) unknown.push('needs-human 모름(미설치·읽기 오류·낡음)')
+  const rt = p.retro
+  if (!obj(rt) || isUnknown(rt) || !num(rt.waitingTotal)) unknown.push('회고 대기 모름'); else if (rt.waitingTotal > 0) no.push(`회고 대기 ${rt.waitingTotal}건`)
+  if (no.length) return out('in-progress')
+  if (unknown.length) return out('unknown')
+  if (humanItems >= 1) return out('human-wait', { humanItems })
+  const entry = entryConditions(p)
+  if (entry.met < 4) return out('exhausted', { entry })
+  const evidence = releaseEvidence(p)
+  return out(evidence === true ? 'handover-ready' : 'entry-ok', { entry, evidence })
+}
+
+// ── 프로젝트 한 줄 + 👤 차례 ──────────────────────────────────────────────────
+const SEV = ['low', 'medium', 'high', 'critical']
+const UNKNOWN_GROUP = { watchdog: '감시자', liveness: '살아 있음', devStatus: '현황판', stories: '상태표', doneByDay: 'done 집계', handoffs: '손 넘김', planner: '편성 관측', needsHuman: 'needs-human', feedQueues: '일감 대기열', retro: '회고', release: '반영' }
+/** 객체 안 「모름」 위치(경로 마디 배열) — 일부러 끈 것(--no-devstatus · --no-network)은 세지 않는다. */
+function unknownPaths(v, path = [], acc = []) {
+  if (isUnknown(v)) { if (v.why !== '--no-devstatus' && v.why !== '--no-network') acc.push(path); return acc }
+  if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) unknownPaths(x, [...path, k], acc)
+  return acc
+}
+
+function projectView(p, i, nowMs) {
+  const id = token(p?.id) ?? `p${i + 1}`
+  const name = token(p?.name, /^[\w가-힣 .-]{1,24}$/u) ?? id
+  const v = { id, name, state: 'ok', line: '', turns: [], stage: completionStage(p), floor: { floor: U('모름'), humanFloor: U('모름') }, numbers: {}, unknownCount: 0, activeItems: 0 }
+  const turn = (pri, kind, text) => v.turns.push({ pri, project: id, kind, text: cut(`[${name}] ${text}`) })
+  if (!obj(p) || p.pairOk !== true) {
+    v.state = 'broken'
+    v.line = `${name}: ⚠ 설정 고장 — 상태를 못 읽음(전부 모름)`
+    turn(20, 'config', '설정 고장 — 경로 짝이 어긋나 상태를 못 읽음(총괄 projects.json 과 러너 설정 대조)')
+    v.unknownCount = 1
+    return v
+  }
+  v.floor = floorState(p.planner)
+  v.unknownCount = unknownPaths(p).length
+  const parts = []
+  // 상태 낱말
+  const nh = obj(p.needsHuman) ? p.needsHuman : {}
+  const wd = obj(p.watchdog) ? p.watchdog : {}
+  const items = nh.status === 'active' && Array.isArray(nh.items) ? nh.items.filter(obj) : []
+  v.activeItems = items.length
+  const wdAt = typeof wd.verdictAt === 'string' ? /^\d{4}-(\d{2}-\d{2}) (\d{2}:\d{2})/.exec(wd.verdictAt) : null
+  if (items.length) { v.state = 'stop'; parts.push(`⛔ 정지 ${items.length}건`) }
+  else if (wd.status === 'watchdog-stopped') { v.state = 'warn'; parts.push(`⚠ 감시자 멈춤(${wdAt ? `${wdAt[1]} ${wdAt[2]} 이후` : '마지막 판정 시각 모름'})`) }
+  else if (isUnknown(p.needsHuman) || nh.status === 'read-error') { v.state = 'warn'; parts.push('⚠ 경보 재료(needs-human) 못 읽음') }
+  else if (nh.stale === true) { v.state = 'warn'; parts.push(`⚠ 감시자 심박 낡음(${dur(nh.ageMin)})`) }
+  else if (isUnknown(p.watchdog) || isUnknown(wd.verdict)) parts.push('감시자 판정 모름')
+  else if (wd.verdict === 'ok') parts.push('정상')
+  else parts.push(`감시자 판정 ${quote(wd.verdict, 24)}`)
+  if (p.liveness?.lock?.dead === true) parts.push('죽은 잠금 남음')
+  // 숫자
+  const yday = localDay(nowMs - 86400000)
+  const d = p.doneByDay?.diff?.[yday]; const avg = p.doneByDay?.avgFullDays
+  v.numbers.doneYesterday = num(d) ? d : null; v.numbers.doneAvg = num(avg) ? avg : null
+  parts.push(`어제 done ${num(d) ? (d > 0 ? `+${d}` : d) : '모름'}${num(avg) ? `(평균 ${avg}/일)` : ''}`)
+  const left = obj(p.stories) && !isUnknown(p.stories) ? Object.entries(p.stories).filter(([k]) => !DONE_STATUS.has(k)).reduce((s, [, n]) => s + (num(n) ? n : 0), 0) : null
+  v.numbers.remaining = left
+  parts.push(`남음 ${left ?? '모름'}`)
+  const pend = p.feedQueues?.pending; if (num(pend) && pend > 0) parts.push(`일감 요청 대기 ${pend}`)
+  v.numbers.feedPending = num(pend) ? pend : null
+  const rw = p.retro?.waitingTotal; if (num(rw) && rw > 0) parts.push(`회고 대기 ${rw}`)
+  v.numbers.retroWaiting = num(rw) ? rw : null
+  const z = p.planner?.consecutivePickedZero
+  if (v.floor.floor === true) parts.push('일감 바닥'); else if (num(z) && z >= 2) parts.push(`편성 0 연속 ${z}회`)
+  const rel = obj(p.release) && !isUnknown(p.release) ? p.release : {}
+  const fails = rel.mainMerge?.failsSinceSuccess; if (num(fails) && fails > 0) parts.push(`main 반영 실패 ${fails}회 연속`)
+  const held = rel.gitrunner?.held; if (num(held) && held > 0) parts.push(`깃러너 멈춘 요청 ${held}`)
+  // 완료 단계
+  const st = v.stage
+  if (st.stage === 'exhausted') parts.push(`완료 단계: 자동 편성 소진 · 입장 조건 ${st.entry.met}/4${st.entry.unmet.length ? ` · 미충족 ${st.entry.unmet.join(' ')}` : ''}${st.entry.unknown.length ? ` · 모름 ${st.entry.unknown.join(' ')}` : ''}`)
+  else if (st.stage === 'entry-ok') parts.push(`완료 단계: 입장 조건 4/4 · 반영 증거 ${st.evidence === false ? '미충족' : '모름(보류)'}`)
+  else if (st.stage === 'human-wait' || st.stage === 'handover-ready') parts.push(`완료 단계: ${st.label}`)
+  else if (st.stage === 'unknown' && p.planner?.last?.picked === 0) parts.push('완료 단계 판정 불가')
+  if (v.unknownCount) parts.push(`모름 ${v.unknownCount}`)
+  v.line = cut(`${name}: ${parts.join(' · ')}`)
+  // 👤 차례
+  const rank = (s) => SEV.indexOf(s)
+  for (const it of [...items].sort((a, b) => rank(b.severity) - rank(a.severity))) {
+    const since = isoMs(it.since)
+    turn(10, 'needs-human', `러너 정지(${token(it.kind) ?? '종류 모름'}${since !== null ? ` · ${dur((nowMs - since) / 60000)}째` : ''}) — 요청 ${quote(it.ask, 50)}`)
+  }
+  if (!items.length) {
+    if (wd.status === 'watchdog-stopped') turn(26, 'watchdog', `감시자 멈춤(${wdAt ? `${wdAt[1]} ${wdAt[2]} 이후 판정 없음` : '판정 시각 모름'}) — 감시자 예약 작업 확인`)
+    else if (isUnknown(p.needsHuman) || nh.status === 'read-error') turn(25, 'needs-human-read', '경보 재료(needs-human) 를 못 읽음 — 정지를 놓칠 수 있음 · 감시자 점검')
+    else if (nh.stale === true) turn(25, 'needs-human-stale', `감시자 심박이 ${dur(nh.ageMin)}째 멈춤 — 정지를 놓칠 수 있음 · 감시자 점검`)
+  }
+  if (num(held) && held > 0) turn(30, 'gitrunner-held', `깃러너 멈춘 요청 ${held}건 — 깃러너 창에서 확인`)
+  const rej = p.feedQueues?.rejected?.count; const fro = p.feedQueues?.frozen?.count
+  if ((num(rej) && rej > 0) || (num(fro) && fro > 0)) turn(32, 'feed-rejected', `일감 요청 거부 ${num(rej) ? rej : 0}건 · 동결 ${num(fro) ? fro : 0}건 — 러너일감 창에서 확인`)
+  if (num(fails) && fails >= MERGE_FAIL_TURN) turn(35, 'main-merge', `main 반영 ${fails}회 연속 실패 — 러너 창에서 확인`)
+  if (st.stage === 'handover-ready') turn(40, 'last-check', '완료 판정(입장 조건 4/4 · 반영 증거 확인) — last-check 시작할까요')
+  else if (st.stage === 'human-wait') turn(45, 'human-wait', `자동으로 할 일은 끝남 — 사람 몫 ${st.humanItems}건이 남음(결정 창구 확인)`)
+  else if (v.floor.humanFloor === true) turn(46, 'human-floor', '사람 결정이 없어 일감 바닥 — 결정 창구 확인')
+  const cap = Array.isArray(p.retro?.capped) ? p.retro.capped.length : 0; const miss = Array.isArray(p.retro?.missingRow) ? p.retro.missingRow.length : 0
+  if (cap + miss > 0) turn(50, 'retro', `회고 막힘 — 시도 상한 도달 ${cap} · 회고 행 누락 ${miss}(러너 창에서 확인)`)
+  return v
+}
+
+// ── 경보 경로 줄 ──────────────────────────────────────────────────────────────
+function alertView(scan, views, nowMs, metrics, today) {
+  const ap = obj(scan.alertPath) && !isUnknown(scan.alertPath) ? scan.alertPath : {}
+  const a = { lastReceivedAt: null, lastReceivedAgeMin: null, loop: 'unknown', degraded: [], gaps: [], producerUnknown: 0 }
+  const lr = ap.lastReceived; const atMs = obj(lr) && !isUnknown(lr) ? isoMs(lr.at) : null
+  const loopKnown = obj(ap.loop) && !isUnknown(ap.loop)
+  let head
+  if (atMs !== null) { a.lastReceivedAt = new Date(atMs).toISOString(); a.lastReceivedAgeMin = Math.round((nowMs - atMs) / 60000); head = `경보 경로: 마지막 received ${md(localDay(atMs))} ${hm(atMs)}(${dur(a.lastReceivedAgeMin)} 전)` }
+  else head = loopKnown ? '경보 경로: 마지막 received = 모름(기록 없음)' : '경보 경로 = 모름(O4 전 · received 기록 없음)'
+  if (loopKnown) {
+    a.loop = num(ap.loop.hbAgeMin) ? (ap.loop.hbAgeMin > LOOP_STALE_MIN ? 'stale' : 'ok') : 'unknown'
+    if (a.loop === 'stale') a.degraded.push(`루프 심박 ${dur(ap.loop.hbAgeMin)}째 없음(보험 경로만)`)
+    else if (a.loop === 'unknown') a.degraded.push('루프 심박 모름')
+  } else a.degraded.push('모름(루프 기록 없음)')
+  const hb = obj(ap.needsHumanHeartbeat) ? ap.needsHumanHeartbeat : {}
+  a.producerUnknown = views.filter((v) => v.state !== 'broken' && isUnknown(hb[v.id])).length
+  if (a.producerUnknown) a.degraded.push(`정지 표시 파일(needs-human) 없음 ${a.producerUnknown}곳`)
+  for (const v of views) if (v.turns.some((t) => t.kind === 'watchdog')) a.gaps.push(`${v.name} 감시자`)
+  if (metrics?.readable && metrics.firstDay) {
+    const miss = []
+    for (let d = addDays(today, -7) < metrics.firstDay ? metrics.firstDay : addDays(today, -7); d < today; d = addDays(d, 1)) if (!metrics.days.includes(d)) miss.push(md(d))
+    if (miss.length) a.gaps.push(`보고 없는 날 ${miss.length}일(${miss.slice(0, 3).join('·')}${miss.length > 3 ? '…' : ''})`)
+  }
+  a.line = cut(`${head} · 저하 구간 ${a.degraded.length ? a.degraded.join(' · ') : '없음'} · 관측 끊김 ${a.gaps.length ? a.gaps.join(' · ') : '없음'}`)
+  return a
+}
+
+// ── 보고 조립 ─────────────────────────────────────────────────────────────────
+/** 15줄 상한: 덜 중요한 줄부터 빼고, 그래도 넘치면 정상 프로젝트 줄을 한 줄로 묶는다. */
+export function clampLines(rows, max = MAX_LINES) {
+  let list = rows.filter(Boolean)
+  for (const drop of ['unknown', 'previous', 'p6', 'weekly', 'level']) { if (list.length <= max) break; list = list.filter((r) => r.kind !== drop) }
+  if (list.length > max) {
+    const proj = list.filter((r) => r.kind === 'project')
+    const room = Math.max(1, max - (list.length - proj.length) - 1)
+    const keep = [...proj].sort((a, b) => Number(a.ok) - Number(b.ok)).slice(0, room)
+    const rest = proj.filter((r) => !keep.includes(r))
+    const fold = { kind: 'project', ok: true, text: cut(`· 그 밖 ${rest.length}개 프로젝트(이상 ${rest.filter((r) => !r.ok).length}): ${rest.map((r) => r.name).join(' ')}`) }
+    let done = false
+    list = list.flatMap((r) => (r.kind !== 'project' ? [r] : keep.includes(r) ? [r] : done ? [] : ((done = true), [fold])))
+  }
+  return list.slice(0, max)
+}
+
+/**
+ * scan = orch-scan 결과 객체 · opts = { nowMs, levels:[parseLevel 결과], handover: parseHandover 결과|null, metrics: loadMetrics 결과|null }
+ * → { ok, text, json }. 판정은 이 함수 안에서 끝난다(파일·환경을 읽지 않는다 = 순수 함수).
+ */
+export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = null, metrics = null } = {}) {
+  const today = localDay(nowMs)
+  const head = `총괄 보고 ${today}(${DOW[dowOf(today)]}) ${hm(nowMs)}`
+  const level = effectiveLevel(levels)
+  const actions = { feedRequest: false, refillRequest: false, lastCheckRequest: false, why: '이 판(O3)은 몇 단계든 0단계 동작만 — 요청서 대기열 쓰기는 1단계 승격 + O7 뒤' }
+  if (!obj(scan) || scan.schema !== SCAN_SCHEMA || !Array.isArray(scan.projects) || !scan.projects.length) {
+    const why = obj(scan) && typeof scan.configError === 'string' ? ` — ${quote(scan.configError, 60)}` : ''
+    const text = `${head} — 결론: ⚠ 상태 수집 결과를 못 읽음(orch-scan 출력 없음·모양 다름)${why} · 👤 차례 1건: 총괄 설정·수집 스크립트 확인`
+    return { ok: false, text, json: { schema: SCHEMA, ok: false, now: new Date(nowMs).toISOString(), day: today, level, actions, conclusion: { code: 'broken', text }, projects: [], humanTurns: { total: 1, shown: [], waiting: 0 }, lines: 1, text } }
+  }
+  const views = scan.projects.map((p, i) => projectView(p, i, nowMs))
+  const turns = views.flatMap((v) => v.turns).map((t, i) => ({ ...t, i })).sort((a, b) => a.pri - b.pri || a.i - b.i).map(({ i, ...t }) => t)
+  const shown = turns.slice(0, MAX_TURNS); const waiting = turns.length - shown.length
+  // 결론 1줄
+  const stops = views.filter((v) => v.state === 'stop'); const warns = views.filter((v) => v.state === 'warn' || v.state === 'broken')
+  const names = (list) => list.map((v) => v.name).join('·')
+  const stopCount = stops.reduce((s, v) => s + v.activeItems, 0)
+  let code; let concl
+  if (stops.length) { code = 'stop'; concl = `⛔ 러너 정지 ${stopCount}건(${names(stops)}) — 👤 확인 필요` }
+  else if (warns.length) { code = 'warn'; concl = `⚠ 이상 ${warns.length}곳(${names(warns)}) — 👤 확인 필요` }
+  else if (turns.length) { code = 'turns'; concl = `러너 이상 없음 · 👤 차례 ${turns.length}건` }
+  else { code = 'ok'; concl = `이상 없음 — ${views.length}개 프로젝트 정상 · 👤 차례 0건` }
+  const alert = alertView(scan, views, nowMs, metrics, today)
+  // P6
+  const prev = handover && typeof handover === 'object' ? handover : null
+  const records = [...(metrics?.records ?? [])]
+  if (prev?.date && DAY_RE.test(prev.date) && !records.some((r) => r.day === prev.date)) records.push({ day: prev.date, userTurns: prev.userTurns, realStopPushes: prev.realStopPushes, testPushes: prev.testPushes, decisionsWaiting: prev.decisionsWaiting })
+  const p6 = p6Tally(records, { today, decisionsNow: turns.length, firstDay: metrics?.firstDay ?? null })
+  let p6Line
+  const p6Nums = `최근 7일(${md(p6.window.from)}~${md(p6.window.to)}) 말 건 날 ${p6.talkedDays} · 실제 정지 푸시 ${p6.realStopPushes}(시험 ${p6.testPushes} 제외) · 결정 대기 0인 날 ${p6.decisionZeroDays}/7`
+  if (p6.weeklyEligible === true) p6Line = `보고 주기(P6): ${p6Nums} → 주 1회 전환 조건 충족 — 제안만(바꾸는 것은 👤)`
+  else if (p6.weeklyEligible === false) p6Line = `보고 주기(P6): 매일 유지 — ${p6.notEligibleWhy.join(' · ')}`
+  else p6Line = `보고 주기(P6): 판단 보류(${p6.weeklyEligible.why}) — 모르는 날은 0 으로 세지 않음`
+  if (p6.returnSignal === true) p6Line += ` · 복귀 신호(이번 주 정지 푸시 ${p6.weekPushes} · 결정 대기 ${turns.length}) — 주 1회 모드면 매일 복귀 제안`
+  // 이전 창
+  let prevLine
+  if (!prev || !prev.date) prevLine = '이전 창: 인수인계 기록 없음(첫 보고이거나 못 읽음)'
+  else prevLine = `이전 창(${md(prev.date)}): 👤 말 건 횟수 ${prev.userTurns ?? '모름'}${prev.conclusion ? ` · 결론 ${quote(prev.conclusion, 40)}` : ''}${prev.remaining.length ? ` · 남은 일 ${prev.remaining.length}건(첫 줄 ${quote(prev.remaining[0], 30)})` : ''}`
+  // 모름
+  const groups = {}
+  scan.projects.forEach((p, i) => { if (views[i].state === 'broken') { groups['설정'] = (groups['설정'] ?? 0) + 1; return } for (const path of unknownPaths(p)) { const g = UNKNOWN_GROUP[path[0]] ?? '그 밖'; groups[g] = (groups[g] ?? 0) + 1 } })
+  const apUnknown = unknownPaths(scan.alertPath ?? {}).length; if (apUnknown) groups['경보 경로'] = apUnknown
+  const unknownCount = Object.values(groups).reduce((s, n) => s + n, 0)
+  const levelLine = level.effective === 0
+    ? `권한: 0단계(읽기 전용 · 단계 기록 ${level.files ? `정상 ${level.ok} · 없음 ${level.missing} · 손상 ${level.broken}` : '경로 안 줌'})`
+    : `권한: ${level.effective}단계(단계 기록 ${level.ok}곳) — 이 판(O3)은 0단계 동작만 한다`
+  const rows = [
+    { kind: 'head', text: cut(`${head} — 결론: ${concl}`) },
+    ...views.map((v) => ({ kind: 'project', ok: v.state === 'ok', name: v.name, text: `· ${v.line}` })),
+    turns.length ? { kind: 'turns', text: `👤 차례 ${turns.length}건${waiting ? ` 중 ${shown.length}건` : ''}` } : { kind: 'turns', text: '👤 차례 없음 · 대기 0건' },
+    ...shown.map((t, i) => ({ kind: 'turn', text: `  ${i + 1}) ${t.text}` })),
+    turns.length ? { kind: 'waiting', text: `대기 ${waiting}건${waiting ? '(위 3건 밖의 👤 차례 — 물으면 펼침)' : ''}` } : null,
+    { kind: 'alert', text: alert.line },
+    { kind: 'level', text: levelLine },
+    { kind: 'p6', text: cut(p6Line) },
+    { kind: 'previous', text: cut(prevLine) },
+    unknownCount ? { kind: 'unknown', text: cut(`모름 ${unknownCount}곳(0 으로 세지 않음): ${Object.entries(groups).map(([k, n]) => `${k} ${n}`).join(' · ')}`) } : null,
+    dowOf(today) === 1 ? { kind: 'weekly', text: '월요일 — 보고 끝에 주간 제안서 1장(최대 5항목)을 붙인다' } : null,
+  ]
+  const lines = clampLines(rows).map((r) => r.text)
+  const text = lines.join('\n')
+  const json = {
+    schema: SCHEMA, ok: true, now: new Date(nowMs).toISOString(), day: today, level, actions,
+    conclusion: { code, text: concl },
+    projects: views.map((v) => ({ id: v.id, name: v.name, state: v.state, stage: v.stage, floor: v.floor, numbers: v.numbers, unknownCount: v.unknownCount, line: v.line })),
+    humanTurns: { total: turns.length, shown, waiting, all: turns },
+    alertPath: alert, p6, previous: prev ? { date: prev.date, userTurns: prev.userTurns, decisionsWaiting: prev.decisionsWaiting, remaining: prev.remaining.length } : null,
+    weekly: { due: dowOf(today) === 1 }, unknownCount, unknownGroups: groups, lines: lines.length, text,
+  }
+  return { ok: true, text, json }
+}
+
+// ── 명령줄 ────────────────────────────────────────────────────────────────────
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const a = process.argv.slice(2)
+  const val = (k) => { const i = a.indexOf(k); return i >= 0 ? a[i + 1] : undefined }
+  const vals = (k) => a.flatMap((x, i) => (x === k && a[i + 1] !== undefined ? [a[i + 1]] : []))
+  const nowMs = val('--now') ? Date.parse(val('--now')) : Date.now()
+  if (!Number.isFinite(nowMs)) { process.stdout.write('총괄 보고 실패 — --now 시각을 읽지 못함\n'); process.exit(2) }
+  let scan = null
+  try { const src = val('--scan'); scan = JSON.parse(readFileSync(src && src !== '-' ? src : 0, 'utf8').replace(/^\uFEFF/, '')) } catch { scan = null }
+  let handover = null
+  if (val('--handover')) { try { const t = readFileSync(val('--handover'), 'utf8'); handover = t.length > MAX_READ ? null : parseHandover(t) } catch { handover = null } }
+  const metrics = val('--metrics') ? loadMetrics(val('--metrics'), localDay(nowMs)) : null
+  let out
+  try { out = buildReport(scan, { nowMs, levels: vals('--level').map(readLevelFile), handover, metrics }) } catch { // 마지막 방어 — 보고가 조용히 빠지지 않게
+    const text = `총괄 보고 ${localDay(nowMs)} — 결론: ⚠ 보고 스크립트 내부 오류로 판정을 못 냄 · 👤 차례 1건: orch-report 확인`
+    out = { ok: false, text, json: { schema: SCHEMA, ok: false, conclusion: { code: 'broken', text }, lines: 1, text } }
+  }
+  process.stdout.write(`${a.includes('--json') ? JSON.stringify(out.json) : out.text}\n`)
+  process.exitCode = out.ok ? 0 : 2
+}

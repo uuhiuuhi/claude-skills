@@ -343,6 +343,7 @@ export function readPlannerObs(state, nowMs, days) {
     // 날짜별 「그날 마지막 유효 관측」이 picked 0 인 날만(같은 날 뒤에 편성이 다시 생겼으면 빼기)
     const lastOfDay = new Map(); for (const x of valid) lastOfDay.set(localDay(Date.parse(x.at)), x)
     out.pickedZeroDays = [...lastOfDay].filter(([, x]) => x.picked === 0).map(([d]) => d)
+    out.lastByDay = [...lastOfDay].map(([day, x]) => ({ day, ...x })) // O3 추가: 6절 「서로 다른 3일의 최신 편성 기록」 판정 재료(날짜별 마지막 유효 관측의 picked·cls)
     out.recent = valid.slice(-6)
     out._runIds = seen
   }
