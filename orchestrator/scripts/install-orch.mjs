@@ -17,16 +17,23 @@
  *   ② 총괄 창의 경보 루프가 도는 중이면 거부 — `~/.orchestrator/loop.json` 심박 5분 이내 ∧ `loop.run` 있음(읽기만).
  *      Windows 에서는 열린 스크립트가 든 폴더의 이름 바꾸기가 실패하고, 돌던 bash 가 바뀐 스크립트를 이어 읽으면 위험하다.
  *   ③ 대상·스킬 폴더가 링크(심볼릭·정션)면 거부
- *   ④ 새 판을 대상 옆 임시 폴더 `~/.claude/skills/.orchestrator.new-<시각>`(점으로 시작 — 스킬 목록에 안 잡힌다)에 통째로 복사
- *      → 파일 목록·크기·내용 지문 대조 · `.sh` 줄바꿈(LF) 확인 · 각 `.mjs` `node --check` · 시험 파일이 아닌 `.mjs` 는 그 자리에서 가져오기(import) 확인
+ *   ④ **설치·되돌리기 공용 잠금**(O5 2차) — 대상 옆 `~/.claude/skills/.orchestrator.install.lock` 을 없을 때만 만든다(이미 있으면 거부 · 끝나면 지움).
+ *      낡은 잠금 = 적힌 PID 가 죽었거나 만든 지 30분 초과 → 회수하고 잇는다.
+ *   ⑤ 새 판을 대상 옆 임시 폴더 `~/.claude/skills/.orchestrator.new-<시각>-<난수>`(점으로 시작 — 스킬 목록에 안 잡힌다 · 실행마다 다른 이름)에 통째로 복사
+ *      — 그 폴더를 **새로 만들지 못하면 지우지 않고 끝낸다**(이미 있는 폴더는 남의 것) · 정리는 이번 실행이 만든 폴더만.
+ *      → 파일 목록·크기·내용 지문 대조 · 링크·특수 파일 없음 · 필수 파일 있음 · `.sh` 줄바꿈(LF) 확인 · 각 `.mjs` `node --check` · 시험 파일이 아닌 `.mjs` 는 그 자리에서 가져오기(import) 확인
  *      (이웃 스킬 `batch-24-multiAG` 가 설치돼 있지 않으면 여기서 걸린다) → `INSTALLED.json { schema, commit, at, from }`
- *   ⑤ 대상이 있으면 **스킬 폴더 밖** 백업 `~/.claude/skills.bak-<YYYY-MM-DD>-orchestrator-<짧은커밋>/orchestrator` 로 이름 바꾸기(같은 이름이 있으면 -2 … -9)
- *   ⑥ 임시 폴더를 대상 이름으로 이름 바꾸기 · 실패하면 백업을 제자리로 되돌린다
+ *   ⑥ **바꿔치기 직전에 다시 확인**: 경보 루프가 그 사이 켜졌는가 · 대상 부모(스킬 폴더)·임시 폴더·백업 자리의 실제 경로가 적힌 경로 그대로인가(링크·정션으로 바뀌었으면 중단) · 대상 상태가 계획 때와 같은가
+ *   ⑦ 대상이 있으면 **스킬 폴더 밖** 백업 `~/.claude/skills.bak-<YYYY-MM-DD>-orchestrator-<짧은커밋>/orchestrator` 로 이름 바꾸기(같은 이름이 있으면 -2 … -9)
+ *   ⑧ 임시 폴더를 대상 이름으로 이름 바꾸기(직전에 ⑥ 의 경로 확인을 한 번 더) · 실패하면 백업을 제자리로 되돌린다
+ * --rollback 은 같은 잠금·같은 ⑥~⑧ 을 쓴다. 지정 백업은 **옮기지 않고** 대상 옆 준비 폴더(`.orchestrator.rollback-<시각>-<난수>`)에 복사한 뒤 거기서 확인한다:
+ *   모든 항목이 일반 파일·폴더(링크 거부) · 필수 파일(SKILL.md · projects.json · scripts/alert-lib.mjs · alert-wait.sh · orch-scan.mjs · orch-report.mjs · orch-record.mjs) · 문법 · 가져오기.
+ * 한계: 루프 재확인과 이름 바꾸기 사이의 아주 짧은 틈에 루프가 켜지는 경우는 막지 못한다(경보 길의 잠금과 묶지 않았다 — Windows 는 열린 파일이 있으면 이름 바꾸기가 실패 → 되돌림).
  * 종료 코드: 0 = 미리 보기·설치 끝 · 2 = 사용법 · 3 = 거부(아무것도 안 바뀜) · 4 = 도중 실패(되돌림 — 대상은 전과 같다) · 5 = 도중 실패 + 되돌리기도 실패(손으로 복구 — 출력에 백업 위치)
  */
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, rmdirSync, copyFileSync, lstatSync, readdirSync, realpathSync, constants } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { join, resolve, dirname, basename, isAbsolute, sep } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -38,6 +45,10 @@ const SRC = resolve(HERE, '..') // 이 저장소의 orchestrator/
 const TEST_HOME_ENV = 'ORCH_INSTALL_TEST_HOME'
 const TEST_FAIL_ENV = 'ORCH_INSTALL_TEST_FAIL' // 시험 전용(가짜 홈일 때만 본다): copy · check · swap
 const SUFFIXES = ['', '-2', '-3', '-4', '-5', '-6', '-7', '-8', '-9']
+const LOCK_NAME = '.orchestrator.install.lock' // 설치·되돌리기 공용 잠금(대상 옆 · 점으로 시작 — 스킬 목록에 안 잡힌다)
+export const LOCK_STALE_MS = 30 * 60000 // 이보다 오래된 잠금(또는 적힌 PID 가 죽은 잠금) = 낡은 것 → 회수
+/** 설치본에 꼭 있어야 하는 파일 — 새 판·되돌릴 백업 둘 다 이 목록으로 확인한다(빠지면 총괄 창·보험이 첫 명령에서 선다). */
+export const REQUIRED = ['SKILL.md', 'projects.json', 'scripts/alert-lib.mjs', 'scripts/alert-wait.sh', 'scripts/orch-scan.mjs', 'scripts/orch-report.mjs', 'scripts/orch-record.mjs']
 
 class InstallError extends Error { constructor(exit, why) { super(why); this.exit = exit } }
 const refuse = (why) => { throw new InstallError(3, why) }
@@ -53,14 +64,21 @@ const sleep = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0
 /** 적힌 경로가 곧 실제 경로인 보통 폴더인가(링크·정션이 끼었으면 false). */
 const plainDir = (p) => { const st = lst(p); if (!st || st.isSymbolicLink() || !st.isDirectory()) return false; try { return norm(realpathSync.native(p)) === norm(p) } catch { return false } }
 
-/** 홈 폴더 — 운영 = 진짜 홈 · 시험 = ORCH_INSTALL_TEST_HOME(이 PC 임시 폴더 아래 · 임시 폴더 자신은 안 됨). 규칙에 안 맞는 시험 값이면 진짜 홈으로 떨어지지 않고 거부한다. */
+/**
+ * 홈 폴더 — 운영 = 진짜 홈(os.homedir) · 시험 = **시험 전용 환경변수** ORCH_INSTALL_TEST_HOME(이 PC 임시 폴더 아래 · 임시 폴더 자신은 안 됨).
+ * 규칙에 안 맞는 시험 값이면 진짜 홈으로 떨어지지 않고 거부한다.
+ * 운영 경로 계산에는 임시 폴더(TEMP·TMP 환경변수 = os.tmpdir)를 쓰지 않는다 — os.tmpdir 비교는 **시험 값이 받아들일 만한지 판정**하는 데만 쓴다(O5 2차).
+ *   그 판정이 환경변수로 속지 않게: 시험 홈이 **진짜 홈 자신이거나 진짜 홈을 품는 폴더**면 거부한다(TEMP 를 홈의 윗폴더로 바꿔 「시험」이라며 진짜 홈을 가리키는 길을 막는다).
+ */
 export function homeOf(env = process.env) {
   const injected = env[TEST_HOME_ENV]
   if (!injected) return { home: realpathSync.native(homedir()), test: false }
   if (!isAbsolute(injected)) refuse(`${TEST_HOME_ENV} 는 절대 경로여야 함`)
-  let real; let tmp
+  let real; let tmp; let mine
   try { real = realpathSync.native(injected); tmp = realpathSync.native(tmpdir()) } catch { refuse(`${TEST_HOME_ENV} 폴더가 없음`) }
   if (!within(real, tmp) || norm(real) === norm(tmp)) refuse(`${TEST_HOME_ENV} 는 이 PC 임시 폴더 아래 폴더여야 함`)
+  try { mine = realpathSync.native(homedir()) } catch { refuse(`${TEST_HOME_ENV}: 진짜 홈을 확인하지 못함`) }
+  if (within(mine, real)) refuse(`${TEST_HOME_ENV} 가 진짜 홈(또는 그 윗폴더)을 가리킴 — 시험용 홈으로 받지 않는다`)
   return { home: real, test: true }
 }
 const pathsOf = (home) => ({ claude: join(home, '.claude'), skills: join(home, '.claude', 'skills'), target: join(home, '.claude', 'skills', 'orchestrator'), orchDir: join(home, '.orchestrator') })
@@ -116,16 +134,57 @@ export function backupPlace(claudeDir, day, tag) {
 }
 
 // ── 파일 일 ───────────────────────────────────────────────────────────────────
-const walk = (dir, rel = '', out = []) => { for (const e of readdirSync(dir, { withFileTypes: true })) { const r = rel ? `${rel}/${e.name}` : e.name; if (e.isDirectory()) walk(join(dir, e.name), r, out); else out.push(r) } return out }
+/** 폴더 훑기 → { files:[상대 경로], odd:[일반 파일·폴더가 아닌 것(링크·정션·특수 파일)] }. 링크는 따라가지 않는다. */
+function walk(dir, rel = '', out = { files: [], odd: [] }) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name); const r = rel ? `${rel}/${name}` : name; const st = lstatSync(p)
+    if (st.isSymbolicLink()) out.odd.push(r)
+    else if (st.isDirectory()) { if (plainDir(p)) walk(p, r, out); else out.odd.push(r) } else if (st.isFile()) out.files.push(r)
+    else out.odd.push(r)
+  }
+  return out
+}
+const pidAlive = (pid) => { if (!Number.isInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true } catch (e) { return e?.code === 'EPERM' } }
+/**
+ * 설치·되돌리기 공용 잠금 — 대상 옆 잠금 파일을 **없을 때만 만든다**(이미 있으면 거부 = 코드 3 · 아무것도 안 바뀜).
+ * 낡은 잠금(적힌 PID 가 죽음 · 또는 만든 지 30분 초과)은 한 번 회수하고 다시 잡는다. 잠금 자리에 링크·폴더가 있으면 건드리지 않고 거부.
+ */
+function acquireLock(skills) {
+  const path = join(skills, LOCK_NAME); const token = randomBytes(8).toString('hex')
+  const body = `${JSON.stringify({ schema: 'orch-install-lock/1', pid: process.pid, at: new Date().toISOString(), token })}\n`
+  for (let i = 0; i < 2; i++) {
+    try { writeFileSync(path, body, { flag: 'wx' }); return { path, token } } catch (e) { if (e?.code !== 'EEXIST') throw new InstallError(4, `설치 잠금을 만들지 못함 — 아무것도 안 바꿈: ${String(e?.code ?? e?.message ?? e).slice(0, 80)}`) }
+    const st = lst(path)
+    if (!st) continue // 그 사이 풀렸다 — 한 번 더
+    if (st.isSymbolicLink() || !st.isFile()) refuse(`설치 잠금 자리에 파일이 아닌 것(링크·폴더)이 있음 — 손으로 확인: ${slash(path)}`)
+    let doc = null
+    try { doc = JSON.parse(readFileSync(path, 'utf8')) } catch { doc = null }
+    const ageMin = Math.round((Date.now() - st.mtimeMs) / 60000)
+    const stale = Date.now() - st.mtimeMs > LOCK_STALE_MS || (Number.isInteger(doc?.pid) && !pidAlive(doc.pid))
+    if (!stale || i > 0) refuse(`다른 설치·되돌리기가 진행 중(잠금 ${slash(path)} · ${ageMin}분 전${Number.isInteger(doc?.pid) ? ` · pid ${doc.pid}` : ''}) — 끝난 뒤 다시(죽은 잠금은 30분 뒤 스스로 풀린다)`)
+    try { rmSync(path, { force: true }) } catch { /* 다음 시도에서 다시 본다 */ }
+  }
+  refuse('설치 잠금을 잡지 못함 — 잠시 뒤 다시')
+}
+function releaseLock(lock) { try { if (JSON.parse(readFileSync(lock.path, 'utf8')).token === lock.token) rmSync(lock.path, { force: true }) } catch { /* 회수돼 없어졌거나 남의 잠금 — 건드리지 않는다 */ } }
+/** 임시(준비) 폴더 이름 — 시각 + 난수(같은 초에 두 실행이 겹쳐도 이름이 다르다). */
+const stagingName = (prefix, d) => `${prefix}${stampOf(d)}-${randomBytes(4).toString('hex')}`
+/** 임시 폴더를 **새로** 만든다 — 못 만들면(이미 있음 포함) 그 경로를 지우지 않고 끝낸다(남의 폴더일 수 있다). */
+function makeStaging(path) { try { mkdirSync(path, { recursive: false }) } catch (e) { throw new InstallError(4, `임시 폴더를 새로 만들지 못함 — 아무것도 안 바꿈(이미 있는 폴더는 건드리지 않는다): ${String(e?.code ?? e?.message ?? e).slice(0, 80)}`) } }
+/** 이번 실행이 만든 임시 폴더 정리 — 그 자리가 여전히 진짜 폴더일 때만(링크·정션으로 바뀌었으면 건드리지 않는다). */
+function dropStaging(path) { try { if (plainDir(path)) rmSync(path, { recursive: true, force: true }) } catch { /* 남은 임시 폴더(점으로 시작)는 무해 */ } }
 /** 폴더 이름 바꾸기 — Windows 에서 잠깐 잡힌 파일(백신·색인) 때문에 나는 일시 오류는 몇 번 다시 한다. */
 function move(from, to) {
   for (let i = 0; ; i++) { try { return renameSync(from, to) } catch (e) { if (i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; sleep(200 * (i + 1)) } }
 }
 const nodeRun = (args) => execFileSync(process.execPath, args, { encoding: 'utf8', windowsHide: true, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] })
-/** 새 판 확인 — 파일 목록·크기·내용 지문 · `.sh` 줄바꿈 · `.mjs` 문법 · (imports 면) 시험 아닌 `.mjs` 가져오기. 문제 목록을 돌려준다(빈 배열 = 통과). */
-export function verifyTree(dir, { files = null, from = null, imports = false } = {}) {
+/** 새 판·되돌릴 판 확인 — 링크·특수 파일 없음 · 필수 파일 · 파일 목록·크기·내용 지문 · `.sh` 줄바꿈 · `.mjs` 문법 · (imports 면) 시험 아닌 `.mjs` 가져오기. 문제 목록을 돌려준다(빈 배열 = 통과). */
+export function verifyTree(dir, { files = null, from = null, imports = false, required = REQUIRED } = {}) {
   const bad = []
-  const have = walk(dir).sort()
+  const seen = walk(dir); const have = seen.files.sort()
+  if (seen.odd.length) { bad.push(`일반 파일·폴더가 아닌 것(링크·정션)이 있음: ${seen.odd.slice(0, 3).join(', ')}`); return bad } // 링크 너머는 읽지도 않는다
+  const lack = required.filter((rel) => !have.includes(rel))
+  if (lack.length) bad.push(`필수 파일 없음: ${lack.join(', ')}`)
   if (files) {
     const want = [...files].sort()
     if (JSON.stringify(have) !== JSON.stringify(want)) bad.push(`파일 목록이 원본과 다름(원본 ${want.length}개 · 복사본 ${have.length}개)`)
@@ -158,51 +217,70 @@ export function plan({ env = process.env, now = new Date() } = {}) {
   if (tgt.kind === 'other') blockers.push('대상 자리에 폴더가 아닌 것이 있음')
   if (loop.running) blockers.push(`총괄 창 경보 루프가 도는 중(${loop.why}) — 창이 끝난 뒤(또는 다음 날 창 시작 전) 다시`)
   const short = src.ok ? src.commit.slice(0, 9) : 'unknown'
-  return { home, test, ...p, src, tgt, loop, blockers, short, staging: join(p.skills, `.orchestrator.new-${stampOf(now)}`), backup: tgt.kind === 'dir' && plainDir(p.claude) ? backupPlace(p.claude, dayOf(now), short) : null, now }
+  return { home, test, ...p, src, tgt, loop, blockers, short, staging: join(p.skills, stagingName('.orchestrator.new-', now)), backup: tgt.kind === 'dir' && plainDir(p.claude) ? backupPlace(p.claude, dayOf(now), short) : null, now }
 }
 
 function failPoint(pl, stage) { if (pl.test && process.env[TEST_FAIL_ENV] === stage) throw new Error(`시험용 실패 주입(${stage})`) }
 /**
- * 대상 바꿔치기 — staging(준비 끝난 새 판)을 대상 자리에 놓는다. 대상이 있으면 먼저 backup.path 로 옮긴다.
+ * 대상 바꿔치기 — staging(준비 끝난 새 판)을 대상 자리에 놓는다. 대상이 있으면 먼저 backup.path 로 옮긴다. 설치·되돌리기가 같이 쓴다.
+ * **이름을 바꾸기 직전마다 다시 확인한다**(O5 2차): 경보 루프가 그 사이 켜졌으면 거부(코드 3) ·
+ *   대상 부모(스킬 폴더)·`.claude`·임시 폴더·백업 자리의 실제 경로가 적힌 경로 그대로가 아니면(링크·정션으로 바뀜) 중단(코드 4) · 대상 상태가 계획 때와 다르면 중단.
  * 실패하면 옮겼던 것을 제자리로 되돌린다(코드 4) · 되돌리기도 실패하면 코드 5(출력에 백업 위치).
+ * hook(stage) = 시험이 두 확인 지점 직전에 끼어드는 자리('before-check' · 'before-swap-in' — 운영에서는 안 준다).
  */
-function swap(pl, staging) {
-  let moved = false
+function swap(pl, staging, hook = null) {
+  hook?.('before-check')
+  const loop = loopState(pl.orchDir) // 복사·확인하는 사이에 루프가 켜졌으면 바꾸지 않는다(설치·되돌리기 둘 다)
+  if (loop.running) refuse(`총괄 창 경보 루프가 도는 중(${loop.why}) — 창이 끝난 뒤(또는 다음 날 창 시작 전) 다시`)
+  const stop = (why) => { throw new Error(`바꾸기 직전 확인 — ${why}`) }
+  const places = () => {
+    if (!plainDir(pl.claude) || !plainDir(pl.skills)) stop('스킬 폴더(또는 .claude)가 링크·정션으로 바뀜')
+    if (!plainDir(staging) || norm(dirname(staging)) !== norm(pl.skills)) stop('임시 폴더가 링크·정션으로 바뀌었거나 없어짐')
+  }
+  let moved = false; let madeBak = false
   try {
-    if (pl.tgt.kind === 'dir') { mkdirSync(pl.backup.dir, { recursive: false }); move(pl.target, pl.backup.path); moved = true }
+    places()
+    if (targetState(pl.target).kind !== pl.tgt.kind) stop('대상 상태가 계획 때와 달라짐(그 사이 다른 설치·손 작업)')
+    if (pl.tgt.kind === 'dir') {
+      mkdirSync(pl.backup.dir, { recursive: false }); madeBak = true
+      if (!plainDir(pl.backup.dir) || norm(dirname(pl.backup.dir)) !== norm(pl.claude) || lst(pl.backup.path)) stop('백업 자리가 링크이거나 이미 차 있음')
+      move(pl.target, pl.backup.path); moved = true
+    }
     failPoint(pl, 'swap')
+    hook?.('before-swap-in')
+    places()
+    if (lst(pl.target)) stop('대상 자리가 비어 있지 않음')
     move(staging, pl.target)
   } catch (e) {
     const why = String(e?.message ?? e).split('\n')[0].slice(0, 160)
-    if (!moved) throw new InstallError(4, `바꿔치기 실패 — 대상은 그대로: ${why}`)
+    if (!moved) { if (madeBak) { try { rmdirSync(pl.backup.dir) } catch { /* 비어 있지 않음 — 그대로 둔다 */ } } throw new InstallError(4, `바꿔치기 실패 — 대상은 그대로: ${why}`) } // 이번 실행이 만든 빈 백업 폴더만 치운다
     try { move(pl.backup.path, pl.target); try { rmdirSync(pl.backup.dir) } catch { /* 빈 폴더가 남아도 무해 */ } } catch (e2) { throw new InstallError(5, `바꿔치기 실패 + 되돌리기도 실패 — 옛 판은 ${slash(pl.backup.path)} 에 있다(손으로 ${slash(pl.target)} 로 되돌린다): ${why} / ${String(e2?.message ?? e2).split('\n')[0].slice(0, 120)}`) }
     throw new InstallError(4, `바꿔치기 실패 — 옛 판을 제자리로 되돌림: ${why}`)
   }
 }
 
-/** 설치(--apply). 반환 = { commit, target, backup, files } — 거부·실패는 InstallError. */
-export function apply(pl) {
+/** 폴더 통째 복사(목록대로 · 이미 있는 파일은 덮어쓰지 않는다). */
+function copyTree(from, to, files, each = null) {
+  files.forEach((rel, i) => { each?.(i); mkdirSync(dirname(join(to, rel)), { recursive: true }); copyFileSync(join(from, rel), join(to, rel), constants.COPYFILE_EXCL) })
+}
+/** 설치(--apply). 반환 = { commit, target, backup, files } — 거부·실패는 InstallError. hook = swap 의 시험 자리. */
+export function apply(pl, { hook = null } = {}) {
   if (pl.blockers.length) refuse(pl.blockers.join(' / '))
-  if (lst(pl.staging)) refuse('임시 폴더 이름이 이미 있음 — 1초 뒤 다시')
   const { src } = pl
+  const lock = acquireLock(pl.skills) // 다른 설치·되돌리기와 겹치지 않게(이미 있으면 여기서 거부 — 아무것도 안 바뀜)
+  let made = false
   try {
-    mkdirSync(pl.staging, { recursive: false })
-    src.files.forEach((rel, i) => {
-      if (i === 1) failPoint(pl, 'copy')
-      mkdirSync(dirname(join(pl.staging, rel)), { recursive: true })
-      copyFileSync(join(SRC, rel), join(pl.staging, rel), constants.COPYFILE_EXCL)
-    })
+    makeStaging(pl.staging); made = true // 못 만들면 그 경로를 지우지 않고 끝난다
+    copyTree(SRC, pl.staging, src.files, (i) => { if (i === 1) failPoint(pl, 'copy') })
     failPoint(pl, 'check')
     const bad = verifyTree(pl.staging, { files: src.files, from: SRC, imports: true })
     if (bad.length) throw new InstallError(4, `새 판 확인 실패 — 대상은 그대로: ${bad.slice(0, 5).join(' / ')}`)
     writeFileSync(join(pl.staging, 'INSTALLED.json'), `${JSON.stringify({ schema: INSTALL_SCHEMA, commit: src.commit, at: pl.now.toISOString(), from: slash(SRC) }, null, 2)}\n`, { flag: 'wx' })
-    const loop = loopState(pl.orchDir) // 복사·확인 사이에 루프가 켜졌으면 바꾸지 않는다
-    if (loop.running) refuse(`총괄 창 경보 루프가 도는 중(${loop.why}) — 창이 끝난 뒤(또는 다음 날 창 시작 전) 다시`)
-    swap(pl, pl.staging)
+    swap(pl, pl.staging, hook) // 직전에 루프·실제 경로를 다시 확인한다
   } catch (e) {
-    try { rmSync(pl.staging, { recursive: true, force: true }) } catch { /* 남은 임시 폴더(점으로 시작)는 무해 — 출력에 적는다 */ }
+    if (made) dropStaging(pl.staging) // 이번 실행이 만든 폴더만 치운다
     throw e instanceof InstallError ? e : new InstallError(4, `설치 도중 실패 — 대상은 그대로: ${String(e?.message ?? e).split('\n')[0].slice(0, 160)}`)
-  }
+  } finally { releaseLock(lock) }
   return { commit: src.commit, target: pl.target, backup: pl.tgt.kind === 'dir' ? pl.backup.path : null, files: src.files.length + 1 }
 }
 
@@ -221,14 +299,31 @@ export function planRollback(arg, { env = process.env, now = new Date() } = {}) 
   if (tgt.kind === 'other') blockers.push('대상 자리에 폴더가 아닌 것이 있음')
   if (loop.running) blockers.push(`총괄 창 경보 루프가 도는 중(${loop.why}) — 창이 끝난 뒤(또는 다음 날 창 시작 전) 다시`)
   const tag = `rollback-${tgt.installed ? tgt.installed.commit.slice(0, 9) : 'unknown'}`
-  return { home, test, ...p, from, tgt, loop, blockers, backup: tgt.kind === 'dir' && plainDir(p.claude) ? backupPlace(p.claude, dayOf(now), tag) : null, now }
+  return { home, test, ...p, from, tgt, loop, blockers, staging: join(p.skills, stagingName('.orchestrator.rollback-', now)), backup: tgt.kind === 'dir' && plainDir(p.claude) ? backupPlace(p.claude, dayOf(now), tag) : null, now }
 }
-/** 되돌리기(--rollback … --apply) — 지금 대상을 새 백업으로 빼고 지정 백업을 제자리로. 백업은 옮기기 전에 문법 확인을 한다(가져오기 확인은 자리 때문에 못 한다 — 설치될 때 통과한 판이다). */
-export function applyRollback(pl) {
+/**
+ * 되돌리기(--rollback … --apply) — 지금 대상을 새 백업으로 빼고 **지정 백업의 사본**을 제자리로(지정 백업은 그대로 남는다).
+ * 설치와 같은 잠금 · 같은 바꿔치기(직전 루프·실제 경로 재확인). 백업은 옮기지 않고 **대상 옆 준비 폴더에 복사한 뒤 거기서** 확인한다(O5 2차):
+ *   모든 항목이 일반 파일·폴더(링크·정션 거부 — 링크 너머는 읽지 않는다) · 필수 파일 · 사본 = 백업(목록·내용 지문) · `.sh` 줄바꿈 · 문법 · 가져오기(설치될 자리 옆이라 이웃 스킬까지 확인된다).
+ * 확인에서 걸리면 거부(코드 3 · 아무것도 안 바뀜 · 준비 폴더는 치운다).
+ */
+export function applyRollback(pl, { hook = null } = {}) {
   if (pl.blockers.length) refuse(pl.blockers.join(' / '))
-  const bad = verifyTree(pl.from)
-  if (bad.length) refuse(`백업 확인 실패 — 아무것도 안 바꿈: ${bad.slice(0, 5).join(' / ')}`)
-  swap(pl, pl.from)
+  const lock = acquireLock(pl.skills)
+  let made = false
+  try {
+    const seen = walk(pl.from)
+    if (seen.odd.length) refuse(`백업 확인 실패 — 아무것도 안 바꿈: 일반 파일·폴더가 아닌 것(링크·정션)이 있음: ${seen.odd.slice(0, 3).join(', ')}`)
+    const files = seen.files.sort()
+    makeStaging(pl.staging); made = true
+    copyTree(pl.from, pl.staging, files)
+    const bad = verifyTree(pl.staging, { files, from: pl.from, imports: true })
+    if (bad.length) refuse(`백업 확인 실패 — 아무것도 안 바꿈: ${bad.slice(0, 5).join(' / ')}`)
+    swap(pl, pl.staging, hook)
+  } catch (e) {
+    if (made) dropStaging(pl.staging)
+    throw e instanceof InstallError ? e : new InstallError(4, `되돌리기 도중 실패 — 대상은 그대로: ${String(e?.message ?? e).split('\n')[0].slice(0, 160)}`)
+  } finally { releaseLock(lock) }
   return { target: pl.target, backup: pl.tgt.kind === 'dir' ? pl.backup.path : null, from: pl.from }
 }
 
@@ -256,9 +351,9 @@ export function main(argv, env = process.env) {
   if (flags['--rollback'] !== undefined) {
     const pl = planRollback(flags['--rollback'], { env })
     out.push(`되돌릴 백업: ${slash(pl.from)}`, `대상: ${slash(pl.target)} — ${pl.tgt.kind === 'absent' ? '없음' : pl.tgt.kind === 'dir' ? '있음' : '⚠ 링크·폴더 아님'}${pl.test ? ' [시험용 가짜 홈]' : ''}`, `경보 루프: ${pl.loop.running ? `⚠ 도는 중(${pl.loop.why})` : `안 돎(${pl.loop.why})`}`)
-    if (!flags['--apply']) { out.push(`할 일(--apply 를 붙일 때만):${pl.backup ? ` 지금 대상 → ${slash(pl.backup.path)} ·` : ''} 백업 → 대상 이름으로`, pl.blockers.length ? `⚠ 지금은 거부됨: ${pl.blockers.join(' / ')}` : '미리 보기 — 아무것도 바꾸지 않았다'); return { exit: 0, lines: out } }
+    if (!flags['--apply']) { out.push(`할 일(--apply 를 붙일 때만): 백업을 ${slash(pl.staging)} 에 복사·확인 →${pl.backup ? ` 지금 대상 → ${slash(pl.backup.path)} ·` : ''} 사본을 대상 이름으로(지정 백업은 그대로 남는다)`, pl.blockers.length ? `⚠ 지금은 거부됨: ${pl.blockers.join(' / ')}` : '미리 보기 — 아무것도 바꾸지 않았다'); return { exit: 0, lines: out } }
     const r = applyRollback(pl)
-    out.push(`✅ 되돌림 — ${slash(r.from)} → ${slash(r.target)}${r.backup ? ` · 직전 판은 ${slash(r.backup)}` : ''}`)
+    out.push(`✅ 되돌림 — ${slash(r.from)} 의 사본 → ${slash(r.target)}${r.backup ? ` · 직전 판은 ${slash(r.backup)}` : ''} · 지정 백업은 그대로 남아 있다`)
     return { exit: 0, lines: out }
   }
   const pl = plan({ env })

@@ -27,7 +27,7 @@ import { join, resolve, dirname, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { epicsDueForRetro, retroConfig } from '../../batch-24-multiAG/engine/epic-retro.mjs'
 import { readNeedsHuman } from './needs-human-lib.mjs'
-import { testRoot, loadConfig, readAlertLog, replaySends, receivedOf } from './alert-lib.mjs'
+import { testRoot, loadConfig, readAlertLog, replaySends, receivedOf, pushesByDay } from './alert-lib.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..', '..')
@@ -263,7 +263,10 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
   out.slotsAgeMin = sl ? ageMin(sl.mtimeMs, nowMs) : U('slots.log 없음')
   out.stalledOver180 = sl ? out.slotsAgeMin > STALL_MIN : U('slots.log 없음')
   const gp = join(state, 'gap-apply.disabled.json')
-  if (statOrNull(gp)) {
+  let gapSt = null // 없음(ENOENT)만 「틈 적용 표식 없음」 — 그 밖 조회 오류는 「모름」(표식이 있는데 못 본 것을 「없음」으로 읽어 정지 조건 ③ 이 통과하지 않게 · O5 2차)
+  try { gapSt = statSync(gp) } catch (e) { if (e?.code !== 'ENOENT') gapSt = U(`gap-apply.disabled.json 조회 실패: ${e?.code ?? '오류'}`) }
+  if (isUnknown(gapSt)) out.gapApply = gapSt
+  else if (gapSt) {
     try { const g = readJson(gp); const dl = Date.parse(g.deadline); out.gapApply = { phase: g.phase ?? null, at: g.at ?? null, deadline: g.deadline ?? null, overdue: Number.isFinite(dl) ? dl < nowMs : U('deadline 모름') } } catch (e) { out.gapApply = U(`gap-apply.disabled.json 읽기 실패: ${e.message}`) }
   } else out.gapApply = { phase: 'none' }
   return out
@@ -275,7 +278,9 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
 export const TASK_QUERY_TIMEOUT_MS = 15000
 const TASK_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/ // 폴더 구분·따옴표·옵션 글자 없음(인수 하나로만 넘긴다 · 셸 없음)
 const TASK_ON = new Set(['enabled', '사용']); const TASK_OFF = new Set(['disabled', '사용 안 함', '사용 안함']) // 「예약된 작업 상태」 칸(영문·한글 Windows)
-const TASK_RUNNING = new Set(['running', '실행 중'])
+// 「상태」 칸 — **아는 낱말만** 실행/비실행으로 인정한다(O5 2차). 대기(queued)는 곧 도는 것이라 실행 쪽(= 정지 아님)으로 둔다 · 그 밖 낯선 낱말은 모름.
+const TASK_RUNNING = new Set(['running', '실행 중', 'queued', '대기 중'])
+const TASK_IDLE = new Set(['ready', '준비', 'disabled', '사용 안 함', '사용 안함'])
 /** 조회 인수 — 여기서만 만든다(/query 뿐). 이름 모양이 틀리면 예외. */
 export function taskQueryArgs(name) {
   if (typeof name !== 'string' || !TASK_NAME.test(name)) throw new Error('예약 작업 이름 모양이 아님')
@@ -306,19 +311,24 @@ function csvRow(line) {
  * `schtasks /query /tn <이름> /fo csv /v` 출력 → { enabled, running, status, nextRun, lastRun, lastResult } 또는 「모름」.
  * 열 **자리**로 읽는다(머리글은 Windows 언어마다 다르다): 1 작업 이름 · 2 다음 실행 · 3 상태 · 5 마지막 실행 · 6 마지막 결과 · 11 예약된 작업 상태(사용/사용 안 함).
  * 트리거가 여럿이면 줄도 여럿이다 — 한 줄이라도 「사용」이면 켜짐 · 전부 「사용 안 함」일 때만 꺼짐 · 모르는 낱말이 섞이면 모름.
+ * 실행 여부(running)도 같다(O5 2차): 한 줄이라도 아는 「실행」 낱말이면 실행 중 · 전부 아는 「비실행」 낱말일 때만 실행 안 함 · **낯선 상태 낱말이 섞이면 모름**.
+ * 빈 결과 · 머리글만 있음 · **열 수가 머리글과 다른 줄이 하나라도 있음** = 통째로 모름(그 줄을 버리고 남은 줄만으로 「꺼짐」이라 하지 않는다).
  * 시각·상태 글은 운영체제가 낸 표시용 글이다(판정에는 enabled·running 만 쓴다).
  */
 export function parseTaskCsv(text, name) {
   const rows = String(text ?? '').split(/\r?\n/).filter((l) => l.trim()).map(csvRow)
   if (rows.length < 2 || rows[0].length < 12) return U('예약 조회 결과 모양이 다름(줄·열 수)')
   const head = rows[0]; const word = (v) => String(v ?? '').trim().toLowerCase()
-  const mine = rows.slice(1).filter((r) => r.length === head.length && r[1] !== head[1])
+  if (rows.slice(1).some((r) => r.length !== head.length)) return U('예약 조회 결과에 열 수가 다른 줄이 있음')
+  const mine = rows.slice(1).filter((r) => r[1] !== head[1])
   if (!mine.length || mine.some((r) => word(r[1]).replace(/^\\+/, '') !== name.toLowerCase())) return U('예약 조회 결과가 그 작업의 것이 아님')
   const on = mine.map((r) => (TASK_ON.has(word(r[11])) ? true : TASK_OFF.has(word(r[11])) ? false : null))
+  const run = mine.map((r) => (TASK_RUNNING.has(word(r[3])) ? true : TASK_IDLE.has(word(r[3])) ? false : null))
   const show = (v) => String(v ?? '').replace(/[^\p{L}\p{N} :./-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
   return {
     enabled: on.includes(true) ? true : on.every((x) => x === false) ? false : U('「예약된 작업 상태」 칸이 모르는 낱말'),
-    running: mine.some((r) => TASK_RUNNING.has(word(r[3]))), status: show(mine[0][3]), nextRun: show(mine[0][2]), lastRun: show(mine[0][5]), lastResult: show(mine[0][6]),
+    running: run.includes(true) ? true : run.every((x) => x === false) ? false : U('「상태」 칸이 모르는 낱말'),
+    status: show(mine[0][3]), nextRun: show(mine[0][2]), lastRun: show(mine[0][5]), lastResult: show(mine[0][6]),
   }
 }
 /**
@@ -752,6 +762,9 @@ export function readAlertPath(orchDir, projects, nowMs, configPath = null) {
   const log = readAlertLog(alerts)
   const recovered = log.lines.filter((l) => l.type === 'log-recovered').at(-1) // 경보 길이 기록을 격리·복구한 마지막 시각(보고에 「경보 기록 복구」 1줄)
   out.log = { state: log.state, corrupt: log.corrupt, ...(recovered ? { recoveredAt: recovered.at } : {}) }
+  // 날짜별 확정 푸시 수(오늘-7 … 오늘) — 보고 주기(P6)가 아침 기록값 대신 쓰는 재료. 기록이 그 날을 덮지 못하면 null(모름 — 0 이 아니다 · alert-lib pushesByDay 규칙 그대로).
+  const dayAt = (back) => { const d = new Date(nowMs); return localDay(new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime()) }
+  out.pushesByDay = pushesByDay(log, dayAt(7), dayAt(0), nowMs)
   if (log.state === 'absent') out.lastReceived = U('alerts.log 없음(O4 전)')
   else if (log.state !== 'ok') { out.degraded.push(`log-${log.state}`); out.lastReceived = U(`기록 손상 — ${log.why}`) }
   else {

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { scan, readPlannerObs, readAlertPath } from './orch-scan.mjs'
 import {
-  buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
+  buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, overlayPushes, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
   oneLine, quote, cut, clampLines, addDays, scanFreshness, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
 } from './orch-report.mjs'
 
@@ -118,7 +118,8 @@ const stopSpecs = (inj) => P3({
   barosbid: { held: 1, feedRejected: 1, level: { level: 0, gen: 1 } },
 })
 const S = {
-  normal: await makeScenario('normal', P3({ baroos: { feedQueue: 1 } }), { levels: false, alerts: [sendLine('2026-12-13T23:35:00.000Z', 's1', 'requested', { test: true }), sendLine('2026-12-13T23:40:00.000Z', 's1', 'received', { test: true }), sendLine('2026-12-20T05:03:00.000Z', 's2', 'requested'), sendLine('2026-12-20T05:20:00.000Z', 's2', 'received'),
+  normal: await makeScenario('normal', P3({ baroos: { feedQueue: 1 } }), { levels: false, alerts: [JSON.stringify({ at: '2026-12-01T00:00:00.000Z', type: 'takeover', gen: 1, owner: 'sess-0' }), // 경보 기록이 P6 창(12-14~12-20)을 처음부터 덮는다 — 푸시 수는 이 기록에서 날짜별로 다시 센다(O5 2차)
+    sendLine('2026-12-13T23:35:00.000Z', 's1', 'requested', { test: true }), sendLine('2026-12-13T23:40:00.000Z', 's1', 'received', { test: true }), sendLine('2026-12-20T05:03:00.000Z', 's2', 'requested'), sendLine('2026-12-20T05:20:00.000Z', 's2', 'received'),
     sendLine('2026-12-20T22:00:00.000Z', 's3', 'undeliverable', { note: 'received 아님' }), sendLine('2026-12-20T23:10:00.000Z', 's4', 'requested', { mode: 'received' }), sendLine('2026-12-20T23:20:00.000Z', 's5', 'requested', { test: true }), sendLine('2026-12-20T23:21:00.000Z', 's5', 'received', { test: true })], handover: HANDOVER('이상 없음 — 3개 프로젝트 정상 · 👤 차례 0건', []).replace('횟수: 2', '횟수: 0').replace('푸시: 1 ·', '푸시: 0 ·').replace('대기: 3', '대기: 0'), metrics: quiet14 }),
   stopped: await makeScenario('stopped', stopSpecs(false), { handover: HANDOVER('러너 이상 없음 · 👤 차례 3건', ['[BarosOne] main 반영 3회 연속 실패 — 러너 창에서 확인', 'Baroos 회고 질문 2건 답 대기']) }),
   nearDone: await makeScenario('near-done', P3({
@@ -810,4 +811,41 @@ test('러너 예약 직접 조회(O5 · 5차 sol high) — 예약을 다시 켰�
   const pOn = await scanWith('사용'); const pOff = await scanWith('사용 안 함')
   assert.equal(pOn.liveness.lock.present, false); assert.equal(pOn.watchdog.task, 'Disabled'); assert.equal(pOn.schedule.runner.enabled, true)
   assert.equal(entryConditions(pOn).c3.ok, false, '옛 Disabled 진단 + lock 없음이어도 직접 조회가 켜짐이면 정지가 아니다'); assert.equal(entryConditions(pOff).c3.ok, true)
+  // 2차(O5): 조회는 됐지만 판독이 모름인 경우 — 낯선 상태 낱말 · 열 수가 다른 줄 · 빈 결과 · 틈 적용 표식 조회 오류 → 「인계 가능 후보」가 나오지 않는다
+  const scanRaw = async (query) => (await scan({ configPath: config, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: orchDir, taskQuery: query })).res
+  const turnsOf = (res) => buildReport(res, { nowMs: NOW }).json.humanTurns.all.map((t) => t.kind)
+  const odd = await scanRaw((name) => taskCsv(name, '사용 안 함', '알 수 없는 상태'))
+  assert.equal(odd.projects[0].schedule.runner.enabled, false); assert.ok(isUnknown(odd.projects[0].schedule.runner.running), '낯선 상태 = 실행 안 함이 아니라 모름')
+  assert.ok(isUnknown(entryConditions(odd.projects[0]).c3.ok)); assert.equal(turnsOf(odd).includes('last-check'), false)
+  for (const [name, query] of [['열 수 다른 줄', (n) => `${taskCsv(n, '사용 안 함', '사용 안 함')}"PC","\\${n}","N/A"\r\n`], ['빈 결과', () => ''], ['머리글만', (n) => taskCsv(n, '사용 안 함', '사용 안 함').split('\r\n')[0]]]) {
+    const r = await scanRaw(query)
+    assert.ok(isUnknown(r.projects[0].schedule.runner), name); assert.ok(isUnknown(entryConditions(r.projects[0]).c3.ok), name); assert.equal(turnsOf(r).includes('last-check'), false, name)
+  }
+  const good = await scanRaw((name) => taskCsv(name, '사용 안 함', '사용 안 함'))
+  const gapErr = { ...good, projects: [{ ...good.projects[0], liveness: { ...good.projects[0].liveness, gapApply: U('gap-apply.disabled.json 조회 실패: EACCES') } }] }
+  assert.equal(entryConditions(good.projects[0]).c3.ok, true, '기준: 판독이 온전하면 ③ 통과'); assert.ok(isUnknown(entryConditions(gapErr.projects[0]).c3.ok), '틈 적용 표식 조회 오류 = 모름'); assert.equal(turnsOf(gapErr).includes('last-check'), false)
+})
+
+// ── O5 2차: 실제 정지 푸시의 출처 = 경보 기록(수집기가 날짜별로 다시 센 값) ─────────────────────────────────
+test('P6 푸시 수의 출처(2차 sol·astra high) — 수집 결과의 날짜별 푸시 수(alertPath.pushesByDay)가 날짜별 기록의 아침 값을 이긴다 · 모르는 날(null)은 판단 보류 · 옛 수집 결과면 기록값 그대로', () => {
+  const days = Array.from({ length: 7 }, (_, i) => addDays('2026-12-21', i - 7)) // 12-14 … 12-20
+  const metrics = { given: true, readable: true, firstDay: '2026-12-01', days, records: days.map((day) => ({ day, userTurns: 0, realStopPushes: 0, testPushes: 0, decisionsWaiting: 0 })) }
+  const withPushes = (byDay) => { const s = fresh1([proj(three({ 3: 2 }))]); s.alertPath = { ...s.alertPath, ...(byDay === undefined ? {} : { pushesByDay: byDay }) }; return buildReport(s, { nowMs: NOW, metrics }).json.p6 }
+  const all = (v) => Object.fromEntries([...days, '2026-12-21'].map((d) => [d, typeof v === 'function' ? v(d) : v]))
+  // 옛 수집 결과(그 칸 없음) = 날짜별 기록값 그대로
+  assert.equal(withPushes(undefined).weeklyEligible, true)
+  // 경보 기록에서 센 값이 전부 0 = 조건 충족 그대로
+  assert.equal(withPushes(all({ real: 0, test: 0 })).weeklyEligible, true)
+  // 아침 기록은 0 이지만 경보 기록에는 그날 오후 푸시가 2건 → 전환 조건 아님
+  const late = withPushes(all((d) => (d === '2026-12-18' ? { real: 2, test: 1 } : { real: 0, test: 0 })))
+  assert.deepEqual([late.weeklyEligible, late.realStopPushes, late.testPushes, late.notEligibleWhy], [false, 2, 1, ['실제 정지 푸시 2건']])
+  // 경보 기록이 덮지 못한 날(null) = 모름 — 기록에 0 이 적혀 있어도 채우지 않는다
+  const hole = withPushes(all((d) => (d <= '2026-12-15' ? null : { real: 0, test: 0 })))
+  assert.ok(isUnknown(hole.weeklyEligible)); assert.deepEqual([hole.missingDays, hole.pushUnknownDays], [['2026-12-14', '2026-12-15'], ['2026-12-14', '2026-12-15']])
+  // 오늘 수(복귀 신호)도 경보 기록 값 — 이번 주(월 12-21) 2건이면 복귀 신호
+  assert.equal(withPushes(all((d) => (d === '2026-12-21' ? { real: 2, test: 0 } : { real: 0, test: 0 }))).returnSignal, true)
+  // 덧씌우기 함수: 표에 있는 날은 표의 값 · 기록이 없는 날은 푸시 칸만 든 줄을 보탠다 · 표가 없으면 그대로
+  const recs = [{ day: '2026-12-19', userTurns: 1, realStopPushes: 9, testPushes: 9, decisionsWaiting: 0 }]
+  assert.deepEqual(overlayPushes(recs, { '2026-12-19': { real: 1, test: 0 }, '2026-12-20': null, 'x': { real: 5 } }), [{ day: '2026-12-19', userTurns: 1, realStopPushes: 1, testPushes: 0, decisionsWaiting: 0 }, { day: '2026-12-20', userTurns: null, decisionsWaiting: null, realStopPushes: null, testPushes: null }])
+  assert.equal(overlayPushes(recs, null), recs); assert.deepEqual(overlayPushes(null, undefined), [])
 })

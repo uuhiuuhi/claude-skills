@@ -442,6 +442,24 @@ test('러너 예약 직접 조회(O5 · 5차 sol high) — 조회 인수는 /que
   assert.ok(isUnknown(SC.parseTaskCsv(taskCsv([taskRow('t', '')]), 't').enabled))
   // 모양이 다르면 통째로 모름: 빈 출력 · 머리글만 · 열 모자람 · 다른 작업의 줄
   for (const text of ['', csvLine(TASK_HEAD_KO), '"a","b"\r\n"1","2"\r\n', taskCsv([taskRow('other-task', '사용 안 함')]), taskCsv([taskRow('t', '사용 안 함'), taskRow('other', '사용 안 함')])]) assert.ok(isUnknown(SC.parseTaskCsv(text, 't')), JSON.stringify(text.slice(0, 40)))
+  // 2차(O5 · sol high · astra medium): 「상태」 칸도 **아는 낱말만** 실행/비실행 — 낯선 상태는 「실행 안 함」이 아니라 모름 · 대기(queued)는 곧 도는 것이라 정지가 아니다
+  const run1 = (status, head = TASK_HEAD_KO) => SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함', status)], head), 't').running
+  for (const s of ['준비', '사용 안 함', '사용 안함', 'Ready', 'Disabled', ' READY ']) assert.equal(run1(s), false, s)
+  for (const s of ['실행 중', 'Running', '대기 중', 'Queued']) assert.equal(run1(s), true, s)
+  for (const s of ['???', '', '알 수 없음', 'Could not start', '준비됨', 'Bereit']) assert.ok(isUnknown(run1(s)), `낯선 상태 「${s}」 = 모름`)
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함', '준비'), taskRow('t', '사용 안 함', '실행 중')]), 't').running, true, '한 줄이라도 실행 중이면 실행 중')
+  assert.ok(isUnknown(SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함', '준비'), taskRow('t', '사용 안 함', '???')]), 't').running), '낯선 상태가 섞이면 모름')
+  // 열 수가 머리글과 다른 줄이 하나라도 있으면 통째로 모름(그 줄을 버리고 남은 줄만으로 「꺼짐」이라 하지 않는다) · 빈 결과도 모름
+  const full = taskCsv([taskRow('t', '사용 안 함', '사용 안 함')])
+  for (const odd of [csvLine(taskRow('t', '사용', '실행 중').slice(0, 9)), csvLine([...taskRow('t', '사용', '실행 중'), '덤']), '"잘린 줄']) assert.match(SC.parseTaskCsv(`${full}${odd}\r\n`, 't').why ?? '', /열 수가 다른 줄/, odd.slice(0, 30))
+  assert.equal(SC.parseTaskCsv(full, 't').enabled, false, '온전한 출력은 그대로 읽힌다')
+  for (const empty of ['', '\r\n', ' \r\n \r\n']) assert.ok(isUnknown(SC.parseTaskCsv(empty, 't')), '빈 결과 = 모름')
+  // 틈 적용 표식(gap-apply.disabled.json): 없음(ENOENT)만 「없음」 — 그 밖 조회 오류는 모름(표식이 있는데 못 본 것을 없다고 읽지 않는다)
+  const gone = SC.readLiveness(join(ROOT, 'no-such-state'), NOW, { checkPid: false })
+  assert.deepEqual([gone.gapApply, gone.lock], [{ phase: 'none' }, { present: false }], '폴더·파일이 없음 = 표식 없음')
+  const broken = SC.readLiveness(`${join(ROOT, 'bad')}\0state`, NOW, { checkPid: false }) // 조회 자체가 오류(ENOENT 아님)
+  assert.ok(isUnknown(broken.gapApply), JSON.stringify(broken.gapApply)); assert.match(broken.gapApply.why, /gap-apply\.disabled\.json 조회 실패/); assert.ok(isUnknown(broken.lock))
+  assert.match(code, /try \{ gapSt = statSync\(gp\) \} catch \(e\) \{ if \(e\?\.code !== 'ENOENT'\) gapSt = U\(/)
   // readSchedule — 이름 검사 → 조회 → 판독. 조회 함수는 주입(가짜)
   const P = { id: 'n', tasks: { runner: 'fake-auto-slots', watchdog: 'fake-watchdog' } }; const CFG = { project: 'fake' }
   const asked = []

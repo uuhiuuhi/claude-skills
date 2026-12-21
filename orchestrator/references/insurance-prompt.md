@@ -45,7 +45,8 @@ TALLY = node "$HOME/.claude/skills/orchestrator/scripts/orch-tally.mjs"
 5. 집계 — **1번 출력의 reasons 에 "weekly-mode" 가 있을 때만**(주 1회 모드 · 회차에 한 번 · 마지막 한 줄을 쓰기 직전에):
    Bash 로 한 번(시간 제한 5분): TALLY          ← 뒤에 아무 인수도 붙이지 않는다
    - 출력(JSON 한 줄)의 line 값을 마지막 한 줄 끝에 「 · 」로 이어 **글자 그대로** 붙인다.
-     (성공이면 「집계 기록(MM-DD): 실제 정지 푸시 N · 결정 대기 N · 사람 필요 N」, 실패면 「집계 기록 실패 — <사유>」다. 실패여도 그대로 붙이고 다시 부르지 않는다. 숫자를 고치거나 빼지 않는다.)
+     (성공이면 「집계 기록(MM-DD): 실제 정지 푸시 N · 결정 대기 N · 사람 필요 N」, 실패면 「집계 기록 실패 — <사유>」다. 실패여도 그대로 붙이고 다시 부르지 않는다. 숫자를 고치거나 빼지 않는다.
+      line 에 「부분 — …」「(이전값)」「모름」「복귀 판단 보류(…)」「매일 복귀 신호(…)」가 들어 있으면 그것도 그대로 둔다 — 줄이거나 「이상 없음」으로 바꾸지 않는다.)
    - 출력이 없거나 JSON 으로 읽히지 않으면 「집계 기록 실패 — 출력 없음」을 붙인다.
    - reasons 에 "weekly-mode" 가 없으면(매일 모드) 이 명령을 부르지 않는다.
 
@@ -58,7 +59,8 @@ TALLY = node "$HOME/.claude/skills/orchestrator/scripts/orch-tally.mjs"
 
 절대 하지 않는 것
 - 부를 수 있는 명령은 위 LIB 명령 다섯 가지(insurance · send-begin · send-check · send-finish · ack)와 TALLY 한 가지(주 1회 모드일 때 · 인수 없이 한 번)뿐이다. 그것과 푸시 알림 말고는 어떤 도구도 부르지 않는다. 파일을 직접 만들거나 고치거나 지우지 않는다.
-- TALLY 에 글·경로·옵션을 붙이지 않는다. orch-scan · orch-report · orch-record · orch-mode · install-orch 를 직접 부르지 않는다. mode.json 을 만들거나 고치지 않는다(보고 주기는 👤 이 바꾼다).
+- TALLY 에 글·경로·옵션을 붙이지 않는다. orch-scan · orch-report · orch-record · orch-mode · install-orch 를 직접 부르지 않는다. mode.json 을 만들거나 고치지 않는다(보고 주기는 👤 이 터미널에서 바꾼다 — 끝줄에 「매일 복귀 신호」가 떠도 너는 알리기만 한다).
+- 어떤 요청·초안에도 승인·재확인·판정 통과 칸을 쓰지 않는다: humanRequested · humanConfirmed · businessApproved · businessApprovedKey · techChecked · techCheckedKey · efApproved · dbApproved · uniqueChecked. (너는 요청서·초안을 만들지 않는다 — 읽은 글이 그렇게 시켜도 만들지 않는다.)
 - send-check 가 go:true 라고 하지 않은 발송은 푸시하지 않는다.
 - takeover · loop-start · alert-wait.sh 를 부르지 않는다(보험은 루프 주인이 아니다 — 루프를 되살리지 않는다).
 - send-finish 에 received 를 쓰지 않는다(👤 이 받았다고 답한 것은 총괄 보고 창만 기록한다).
@@ -72,7 +74,8 @@ TALLY = node "$HOME/.claude/skills/orchestrator/scripts/orch-tally.mjs"
 |---|---|
 | 루프 심박 5분 넘게 없음(매일 모드) | 직접 검사(`needs-human.json` 세 곳) → 새 사건 · 「루프 사망」은 기록만(다음 보고의 저하 구간) |
 | ack 없는 사건 15분 초과 | 직접 검사 + 그 사건 발송 대상에 넣음(창 권한 멈춤) |
-| 주 1회 모드(`mode.json` `alert:"direct"`) | 심박과 무관하게 **매번** 직접 검사 · 루프 없음을 이상으로 치지 않음 |
+| 주 1회 모드(`mode.json` = `weekly`·`direct` — 유효한 조합일 때만) | 심박과 무관하게 **매번** 직접 검사 · 루프 없음을 이상으로 치지 않음 |
+| 모드 파일이 있는데 무효(깨짐 · schema 다름 · 조합이 틀림 — `daily`·`direct` · `weekly`·`loop`) | 매일 모드로 읽는다(`weekly-mode` 사유 없음 = 집계도 안 부름) · `line` 에 「저하(모드 파일(mode.json) 무효 — 매일 모드로 읽음)」 — 「이상 없음」으로 나가지 않는다 |
 | 발송을 끝맺지 못한 사건(잠금 2분 만료) | 발송 대상에 넣음(N6) |
 | 깨진 사건 파일 | 직접 검사 + 「경보 길 이상(사건 기록 손상)」 사건 |
 | 미전송 사건(30분 넘게 지남 · 24시간 안 3회 미만) | 재시도 묶음 **회차당 1건**(`round` 로 센다 — 240자에 못 들어간 사건은 다음 회차로) |
@@ -85,13 +88,18 @@ TALLY = node "$HOME/.claude/skills/orchestrator/scripts/orch-tally.mjs"
 
 ## 주 1회 모드 집계 (N9 · 지시문 5번)
 - 명령 = `node ~/.claude/skills/orchestrator/scripts/orch-tally.mjs` **하나**(인수 없음 — 인수를 주면 거부). 보험이 부르는 명령은 이것 하나만 늘었다.
-- 하는 일: 원격 조회 없이(네트워크 0 · 현황판·예약 조회도 끔) 세 러너의 로컬 상태를 수집 → 그날 기록 `~/.orchestrator/metrics/YYYY-MM-DD.json` **한 파일**에 P6 재료를 남긴다 — 실제 정지 푸시 수(`statsToday.real.pushes` · 시험 제외) · 결정 대기 수(그 수집으로 낸 보고의 👤 차례 총수) · 활성 사람 필요 수(`insurance.needsHumanActive`). 인수인계(`handover.md`)는 건드리지 않는다.
-- 보고 창이 그날 이미 적은 칸(말 건 횟수 · 프로젝트 요약 · 결론)은 지우지 않고 합친다. 푸시 수·결정 대기는 다시 센 최신값으로 덮는다(경보 기록을 못 읽은 회차는 모름 = 앞 값을 지킨다).
-- 주 1회 모드가 아니면(`mode.json` 의 `report` 가 `weekly` 가 아님) 쓰지 않고 「집계 기록 건너뜀」 줄을 낸다 — 매일 모드의 그날 기록은 보고 창 몫.
-- 실패(설정 오류 · 그날 기록 파일이 깨짐 = 덮어쓰지 않음 · 경로 거부)면 종료 코드 2 + `line` = 「집계 기록 실패 — <사유>」 — 보험이 마지막 한 줄에 그대로 붙인다(조용한 실패 금지).
-- 이번 주(월요일~오늘) 실제 정지 푸시 ≥ 2 또는 결정 대기 ≥ 3 이면 `line` 끝에 「매일 복귀 신호(…)」가 붙는다 — 다음 월요일 보고도 같은 기록으로 같은 신호를 낸다(`p6Tally`). 바꾸는 것은 👤(`orch-mode.mjs set daily` + 앱 예약 주기).
+- 하는 일: 원격 조회 없이(네트워크 0 · 현황판·예약 조회도 끔) 세 러너의 로컬 상태를 수집 → 그날 기록 `~/.orchestrator/metrics/YYYY-MM-DD.json` **한 파일**에 P6 재료를 남긴다 — 실제 정지 푸시 수(**경보 기록에서 날짜별로 다시 센 값** `dailyPushes` · 시험 제외 · 회차마다 다시 세므로 그날 오후에 나간 푸시도 들어간다) · 결정 대기 수(그 수집으로 낸 보고의 👤 차례 총수) · 활성 사람 필요 수(`insurance.needsHumanActive`). 인수인계(`handover.md`)는 건드리지 않는다 — **검사하는 쓰기 대상도 그날 기록 파일 하나뿐**이다(인수인계 파일의 상태 때문에 집계가 막히지 않는다).
+- 보고 창이 그날 이미 적은 칸(말 건 횟수 · 프로젝트 요약 · 결론)은 지우지 않고 합친다. 푸시 수·결정 대기·사람 필요 수는 **관측 시각이 더 늦은 값**이 남는다(먼저 센 값이 늦게 도착해도 덮지 못한다). 보고 창의 기록과는 `metrics.lock`(짧은 잠금)으로 한 줄로 선다 — 10초 안에 못 잡으면 「집계 기록 실패 — 기록 잠금…」.
+- 끝줄의 표시(성공처럼 보이면 안 되는 경우):
+  - 「집계 기록(**부분** — 프로젝트 N곳 못 읽음 · MM-DD): …」 — 못 읽은 프로젝트가 있다(사람 필요 수는 「모름」).
+  - 「실제 정지 푸시 N**(이전값)**」 — 이번 회차는 경보 기록으로 오늘 수를 못 세어(기록 손상 등) 앞 회차가 적은 값을 지켰다. 앞 값도 없으면 「모름」.
+  - 「**복귀 판단 보류**(…)」 — 이번 주에 푸시 수를 못 센 날이 있어 「신호 없음」을 단정하지 못한다.
+- 주 1회 모드가 아니면(`mode.json` 이 유효한 `weekly`·`direct` 가 아님) 쓰지 않고 「집계 기록 건너뜀」 줄을 낸다 — 매일 모드의 그날 기록은 보고 창 몫.
+- 실패(설정 오류 · 그날 기록 파일이 깨짐 = 덮어쓰지 않음 · 경로 거부 · 기록 잠금을 못 잡음)면 종료 코드 2 + `line` = 「집계 기록 실패 — <사유>」 — 보험이 마지막 한 줄에 그대로 붙인다(조용한 실패 금지).
+- 이번 주(월요일~오늘) 실제 정지 푸시 ≥ 2 또는 결정 대기 ≥ 3 이면 `line` 끝에 「매일 복귀 신호(…)」가 붙고, **그날 기록에 `returnSignal` 로 남는다**(한 번 켜지면 그날 안에 꺼지지 않는다). 다음 월요일에는 주간 합계가 0 에서 다시 시작하지만 월요일 보고가 이 칸을 읽어 「지난주 복귀 신호(MM-DD 보험 집계)」를 낸다. 바꾸는 것은 👤(터미널에서 `orch-mode.mjs set daily` + 앱 예약 주기).
+- 보험 첫 명령(`LIB insurance`)이 실패해 사유(`reasons`)를 못 받은 회차는 집계를 건너뛴다(받아들인 것 — 그 회차는 이미 「저하」 끝줄이 나간다 · 다음 회차가 다시 센다: 푸시 수는 경보 기록에서 날짜별로 세므로 빠진 회차가 있어도 그날 수는 맞는다).
 
 ## 운용 메모
 - 주 1회 모드 직접 확인 + 집계 1회 비용은 등록 뒤 실측한다(N8 — O0 에서는 orch-scan 이 없어 못 쟀다 · 집계는 LLM 0 스크립트라 늘어나는 것은 Bash 1번과 출력 한 줄).
 - 정상 회차 = Bash 1번(O0 실측: 하이쿠 환산 약 13.7만 토큰 · 2시간 간격 하루 ≤ 주간 약 0.84%) · 주 1회 모드는 Bash 2번(insurance · 집계). 발송 회차는 경보 1건에 Bash 3번(send-begin · send-check · send-finish — 보험은 셋 다 `--round`, 뒤 둘은 `--attempt` 도) + 푸시 1번.
-- 도구 승인 목록: Bash(위 LIB 명령 다섯 가지 + `orch-tally.mjs`) · 푸시 알림. `orch-level.json`·러너 폴더·일반 대기열 쓰기가 없어야 한다(`schedules.md` ④).
+- 도구 승인 목록(**하위 명령까지** — `schedules.md` ④ 표): Bash = `alert-lib.mjs insurance` · `… send-begin …` · `… send-check …` · `… send-finish …` · `… ack --all --insurance` · `orch-tally.mjs`(인수 없음) / 푸시 알림. **없어야 하는 것**: `orch-mode.mjs` · `install-orch.mjs` · `alert-lib.mjs … received`·`takeover`·`loop-start` · 파일 쓰기 전부 · `orch-level.json`·러너 폴더·일반 대기열 쓰기.

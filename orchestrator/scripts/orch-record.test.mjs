@@ -2,13 +2,13 @@
 // 실행: node --test orchestrator/scripts/orch-record.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync, renameSync, rmSync, existsSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync, renameSync, rmSync, utimesSync, existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { record, recordTally, mergeTally, checkDir, checkTarget, writeAtomic, forbiddenRoots, orchRoot, parseArgs, readNotes, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
+import { record, recordTally, mergeTally, METRICS_LOCK, METRICS_LOCK_WAIT_MS, METRICS_LOCK_TTL_MS, checkDir, checkTarget, writeAtomic, forbiddenRoots, orchRoot, parseArgs, readNotes, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
 import { parseHandover, loadMetrics, buildReport } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul'
@@ -17,6 +17,8 @@ const RECORD = join(HERE, 'orch-record.mjs')
 const NOW = Date.parse('2026-12-21T08:31:00+09:00')
 const iso = (ms) => new Date(ms).toISOString()
 const H = 3600000; const M = 60000
+/** P6 칸의 값 4개만(관측 시각 칸 pushesAt·decisionsAt 은 따로 본다 — O5 2차) */
+const core = ({ userTurns, realStopPushes, testPushes, decisionsWaiting }) => ({ userTurns, realStopPushes, testPushes, decisionsWaiting })
 const p2 = (n) => String(n).padStart(2, '0')
 const stamp = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}` } // 감시자 일지 시각 모양(이 PC 지역 시각)
 const ROOT = realpathSync.native(mkdtempSync(join(tmpdir(), 'orch-record-test-')))
@@ -75,7 +77,7 @@ test('정상 — 총괄 폴더 안에 두 파일만 · 임시 파일 안 남음 
   assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'])
   const m = JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8'))
   assert.equal(m.schema, 'orch-metrics/1'); assert.equal(m.conclusion, 'stop')
-  assert.deepEqual(m.p6, { userTurns: 0, realStopPushes: null, testPushes: null, decisionsWaiting: 1 })
+  assert.deepEqual(core(m.p6), { userTurns: 0, realStopPushes: null, testPushes: null, decisionsWaiting: 1 })
   const a = m.projects.alpha
   assert.equal(a.state, 'stop'); assert.equal(a.stage, 'in-progress'); assert.deepEqual(a.needsHuman, { status: 'active', stale: false, active: 1, kinds: { 'runner-stopped': 1 } })
   assert.deepEqual(a.stories, { done: 5, backlog: 2, review: 1 }); assert.deepEqual(a.doneByDay, { '2026-12-19': 1, '2026-12-20': 2, '2026-12-21': 0 })
@@ -97,7 +99,7 @@ test('같은 날 두 번 — 관측 누적이 중복되지 않음 · 말 건 횟
   record(miniScan({ extraObs: [obsAt(-2 * H, 4)], at: NOW + 5 * H }), { testDir: dir, nowMs: NOW + 5 * H, userTurns: 3, testPushes: 1, configPath: CONFIG })
   let m = JSON.parse(readFileSync(mp, 'utf8'))
   assert.deepEqual(m.projects.alpha.observations.map((o) => o.picked), [2, 0, 4]); assert.equal(new Set(m.projects.alpha.observations.map((o) => o.runId)).size, 3)
-  assert.deepEqual(m.p6, { userTurns: 3, realStopPushes: null, testPushes: 1, decisionsWaiting: 1 })
+  assert.deepEqual(core(m.p6), { userTurns: 3, realStopPushes: null, testPushes: 1, decisionsWaiting: 1 })
   assert.equal(m.firstRecordedAt, iso(NOW)); assert.equal(m.updatedAt, iso(NOW + 5 * H))
   // 값을 안 주고 다시 돌려도 앞 값을 잃지 않는다 · 작은 값으로 덮이지 않는다
   record(miniScan({ at: NOW + 6 * H }), { testDir: dir, nowMs: NOW + 6 * H, userTurns: 1, configPath: CONFIG })
@@ -325,10 +327,108 @@ test('두 파일 중 하나만 바뀐 실패(sol·astra medium) — 실제로 �
 test('소스 —자식 프로세스·eval·네트워크 없음 · 쓰기는 원자적 쓰기 한 곳뿐', () => {
   const src = readFileSync(RECORD, 'utf8').replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
   for (const bad of [/child_process/, /\beval\s*\(/, /new\s+Function\b/, /\bimport\s*\(/, /\brequire\s*\(/, /appendFile|unlink|copyFile|createWriteStream|truncate|utimes|symlinkSync|chmod/, /node:(http|https|net|dgram|tls|dns|worker_threads|vm)\b/, /\bfetch\s*\(|WebSocket|XMLHttpRequest/]) assert.equal(bad.test(src), false, `금지 패턴 ${bad}`)
-  for (const fn of ['writeFileSync(', 'renameSync(', 'mkdirSync(', 'rmSync(']) assert.equal(src.split(fn).length - 1, 1, `${fn} 는 한 번만(원자적 쓰기 안)`)
-  const body = /export function writeAtomic[\s\S]*?\n}\n/.exec(src)[0]
-  for (const fn of ['writeFileSync(', 'renameSync(', 'mkdirSync(', 'rmSync(']) assert.ok(body.includes(fn))
+  // 파일을 만들고·옮기고·지우는 호출은 두 함수 안에만 있다: 원자적 쓰기(writeAtomic) · 날짜별 기록 잠금(withMetricsLock — O5 2차)
+  const body = /export function writeAtomic[\s\S]*?\n}\n/.exec(src)[0]; const lock = /export function withMetricsLock[\s\S]*?\n}\n/.exec(src)[0]
+  const rest = src.replace(body, '').replace(lock, '')
+  for (const fn of ['writeFileSync(', 'renameSync(', 'linkSync(', 'mkdirSync(', 'rmSync(']) assert.equal(rest.includes(fn), false, `${fn} 는 원자적 쓰기·기록 잠금 안에서만`)
+  for (const fn of ['writeFileSync(', 'renameSync(', 'mkdirSync(', 'rmSync(']) { assert.ok(body.includes(fn)); assert.equal(body.split(fn).length - 1, 1, `원자적 쓰기 안의 ${fn} 는 한 번`) }
   assert.ok(body.indexOf('checkTarget(') < body.indexOf('mkdirSync('), '폴더를 만들기 전에 경로 검사')
+  assert.match(lock, /checkTarget\(realDir, join\(realDir, METRICS_LOCK\), roots\)/); assert.match(src, /export const METRICS_LOCK = 'metrics\.lock'/) // 잠금이 만지는 이름은 총괄 폴더의 metrics.lock(과 그 회수용 임시 이름)뿐
+  assert.ok(lock.indexOf('checkTarget(') < lock.indexOf('mkdirSync('), '잠금도 경로 검사가 먼저')
+})
+
+// ── O5 2차: 날짜별 기록 동시 쓰기(잠금) · 관측 시각이 늦은 쪽이 이긴다 · 보험 집계는 자기 파일만 검사 · 복귀 신호 남기기 ─────────────
+test('날짜별 기록 잠금(2차 sol high · astra medium) — 읽기–병합–교체는 metrics.lock 아래에서 한 줄로 · 못 잡으면 쓰지 않고 종료 코드 2 · 2분 넘은 잠금은 회수', () => {
+  const dir = newDir('mlock'); const lockP = join(dir, 'metrics.lock'); const mp = join(dir, 'metrics', '2026-12-21.json')
+  assert.deepEqual([METRICS_LOCK, METRICS_LOCK_WAIT_MS, METRICS_LOCK_TTL_MS], ['metrics.lock', 10000, 120000])
+  record(miniScan(), { testDir: dir, nowMs: NOW, userTurns: 1, realPushes: 0, testPushes: 0, configPath: CONFIG })
+  assert.equal(existsSync(lockP), false, '끝나면 잠금을 지운다'); const before = readFileSync(mp, 'utf8'); const ho = readFileSync(join(dir, 'handover.md'), 'utf8')
+  // 남이 쥔 새 잠금 → 기다리다 실패(쓰기 0) · 보고 창 기록·보험 집계 둘 다
+  writeFileSync(lockP, JSON.stringify({ pid: 1, at: iso(Date.now()), token: 'other' }))
+  for (const fn of [() => record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 9, configPath: CONFIG, lock: { waitMs: 150 } }), () => recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 7, configPath: CONFIG, lock: { waitMs: 150 } })]) {
+    assert.equal(code(fn), 'EMETRICSLOCK'); assert.equal(readFileSync(mp, 'utf8'), before); assert.equal(readFileSync(join(dir, 'handover.md'), 'utf8'), ho); assert.equal(JSON.parse(readFileSync(lockP, 'utf8')).token, 'other', '남의 잠금은 건드리지 않는다')
+  }
+  // 한쪽이 쓰는 도중(읽고 합친 뒤 · 바꿔 쓰기 직전)에는 다른 쪽이 끼어들지 못한다 — 옛 판은 여기서 같은 옛 기록을 읽어 앞쪽 칸을 지웠다
+  rmSync(lockP)
+  let inner = null
+  record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 2, configPath: CONFIG, hook: (stage, real) => { if (stage === 'before-rename' && real === mp && inner === null) inner = code(() => recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 7, configPath: CONFIG, lock: { waitMs: 100 } })) } })
+  assert.equal(inner, 'EMETRICSLOCK', '쓰는 도중의 집계는 기다리다 물러난다'); assert.equal(existsSync(lockP), false)
+  const r = recordTally(miniScan({ at: NOW + 2 * H }), { testDir: dir, nowMs: NOW + 2 * H, realPushes: 7, testPushes: 0, configPath: CONFIG }) // 잠금이 풀린 뒤에는 앞쪽이 쓴 것을 읽고 합친다
+  assert.deepEqual(core(r.p6), { userTurns: 2, realStopPushes: 7, testPushes: 0, decisionsWaiting: 1 }, '보고 창 칸(말 건 횟수 2)을 잃지 않는다'); assert.equal(existsSync(lockP), false)
+  // 2분 넘게 남은 잠금 = 죽은 프로세스의 것 → 회수하고 쓴다 · 2분 안이면 그대로 거부
+  writeFileSync(lockP, JSON.stringify({ pid: 1, at: iso(Date.now() - 3 * M), token: 'dead' })); utimesSync(lockP, new Date(Date.now() - 100000), new Date(Date.now() - 100000))
+  assert.equal(code(() => record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 3, configPath: CONFIG, lock: { waitMs: 100 } })), 'EMETRICSLOCK')
+  utimesSync(lockP, new Date(Date.now() - 3 * M), new Date(Date.now() - 3 * M))
+  assert.equal(record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 3, configPath: CONFIG, lock: { waitMs: 100 } }).p6.userTurns, 3); assert.equal(existsSync(lockP), false)
+  // 쓰다 실패해도 잠금은 남지 않는다 · 잠금 자리에 폴더가 있으면(링크·폴더) 건드리지 않고 거부
+  assert.equal(code(() => record(miniScan({ at: NOW + 4 * H }), { testDir: dir, nowMs: NOW + 4 * H, configPath: CONFIG, hook: (stage) => { if (stage === 'before-tmp') throw Object.assign(new Error('주입'), { code: 'EINJECT' }) } })), 'EINJECT'); assert.equal(existsSync(lockP), false)
+  assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'], '잠금·회수용 임시 파일이 남지 않는다')
+  mkdirSync(lockP); assert.equal(code(() => record(miniScan({ at: NOW + 4 * H }), { testDir: dir, nowMs: NOW + 4 * H, configPath: CONFIG, lock: { waitMs: 100 } })), 'EORCHPATH'); rmSync(lockP, { recursive: true })
+  // 명령줄: 잠금을 10초 안에 못 잡으면 종료 코드 2 + 사유(쓰기 0)
+  writeFileSync(lockP, JSON.stringify({ pid: 1, at: iso(Date.now()), token: 'other' })); const keep = readFileSync(mp, 'utf8')
+  const scanP = join(ROOT, 'mlock-scan.json'); writeFileSync(scanP, JSON.stringify(miniScan({ at: Date.now() })))
+  const t0 = Date.now()
+  const out = spawnSync(process.execPath, [RECORD, '--scan', scanP, '--config', CONFIG, '--user-turns', '5'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul', ORCH_TEST_DIR: dir } })
+  assert.equal(out.status, 2, out.stdout); const j = JSON.parse(out.stdout)
+  assert.deepEqual([j.ok, j.code, j.wrote], [false, 'EMETRICSLOCK', []]); assert.match(j.why, /기록 잠금\(metrics\.lock\)을 10초 안에 못 잡음/); assert.ok(Date.now() - t0 >= 9000, '10초를 기다렸다'); assert.equal(readFileSync(mp, 'utf8'), keep)
+})
+
+test('관측 시각이 늦은 쪽이 이긴다(2차 sol high · astra medium) — 먼저 센 값이 늦게 도착해도 나중에 센 값을 덮지 못한다 · 말 건 횟수는 최댓값', () => {
+  const dir = newDir('obs-time'); const day = () => JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8'))
+  const busy = (at) => { const s = miniScan({ at }); s.projects[1].needsHuman = { ...s.projects[0].needsHuman, items: [{ ...s.projects[0].needsHuman.items[0], id: `beta:runner-stopped:${iso(NOW)}`, project: 'beta' }] }; return s } // 결정 대기 2 · 사람 필요 2
+  // 10:31 에 센 값(푸시 5 · 결정 대기 2)이 먼저 기록되고
+  recordTally(busy(NOW + 2 * H), { testDir: dir, nowMs: NOW + 2 * H, realPushes: 5, testPushes: 1, configPath: CONFIG })
+  assert.deepEqual([core(day().p6), day().p6.pushesAt, day().insurance.needsHumanActive], [{ userTurns: null, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 }, iso(NOW + 2 * H), 2])
+  // 09:31 에 센 값(푸시 1 · 결정 대기 1 · 사람 필요 1)이 **늦게** 도착 — 병합 순서로는 뒤지만 관측은 앞이다 → 덮지 못한다
+  recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 1, testPushes: 0, configPath: CONFIG })
+  assert.deepEqual(core(day().p6), { userTurns: null, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 }, '나중에 센 값이 남는다')
+  assert.deepEqual([day().p6.pushesAt, day().p6.decisionsAt, day().insurance.at, day().insurance.needsHumanActive, day().insurance.runs], [iso(NOW + 2 * H), iso(NOW + 2 * H), iso(NOW + 2 * H), 2, 2], '관측 시각·사람 필요 수도 나중 것 · 회차 수만 는다')
+  // 보고 창의 늦게 온 옛 관측도 같다 — 다만 말 건 횟수(누적)는 큰 쪽
+  record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 4, realPushes: 0, testPushes: 0, configPath: CONFIG })
+  assert.deepEqual(core(day().p6), { userTurns: 4, realStopPushes: 5, testPushes: 1, decisionsWaiting: 2 })
+  // 더 나중에 센 값은 줄어든 값이어도 이긴다(정정)
+  record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 1, realPushes: 2, testPushes: 1, configPath: CONFIG })
+  assert.deepEqual([core(day().p6), day().p6.pushesAt, day().p6.decisionsAt], [{ userTurns: 4, realStopPushes: 2, testPushes: 1, decisionsWaiting: 1 }, iso(NOW + 3 * H), iso(NOW + 3 * H)])
+  // 함수 단위: 시각을 아는 두 값은 시각으로 · 한쪽이라도 모르면 준 값 · 옛 판 기록(관측 시각 칸 없음)은 그 기록의 updatedAt 으로
+  const p = (v, at) => ({ userTurns: null, realStopPushes: v, testPushes: 0, pushesAt: at, decisionsWaiting: v, decisionsAt: at })
+  const mg = (prev, next) => { const o = mergeMetrics(prev, { firstRecordedAt: 'f', projects: {}, ...next }).p6; return [o.realStopPushes, o.pushesAt, o.decisionsWaiting, o.decisionsAt] }
+  assert.deepEqual(mg({ p6: p(9, iso(NOW + H)) }, { p6: p(1, iso(NOW)) }), [9, iso(NOW + H), 9, iso(NOW + H)])
+  assert.deepEqual(mg({ p6: p(9, iso(NOW)) }, { p6: p(1, iso(NOW + H)) }), [1, iso(NOW + H), 1, iso(NOW + H)])
+  assert.deepEqual(mg({ p6: p(9, iso(NOW)) }, { p6: p(1, iso(NOW)) }), [1, iso(NOW), 1, iso(NOW)], '같은 시각이면 준 값')
+  assert.deepEqual(mg({ updatedAt: iso(NOW + H), p6: { realStopPushes: 9, decisionsWaiting: 9 } }, { updatedAt: iso(NOW), p6: p(1, iso(NOW)) }), [9, iso(NOW + H), 9, iso(NOW + H)], '옛 판 기록은 updatedAt 이 관측 시각')
+  assert.deepEqual(mg({ p6: { realStopPushes: 9, decisionsWaiting: 9 } }, { p6: p(1, iso(NOW)) }), [1, iso(NOW), 1, iso(NOW)], '앞 값의 시각을 모르면 준 값')
+  assert.deepEqual(mg({ p6: p(9, iso(NOW + H)) }, { updatedAt: iso(NOW + 2 * H), p6: { ...p(null, null), testPushes: null } }), [9, iso(NOW + H), 9, iso(NOW + H)], '안 준 값(모름)은 앞 값과 그 시각을 지킨다')
+})
+
+test('보험 집계 2차(둘 다 medium) — 자기 쓰기 대상(그날 기록)만 검사 · 복귀 신호를 그날 기록에 남긴다(한 번 켜지면 그날 안에 꺼지지 않음) · 월요일 보고가 지난주 신호를 읽는다', () => {
+  // ① 인수인계 파일 자리가 잘못돼 있어도(폴더) 보험 집계는 막히지 않는다 — 보험은 그 파일을 쓰지 않는다. 보고 창 기록은 종전대로 거부
+  const dir = newDir('tally-own'); mkdirSync(join(dir, 'handover.md'), { recursive: true })
+  assert.equal(code(() => record(miniScan(), { testDir: dir, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
+  const r = recordTally(miniScan(), { testDir: dir, nowMs: NOW, realPushes: 0, testPushes: 0, pushesByDay: { '2026-12-21': { real: 0, test: 0 } }, configPath: CONFIG })
+  assert.equal(r.ok, true); assert.deepEqual(tree(dir), ['metrics/2026-12-21.json']); assert.equal(statSync(join(dir, 'handover.md')).isDirectory(), true)
+  // ② 복귀 신호: 이번 주(월 12-21 ~) 실제 정지 푸시를 경보 기록 값(pushesByDay)으로 센다 — 0건 · 결정 대기 1 → 신호 없음(false)
+  const sig = (d = dir, name = '2026-12-21') => JSON.parse(readFileSync(join(d, 'metrics', `${name}.json`), 'utf8')).returnSignal
+  assert.deepEqual(sig(), { at: iso(NOW), signal: false, weekPushes: 0, decisionsNow: 1 })
+  const r2 = recordTally(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, realPushes: 2, testPushes: 0, pushesByDay: { '2026-12-21': { real: 2, test: 0 } }, configPath: CONFIG })
+  assert.deepEqual([r2.returnSignal, r2.tally.returnSignal, r2.tally.weekPushes], [{ at: iso(NOW + H), signal: true, weekPushes: 2, decisionsNow: 1 }, true, 2])
+  // 그날 안에서는 되돌리지 않는다(다음 회차가 못 세어 「모름」이어도) — 남긴 때·수 그대로
+  recordTally(miniScan({ at: NOW + 2 * H }), { testDir: dir, nowMs: NOW + 2 * H, pushesByDay: { '2026-12-21': null }, configPath: CONFIG })
+  assert.deepEqual(sig(), { at: iso(NOW + H), signal: true, weekPushes: 2, decisionsNow: 1 })
+  // 경보 기록이 이번 주의 어느 날을 덮지 못하면 신호 없음을 단정하지 않는다(null = 판단 보류)
+  const tue = NOW + 24 * H; const d2 = newDir('tally-own-tue')
+  const r3 = recordTally(miniScan({ at: tue }), { testDir: d2, nowMs: tue, realPushes: 0, testPushes: 0, pushesByDay: { '2026-12-21': null, '2026-12-22': { real: 0, test: 0 } }, configPath: CONFIG })
+  assert.equal(r3.returnSignal.signal, null); assert.equal(sig(d2, '2026-12-22').signal, null)
+  // 보고 창이 그날 다시 기록해도 보험이 남긴 복귀 신호는 지워지지 않는다
+  rmSync(join(dir, 'handover.md'), { recursive: true }); record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 1, configPath: CONFIG })
+  assert.equal(sig().signal, true)
+  // ③ 다음 월요일(12-28) 보고 — 이번 주 합계는 0 에서 다시 시작하지만 지난주 신호가 보고에 남는다
+  const m = loadMetrics(join(dir, 'metrics'), '2026-12-28')
+  assert.deepEqual(m.records.map((x) => [x.day, x.returnSignal ?? null]), [['2026-12-21', true]])
+  const mon = NOW + 7 * 24 * H
+  const rep = buildReport(miniScan({ at: mon }), { nowMs: mon, metrics: m })
+  assert.equal(rep.json.p6.returnSignal === true, false, '이번 주(12-28~) 신호는 아직 없다'); assert.equal(rep.json.p6.lastWeekSignal, '2026-12-21')
+  assert.match(rep.text, /지난주 복귀 신호\(12-21 보험 집계\) — 주 1회 모드면 매일 복귀 제안/)
+  assert.equal(buildReport(miniScan({ at: mon + 7 * 24 * H }), { nowMs: mon + 7 * 24 * H, metrics: loadMetrics(join(dir, 'metrics'), '2027-01-04') }).json.p6.lastWeekSignal, null, '두 주 전 신호는 싣지 않는다')
 })
 
 test('요약·인수인계 글 — 모름은 null(0 아님) · 경로 짝 어긋난 프로젝트 · 글은 한 줄로', () => {
@@ -368,19 +468,19 @@ test('기록 병합(O5 · 2차 sol medium) — 말 건 횟수는 누적값이라
   const dir = newDir('merge-fix'); const mp = join(dir, 'metrics', '2026-12-21.json')
   const p6 = () => JSON.parse(readFileSync(mp, 'utf8')).p6
   record(miniScan(), { testDir: dir, nowMs: NOW, userTurns: 2, realPushes: 3, testPushes: 2, configPath: CONFIG })
-  assert.deepEqual(p6(), { userTurns: 2, realStopPushes: 3, testPushes: 2, decisionsWaiting: 1 })
+  assert.deepEqual(core(p6()), { userTurns: 2, realStopPushes: 3, testPushes: 2, decisionsWaiting: 1 })
   // 잘못 센 푸시 3 → 다시 센 값 1 로 바로잡힌다(옛 판: 큰 값 3 이 남아 정정 불가) · 말 건 횟수는 줄지 않는다
   record(miniScan({ at: NOW + H }), { testDir: dir, nowMs: NOW + H, userTurns: 1, realPushes: 1, testPushes: 0, configPath: CONFIG })
-  assert.deepEqual(p6(), { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 })
+  assert.deepEqual(core(p6()), { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 })
   // 값을 안 주면(경보 기록을 못 읽은 회차 = 모름) 앞 값을 지킨다 — 모름이 아는 값을 지우지 않는다
   record(miniScan({ at: NOW + 2 * H }), { testDir: dir, nowMs: NOW + 2 * H, configPath: CONFIG })
-  assert.deepEqual(p6(), { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 })
+  assert.deepEqual(core(p6()), { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 })
   // 결정 대기도 최신값(다시 센 👤 차례 총수) — 늘어도 줄어도 그대로 따라간다
   const quiet = miniScan({ at: NOW + 3 * H }); quiet.projects[0].needsHuman = quiet.projects[1].needsHuman
   record(quiet, { testDir: dir, nowMs: NOW + 3 * H, userTurns: 5, realPushes: 4, configPath: CONFIG })
-  assert.deepEqual(p6(), { userTurns: 5, realStopPushes: 4, testPushes: 0, decisionsWaiting: 0 })
+  assert.deepEqual(core(p6()), { userTurns: 5, realStopPushes: 4, testPushes: 0, decisionsWaiting: 0 })
   const base = { firstRecordedAt: 'f', projects: {} }
-  const m = (a, b) => mergeMetrics({ p6: a }, { ...base, p6: { userTurns: null, realStopPushes: null, testPushes: null, decisionsWaiting: null, ...b } }).p6
+  const m = (a, b) => core(mergeMetrics({ p6: a }, { ...base, p6: { userTurns: null, realStopPushes: null, testPushes: null, decisionsWaiting: null, ...b } }).p6)
   assert.deepEqual(m({ userTurns: 4, realStopPushes: 2, testPushes: 1, decisionsWaiting: 3 }, { userTurns: 1, realStopPushes: 0, testPushes: 0, decisionsWaiting: 0 }), { userTurns: 4, realStopPushes: 0, testPushes: 0, decisionsWaiting: 0 })
   assert.deepEqual(m({ userTurns: 4, realStopPushes: 2, testPushes: 1, decisionsWaiting: 3 }, {}), { userTurns: 4, realStopPushes: 2, testPushes: 1, decisionsWaiting: 3 })
   assert.deepEqual(m({ realStopPushes: '2', testPushes: 1.5 }, { realStopPushes: 0 }), { userTurns: null, realStopPushes: 0, testPushes: null, decisionsWaiting: null }, '숫자 모양이 아닌 앞 값은 모름')
@@ -399,14 +499,16 @@ test('보험 집계(O5 · N9) — 그날 기록 파일 하나만 쓴다(인수�
   assert.equal(r.ok, true); assert.deepEqual(r.wrote, [join(dir, 'metrics', '2026-12-21.json')]); assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'])
   assert.equal(readFileSync(join(dir, 'handover.md'), 'utf8'), handover, '인수인계는 보고 창 몫 — 보험은 건드리지 않는다')
   const a = day(dir)
-  assert.deepEqual(a.p6, { userTurns: 2, realStopPushes: 1, testPushes: 1, decisionsWaiting: 2 }, '말 건 횟수 보존 · 푸시·결정 대기는 다시 센 최신값')
+  assert.deepEqual(core(a.p6), { userTurns: 2, realStopPushes: 1, testPushes: 1, decisionsWaiting: 2 }, '말 건 횟수 보존 · 푸시·결정 대기는 다시 센 최신값')
+  assert.deepEqual([a.p6.pushesAt, a.p6.decisionsAt], [iso(NOW + H), iso(NOW + H)], '관측 시각 = 그 값을 센 시각')
   assert.deepEqual(a.insurance, { at: iso(NOW + H), runs: 1, needsHumanActive: 2 })
   assert.deepEqual(a.projects.alpha.stories, before.projects.alpha.stories, '보고 창이 적은 프로젝트 요약은 그대로'); assert.equal(a.conclusion, before.conclusion); assert.equal(a.scanAt, before.scanAt); assert.equal(a.firstRecordedAt, before.firstRecordedAt)
   assert.equal(a.summaryFrom, undefined); assert.equal(a.updatedAt, iso(NOW + H))
   assert.deepEqual(a.projects.alpha.observations.map((o) => o.picked), [2, 0, 0], '유효 편성 관측은 누적(중복 없음)'); assert.equal(new Set(a.projects.alpha.observations.map((o) => o.runId)).size, 3)
   // 다음 회차: 횟수만 늘고 값은 최신으로 · 모름(경보 기록을 못 읽음)은 앞 값을 지킨다
   const r2 = recordTally(local, { testDir: dir, nowMs: NOW + 2 * H, configPath: CONFIG })
-  assert.deepEqual(r2.p6, { userTurns: 2, realStopPushes: 1, testPushes: 1, decisionsWaiting: 2 }); assert.equal(r2.insurance.runs, 2)
+  assert.deepEqual(core(r2.p6), { userTurns: 2, realStopPushes: 1, testPushes: 1, decisionsWaiting: 2 }); assert.equal(r2.insurance.runs, 2)
+  assert.deepEqual([r2.p6.pushesAt, r2.kept.pushes], [iso(NOW + H), true], '못 센 회차 = 앞 값과 그 관측 시각을 지킨다(끝줄 「이전값」)')
   // 그 뒤 보고 창이 다시 기록해도 보험 칸은 남는다
   record(miniScan({ at: NOW + 3 * H }), { testDir: dir, nowMs: NOW + 3 * H, userTurns: 3, configPath: CONFIG })
   assert.equal(day(dir).insurance.runs, 2); assert.equal(day(dir).p6.userTurns, 3)
@@ -414,10 +516,10 @@ test('보험 집계(O5 · N9) — 그날 기록 파일 하나만 쓴다(인수�
   const dir2 = newDir('tally-alone')
   const first = recordTally(miniScan(), { testDir: dir2, nowMs: NOW, realPushes: 0, testPushes: 0, configPath: CONFIG })
   assert.deepEqual(tree(dir2), ['metrics/2026-12-21.json'], '인수인계 파일을 만들지 않는다')
-  assert.deepEqual(first.p6, { userTurns: null, realStopPushes: 0, testPushes: 0, decisionsWaiting: 1 }); assert.equal(day(dir2).summaryFrom, 'insurance'); assert.equal(day(dir2).schema, 'orch-metrics/1')
+  assert.deepEqual(core(first.p6), { userTurns: null, realStopPushes: 0, testPushes: 0, decisionsWaiting: 1 }); assert.equal(day(dir2).summaryFrom, 'insurance'); assert.equal(day(dir2).schema, 'orch-metrics/1')
   recordTally(local, { testDir: dir2, nowMs: NOW + H, realPushes: 2, testPushes: 0, configPath: CONFIG })
   assert.deepEqual(day(dir2).projects.alpha.stories, { done: 99 }, '보험이 만든 요약은 다음 보험 회차가 새로 고친다'); assert.equal(day(dir2).insurance.runs, 2); assert.equal(day(dir2).p6.realStopPushes, 2)
-  assert.deepEqual(loadMetrics(join(dir2, 'metrics'), '2026-12-21').records, [{ day: '2026-12-21', userTurns: null, realStopPushes: 2, testPushes: 0, decisionsWaiting: 2 }], '보고가 읽는 날짜별 기록 모양 그대로')
+  assert.deepEqual(loadMetrics(join(dir2, 'metrics'), '2026-12-21').records, [{ day: '2026-12-21', userTurns: null, realStopPushes: 2, testPushes: 0, decisionsWaiting: 2, returnSignal: true }], '보고가 읽는 날짜별 기록 모양 그대로(+ 월요일 푸시 2건 = 보험이 남긴 복귀 신호)')
   record(miniScan({ at: NOW + 2 * H }), { testDir: dir2, nowMs: NOW + 2 * H, userTurns: 1, configPath: CONFIG }) // 보고 창이 뒤에 오면 요약은 보고 창 것
   assert.equal(day(dir2).summaryFrom, undefined); assert.deepEqual(day(dir2).projects.alpha.stories, { done: 5, backlog: 2, review: 1 }); assert.equal(day(dir2).insurance.runs, 2)
   // 못 읽은 프로젝트가 있으면 사람 필요 수는 0 이 아니라 모름

@@ -54,7 +54,7 @@ const utc = (day) => { const [y, m, d] = ymd(day); return Date.UTC(y, m - 1, d) 
 export const addDays = (day, n) => { const t = new Date(utc(day) + n * 86400000); return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}` }
 export const diffDays = (from, to) => Math.round((utc(to) - utc(from)) / 86400000)
 const DOW = ['일', '월', '화', '수', '목', '금', '토']
-const dowOf = (day) => new Date(utc(day)).getUTCDay()
+export const dowOf = (day) => new Date(utc(day)).getUTCDay()
 const md = (day) => day.slice(5)
 const isoMs = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
 const localMs = (v) => { const t = typeof v === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v) ? new Date(v.replace(' ', 'T')).getTime() : NaN; return Number.isFinite(t) ? t : null } // 감시자 일지 시각 = 이 PC 지역 시각
@@ -138,13 +138,29 @@ export function loadMetrics(dir, today, back = 14) {
       const raw = readFileSync(join(dir, `${day}.json`), 'utf8')
       if (raw.length > MAX_READ) return null
       const doc = JSON.parse(raw.replace(/^\uFEFF/, ''))
-      return obj(doc) && doc.schema === METRICS_SCHEMA && doc.day === day && obj(doc.p6) ? doc.p6 : null
+      return obj(doc) && doc.schema === METRICS_SCHEMA && doc.day === day && obj(doc.p6) ? { ...doc.p6, signal: obj(doc.returnSignal) && doc.returnSignal.signal === true } : null
     } catch { return null } // 그날 기록 못 읽음 = 빠진 날
   }
   const records = []
-  for (const day of days.filter((d) => d >= addDays(today, -back) && d <= today)) { const p6 = readDay(day); if (p6) records.push({ day, userTurns: cnt(p6.userTurns), realStopPushes: cnt(p6.realStopPushes), testPushes: cnt(p6.testPushes), decisionsWaiting: cnt(p6.decisionsWaiting) }) }
+  // returnSignal = 주 1회 모드의 보험 집계가 그날 남긴 「매일 복귀 신호」(있을 때만 칸이 생긴다 — 월요일에 주간 합계가 새로 시작해도 지난주 신호가 보고에서 사라지지 않게 · O5 2차)
+  for (const day of days.filter((d) => d >= addDays(today, -back) && d <= today)) { const p6 = readDay(day); if (p6) records.push({ day, userTurns: cnt(p6.userTurns), realStopPushes: cnt(p6.realStopPushes), testPushes: cnt(p6.testPushes), decisionsWaiting: cnt(p6.decisionsWaiting), ...(p6.signal ? { returnSignal: true } : {}) }) }
   const firstDay = days.filter((d) => d <= today).find((d) => (records.some((r) => r.day === d) ? true : readDay(d) !== null)) ?? null
   return { given: true, readable: true, firstDay, days, records }
+}
+
+/**
+ * 날짜별 기록의 푸시 칸을 **경보 기록에서 날짜별로 다시 센 값**(alert-lib pushesByDay)으로 바꾼다(O5 2차 — 아침 보고 때 적힌 수에는 그 뒤에 나간 푸시가 빠진다).
+ * byDay = { 'YYYY-MM-DD': { real, test } | null }. 그 표에 있는 날은 표의 값이 이긴다 — **null(경보 기록이 그 날을 덮지 못함)이면 그날 푸시 수는 모름**(적혀 있던 수로 채우지 않는다).
+ * 표에는 있는데 기록이 없는 날은 푸시 칸만 든 줄을 보탠다(나머지 칸은 모름 그대로). byDay 가 없으면(옛 수집 결과·경보 길 모름) records 그대로.
+ */
+export function overlayPushes(records, byDay) {
+  const list = Array.isArray(records) ? records : []
+  if (!obj(byDay)) return list
+  const cnt = (v) => (Number.isInteger(v) && v >= 0 ? v : null)
+  const days = Object.keys(byDay).filter((d) => DAY_RE.test(d))
+  const push = (d) => ({ realStopPushes: cnt(byDay[d]?.real), testPushes: cnt(byDay[d]?.test) })
+  const have = new Set(list.map((r) => r?.day))
+  return [...list.map((r) => (r && days.includes(r.day) ? { ...r, ...push(r.day) } : r)), ...days.filter((d) => !have.has(d)).map((d) => ({ day: d, userTurns: null, decisionsWaiting: null, ...push(d) }))]
 }
 
 // ── P6 집계(03-party P6 · DECISIONS D6) ───────────────────────────────────────
@@ -158,10 +174,11 @@ export function p6Tally(records, { today, decisionsNow = null, firstDay = null }
   const by = new Map((Array.isArray(records) ? records : []).filter((r) => r && DAY_RE.test(r.day ?? '')).map((r) => [r.day, r]))
   const win = Array.from({ length: 7 }, (_, i) => addDays(today, i - 7)) // 오늘-7 … 어제
   const cell = (day, k) => { const v = by.get(day)?.[k]; return Number.isInteger(v) && v >= 0 ? v : null }
-  let talkedDays = 0; let realStopPushes = 0; let testPushes = 0; let decisionZeroDays = 0; let decisionBusyDays = 0; const missing = new Set()
+  let talkedDays = 0; let realStopPushes = 0; let testPushes = 0; let decisionZeroDays = 0; let decisionBusyDays = 0; const missing = new Set(); const pushUnknownDays = []
   for (const d of win) {
     const t = cell(d, 'userTurns'); const p = cell(d, 'realStopPushes'); const w = cell(d, 'decisionsWaiting')
     if (t === null || p === null || w === null) missing.add(d)
+    if (p === null) pushUnknownDays.push(d)
     if (t !== null && t >= 1) talkedDays++
     if (p !== null) realStopPushes += p
     testPushes += cell(d, 'testPushes') ?? 0
@@ -183,9 +200,11 @@ export function p6Tally(records, { today, decisionsNow = null, firstDay = null }
   for (let d = monday; d <= today; d = addDays(d, 1)) { const p = cell(d, 'realStopPushes'); if (p === null) weekMissing++; else weekPushes += p } // 오늘 푸시를 모르면 그것도 모름(0 으로 안 셈)
   const dn = Number.isInteger(decisionsNow) && decisionsNow >= 0 ? decisionsNow : null
   const returnSignal = weekPushes >= 2 || (dn !== null && dn >= 3) ? true : weekMissing > 0 || dn === null ? U('이번 주 기록 일부 없음') : false
+  // 지난주(지난 월요일~어제·이번 주 월요일 전)에 보험 집계가 남긴 복귀 신호 — 월요일에 주간 합계가 0 에서 다시 시작해도 사라지지 않는다(가장 늦은 날)
+  const lastWeekSignal = [...by.values()].filter((r) => r.returnSignal === true && r.day < monday && r.day >= addDays(monday, -7)).map((r) => r.day).sort().at(-1) ?? null
   return {
-    window: { from: win[0], to: win[6] }, talkedDays, realStopPushes, testPushes, decisionZeroDays, missingDays: [...missing], operatedDays,
-    weeklyEligible, notEligibleWhy: no, returnSignal, weekPushes, decisionsNow: dn,
+    window: { from: win[0], to: win[6] }, talkedDays, realStopPushes, testPushes, decisionZeroDays, missingDays: [...missing], pushUnknownDays, operatedDays,
+    weeklyEligible, notEligibleWhy: no, returnSignal, weekPushes, decisionsNow: dn, lastWeekSignal,
   }
 }
 
@@ -540,13 +559,17 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const alert = alertView(scan, views, nowMs, metrics, today)
   // P6 — 재료는 검증한 날짜별 기록(metrics)뿐(인수인계 글의 숫자로 빈 날을 채우지 않는다)
   const prev = handover && typeof handover === 'object' ? handover : null
-  const p6 = p6Tally(metrics?.records ?? [], { today, decisionsNow: turns.length, firstDay: metrics?.firstDay ?? null })
+  // 푸시 수는 수집기가 경보 기록에서 날짜별로 다시 센 값(alertPath.pushesByDay)이 있으면 그것으로 — 없으면(옛 수집 결과) 날짜별 기록에 적힌 값 그대로.
+  //   전환을 **확정**하는 것은 orch-mode `set weekly` 다(그때 경보 기록으로 한 번 더 센다) — 여기는 제안만.
+  const byDay = obj(scan.alertPath) && !isUnknown(scan.alertPath) ? scan.alertPath.pushesByDay : null
+  const p6 = p6Tally(overlayPushes(metrics?.records ?? [], byDay), { today, decisionsNow: turns.length, firstDay: metrics?.firstDay ?? null })
   let p6Line
   const p6Nums = `최근 7일(${md(p6.window.from)}~${md(p6.window.to)}) 말 건 날 ${p6.talkedDays} · 실제 정지 푸시 ${p6.realStopPushes}(시험 ${p6.testPushes} 제외) · 결정 대기 0인 날 ${p6.decisionZeroDays}/7`
   if (p6.weeklyEligible === true) p6Line = `보고 주기(P6): ${p6Nums} → 주 1회 전환 조건 충족 — 제안만(바꾸는 것은 👤)`
   else if (p6.weeklyEligible === false) p6Line = `보고 주기(P6): 매일 유지 — ${p6.notEligibleWhy.join(' · ')}`
   else p6Line = `보고 주기(P6): 판단 보류(${p6.weeklyEligible.why}) — 모르는 날은 0 으로 세지 않음`
   if (p6.returnSignal === true) p6Line += ` · 복귀 신호(이번 주 정지 푸시 ${p6.weekPushes} · 결정 대기 ${turns.length}) — 주 1회 모드면 매일 복귀 제안`
+  else if (p6.lastWeekSignal) p6Line += ` · 지난주 복귀 신호(${md(p6.lastWeekSignal)} 보험 집계) — 주 1회 모드면 매일 복귀 제안`
   // 이전 창
   let prevLine
   if (!prev || !prev.date) prevLine = '이전 창: 인수인계 기록 없음(첫 보고이거나 못 읽음)'
@@ -576,7 +599,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const kept = clampLines(rows)
   // 15줄에 밀려 빠진 「모름」·「복귀 신호」는 첫 줄(늘 남는 줄)에 짧게 남긴다 — 줄 수 상한이 자료 부족을 숨기지 않게
   const dropped = (kind) => rows.some((r) => r?.kind === kind) && !kept.some((r) => r.kind === kind)
-  const tail = [dropped('unknown') ? `모름 ${unknownCount}곳` : null, dropped('p6') && p6.returnSignal === true ? '매일 복귀 신호' : null].filter(Boolean)
+  const tail = [dropped('unknown') ? `모름 ${unknownCount}곳` : null, dropped('p6') && (p6.returnSignal === true || p6.lastWeekSignal) ? '매일 복귀 신호' : null].filter(Boolean)
   if (tail.length) kept[0] = { ...kept[0], text: cut(`${kept[0].text} · ${tail.join(' · ')}`) }
   const lines = kept.map((r) => r.text)
   const text = lines.join('\n')

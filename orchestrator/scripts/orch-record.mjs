@@ -12,6 +12,9 @@
  * 총괄 폴더나 그 윗폴더가 링크·정션이면 거부 · projects.json(러너 폴더 목록)을 못 읽거나 모양이 틀리면 **쓰지 않는다**.
  * 쓰기 = 같은 폴더의 임시 파일 → 이름 바꾸기(원자적) · 임시 파일을 만들기 직전과 이름을 바꾸기 직전에 폴더의 실제 경로를 다시 확인한다.
  * 주 1회 모드의 보험 집계(recordTally · 부르는 쪽 = orch-tally.mjs)는 같은 검사·같은 쓰기 함수로 **그날 기록 파일 하나만** 쓴다(인수인계는 안 건드림 · 보고 창이 적은 칸 보존).
+ * **「읽기 → 합치기 → 바꿔 쓰기」는 짧은 잠금 아래에서 한 줄로 선다**(O5 2차 — 보고 창과 보험이 같은 옛 기록을 읽고 서로의 칸을 지우지 않게):
+ *   `<총괄 폴더>/metrics.lock`(없을 때만 만들기 · 끝나면 지움) · 10초 안에 못 잡으면 쓰지 않고 종료 코드 2 · 2분 넘게 남은 잠금은 죽은 것으로 보고 회수한다.
+ *   하루를 다시 센 값(푸시 수·결정 대기·사람 필요 수)은 **관측 시각(…At)이 더 늦은 쪽**이 이긴다(합치는 순서가 아니다) · 말 건 횟수(누적)는 큰 쪽.
  *
  * 경로 검사(불변식 3·6 — 실제 경로 기준 · 링크를 풀어서 본다): 아래는 모두 거부한다.
  *   총괄 폴더 밖 · 링크로 밖을 가리키는 곳 · `orch-level.json` · 경로 마디가 `runner-feed`·`queue*`·`gitrunner`·`*-auto` 인 곳
@@ -23,11 +26,12 @@
  *   시험 전용: 환경변수 ORCH_TEST_DIR(임시 폴더 아래) · 그때만 `--config <projects.json>`.
  *   종료 코드: 0 = 씀(쓴 파일 목록 JSON 출력) · 2 = 입력·경로 문제로 멈춤(사유 JSON 출력 · wrote = 그 전에 실제로 바뀐 파일)
  */
-import { readFileSync, writeFileSync, renameSync, mkdirSync, lstatSync, realpathSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, linkSync, mkdirSync, lstatSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve, dirname, basename, isAbsolute, sep } from 'node:path'
 import { homedir } from 'node:os'
+import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { buildReport, reageProject, oneLine, localDay, isUnknown, SCAN_SCHEMA } from './orch-report.mjs'
+import { buildReport, reageProject, oneLine, localDay, isUnknown, loadMetrics, overlayPushes, p6Tally, SCAN_SCHEMA } from './orch-report.mjs'
 import { testRoot } from './alert-lib.mjs'
 
 export const METRICS_SCHEMA = 'orch-metrics/1'
@@ -135,6 +139,44 @@ export function writeAtomic(realDir, target, text, roots = [], hook = null) {
   return real
 }
 
+// ── 날짜별 기록 잠금(O5 2차 — 보고 창 record 와 보험 recordTally 의 「읽기 → 합치기 → 바꿔 쓰기」를 한 줄로) ──────────
+export const METRICS_LOCK = 'metrics.lock'
+export const METRICS_LOCK_WAIT_MS = 10000 // 이만큼 기다려도 못 잡으면 쓰지 않고 실패(종료 코드 2)
+export const METRICS_LOCK_TTL_MS = 2 * 60000 // 이보다 오래된 잠금 = 죽은 프로세스의 것으로 보고 회수
+const sleep = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
+/**
+ * 총괄 폴더의 `metrics.lock` 을 **없을 때만 만들기**로 잡고 fn 을 돈 뒤 지운다(내 표식이 든 파일일 때만).
+ * 낡은 잠금(만든 지 ttlMs 초과) 회수 = 이름 바꾸기로 치운 뒤 다시 잡기 — 치운 것이 그 사이 남이 새로 잡은 잠금이면 제자리에 돌려놓는다.
+ * 한계: 파일만으로는 OS 수준 배타 잠금이 아니다 — 죽은 잠금을 두 프로세스가 같은 순간에 회수하는 아주 짧은 틈은 남는다(그때도 각 쓰기는 원자적이라 파일이 깨지지는 않는다).
+ */
+export function withMetricsLock(realDir, roots, fn, { waitMs = METRICS_LOCK_WAIT_MS, ttlMs = METRICS_LOCK_TTL_MS } = {}) {
+  const path = checkTarget(realDir, join(realDir, METRICS_LOCK), roots)
+  mkdirSync(realDir, { recursive: true })
+  if (!plainDir(realDir)) throw fail('EORCHRACE', '총괄 폴더가 링크·정션으로 바뀜 — 쓰지 않음')
+  const token = `${process.pid}.${randomBytes(6).toString('hex')}`
+  const until = Date.now() + waitMs
+  for (;;) {
+    try { writeFileSync(path, `${JSON.stringify({ pid: process.pid, at: new Date().toISOString(), token })}\n`, { encoding: 'utf8', flag: 'wx' }); break } catch (e) {
+      if (!['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw fail('EMETRICSLOCK', `기록 잠금(metrics.lock)을 만들지 못함(${e?.code ?? '오류'}) — 쓰지 않음`)
+    }
+    let st = null
+    try { st = lstatSync(path) } catch { st = null }
+    if (st && st.isFile() && !st.isSymbolicLink() && Date.now() - st.mtimeMs > ttlMs) { // 낡은 잠금 회수(링크·폴더면 건드리지 않는다 → 기다리다 실패)
+      const grave = `${path}.stale-${token}`
+      try {
+        renameSync(path, grave)
+        try { if (Date.now() - lstatSync(grave).mtimeMs <= ttlMs) linkSync(grave, path) } catch { /* 이미 다른 잠금이 섰다 */ }
+        rmSync(grave, { force: true })
+      } catch { /* 남이 먼저 회수했다 — 다시 잡아 본다 */ }
+    }
+    if (Date.now() >= until) throw fail('EMETRICSLOCK', `기록 잠금(metrics.lock)을 ${Math.round(waitMs / 1000)}초 안에 못 잡음(다른 기록이 진행 중) — 쓰지 않음 · 잠시 뒤 다시`)
+    sleep(40)
+  }
+  try { return fn() } finally {
+    try { if (JSON.parse(readFileSync(path, 'utf8')).token === token) rmSync(path, { force: true }) } catch { /* 회수돼 없어졌거나 남의 잠금 — 건드리지 않는다 */ }
+  }
+}
+
 // ── 기록 내용(숫자·정해진 낱말만 — 글 칸은 metrics 에 담지 않는다) ────────────────
 const n0 = (v) => (num(v) ? v : null)
 const word = (v) => (typeof v === 'string' && /^[\w.:-]{1,32}$/.test(v) && v !== '__proto__' ? v : null)
@@ -171,16 +213,27 @@ export function summarizeProject(p, view) {
 /**
  * 같은 날 앞선 기록과 합친다 — 관측은 runId(없으면 at) 로 중복 제거 · P6 칸은 안 준 값(모름)이면 앞 값을 지킨다.
  *   말 건 횟수 = 창이 넘기는 **누적값**이라 큰 쪽을 지킨다(늦게 온 작은 값이 줄이지 못한다).
- *   푸시 수·결정 대기 = 그때마다 **하루 전체를 다시 센 값**(경보 기록 집계 · 👤 차례 총수)이라 준 값이 있으면 최신값으로 덮는다 — 잘못 센 값을 다음 기록이 바로잡는다(2차 sol medium · O5).
- *   보험이 남긴 칸(insurance — 주 1회 모드 집계)은 보고 창이 다시 기록해도 지우지 않는다.
+ *   푸시 수·결정 대기 = 그때마다 **하루 전체를 다시 센 값**(경보 기록 집계 · 👤 차례 총수)이라 정정할 수 있어야 한다 — **관측 시각이 더 늦은 쪽**이 이긴다
+ *     (pushesAt · decisionsAt — 합치는 순서가 아니다: 먼저 센 값이 늦게 도착해도 나중에 센 값을 덮지 못한다 · O5 2차).
+ *     관측 시각을 모르는 쪽이 있으면(옛 판 기록 = 그 기록의 updatedAt 으로 본다 · 그것도 없으면) 준 값이 이긴다.
+ *   보험이 남긴 칸(insurance · returnSignal — 주 1회 모드 집계)은 보고 창이 다시 기록해도 지우지 않는다.
  */
 export function mergeMetrics(prev, next) {
   const out = { ...next }
   const keepMax = (a, b) => (Number.isInteger(a) && Number.isInteger(b) ? Math.max(a, b) : Number.isInteger(b) ? b : Number.isInteger(a) ? a : null)
-  const latest = (a, b) => (Number.isInteger(b) ? b : Number.isInteger(a) ? a : null)
-  const pp = obj(prev?.p6) ? prev.p6 : {}
-  out.p6 = { userTurns: keepMax(pp.userTurns, next.p6.userTurns), realStopPushes: latest(pp.realStopPushes, next.p6.realStopPushes), testPushes: latest(pp.testPushes, next.p6.testPushes), decisionsWaiting: latest(pp.decisionsWaiting, next.p6.decisionsWaiting) }
+  const pp = obj(prev?.p6) ? prev.p6 : {}; const np = next.p6
+  const ms = (v) => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
+  const at = (v) => (ms(v) === null ? null : new Date(ms(v)).toISOString())
+  const older = (nAt, pAt) => nAt !== null && pAt !== null && nAt < pAt // 이번 값이 앞 값보다 먼저 센 것(둘 다 시각을 알 때만)
+  const pick = (keys, atKey) => {
+    const nAt = ms(np[atKey]) ?? ms(next.updatedAt); const pAt = ms(pp[atKey]) ?? ms(prev?.updatedAt)
+    const given = keys.some((k) => Number.isInteger(np[k])); const had = keys.some((k) => Number.isInteger(pp[k]))
+    const mine = given && !(had && older(nAt, pAt)) // 이번 값을 쓴다
+    return { ...Object.fromEntries(keys.map((k) => [k, mine && Number.isInteger(np[k]) ? np[k] : Number.isInteger(pp[k]) ? pp[k] : Number.isInteger(np[k]) ? np[k] : null])), [atKey]: mine ? at(np[atKey] ?? next.updatedAt) : had ? at(pp[atKey] ?? prev?.updatedAt) : null }
+  }
+  out.p6 = { userTurns: keepMax(pp.userTurns, np.userTurns), ...pick(['realStopPushes', 'testPushes'], 'pushesAt'), ...pick(['decisionsWaiting'], 'decisionsAt') }
   if (obj(prev?.insurance)) out.insurance = prev.insurance
+  if (obj(prev?.returnSignal)) out.returnSignal = prev.returnSignal
   out.firstRecordedAt = typeof prev?.firstRecordedAt === 'string' ? prev.firstRecordedAt : next.firstRecordedAt
   const before = obj(prev?.projects) ? prev.projects : {}
   out.projects = Object.fromEntries(Object.entries(next.projects).map(([id, cur]) => {
@@ -213,15 +266,17 @@ export function renderHandover({ day, nowMs, conclusion, p6, stages, remaining }
 
 /** 한 번 실행: scan(객체) + 옵션 → 두 파일 쓰기. 거부·오류는 예외 — 검사에서 걸리면 아무것도 안 쓴 상태 · 쓰는 도중 실패면 예외의 wrote 에 이미 바뀐 파일.
  *  testDir = 시험 전용 총괄 폴더(임시 폴더 아래만) — 안 주면 `~/.orchestrator` · hook = writeAtomic 시험 자리. */
-export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, notes = [], configPath = DEFAULT_CONFIG, hook = null } = {}) {
+export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, notes = [], configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
   const { realDir, roots, day, metricsPath, handoverPath, json, next } = prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, configPath })
-  const merged = mergeMetrics(readDayFile(metricsPath, day), next)
-  // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
-  const remaining = [...json.humanTurns.all.map((t) => t.text), ...notes.filter((t) => typeof t === 'string' && t.trim()).slice(0, 10).map((t) => oneLine(t, 160))].slice(0, 20)
-  const handover = renderHandover({ day, nowMs, conclusion: json.conclusion.text, p6: merged.p6, stages: json.projects.map((p) => ({ name: p.name, label: p.stage.label })), remaining })
-  const wrote = []
-  try { for (const [path, text] of [[metricsPath, `${JSON.stringify(merged, null, 2)}\n`], [handoverPath, handover]]) wrote.push(writeAtomic(realDir, path, text, roots, hook)) } catch (e) { throw Object.assign(e, { code: e?.code ?? 'EWRITE', wrote }) } // 한쪽만 바뀌었으면 그대로 알린다
-  return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6 }
+  return withMetricsLock(realDir, roots, () => { // 읽기 → 합치기 → 바꿔 쓰기를 보험 집계(recordTally)와 한 줄로
+    const merged = mergeMetrics(readDayFile(metricsPath, day), next)
+    // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
+    const remaining = [...json.humanTurns.all.map((t) => t.text), ...notes.filter((t) => typeof t === 'string' && t.trim()).slice(0, 10).map((t) => oneLine(t, 160))].slice(0, 20)
+    const handover = renderHandover({ day, nowMs, conclusion: json.conclusion.text, p6: merged.p6, stages: json.projects.map((p) => ({ name: p.name, label: p.stage.label })), remaining })
+    const wrote = []
+    try { for (const [path, text] of [[metricsPath, `${JSON.stringify(merged, null, 2)}\n`], [handoverPath, handover]]) wrote.push(writeAtomic(realDir, path, text, roots, hook)) } catch (e) { throw Object.assign(e, { code: e?.code ?? 'EWRITE', wrote }) } // 한쪽만 바뀌었으면 그대로 알린다
+    return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6 }
+  }, lock)
 }
 
 /** 그날 기록 파일 읽기 — 없음 = null · 있는데 못 읽거나 모양이 다르면: strict 면 예외(EMETRICS · 덮어쓰지 않는다), 아니면 null(보고 창은 새로 쓴다). */
@@ -238,26 +293,44 @@ function readDayFile(metricsPath, day, strict = false) {
  * 보험이 적는 칸 = P6 재료(실제 정지 푸시·시험 푸시·결정 대기 — 다시 센 최신값) · 유효 편성 관측 누적 · insurance { at, runs, needsHumanActive }.
  * 보고 창이 그날 이미 적은 칸(말 건 횟수 · 프로젝트 요약 · 결론)은 지우지 않는다 — 그날 기록이 없거나 보험이 만든 요약(summaryFrom:'insurance')일 때만 요약을 새로 쓴다.
  * 그날 파일이 있는데 깨졌으면 덮어쓰지 않고 거부한다(EMETRICS). scan = 원격 조회 없이 수집한 결과(부르는 쪽 = orch-tally.mjs).
+ * 검사하는 쓰기 대상은 **자기가 쓰는 그날 기록 파일 하나뿐**이다(O5 2차 — 쓰지도 않는 인수인계 파일의 상태 때문에 집계가 막히지 않게).
+ * pushesByDay = 경보 기록에서 날짜별로 다시 센 푸시 수(alert-lib dailyPushes · 이번 주 월요일~오늘을 덮게) — 복귀 신호는 이 값으로 센다(null 인 날 = 모름).
+ * 그날 기록에 `returnSignal { at, signal, weekPushes, decisionsNow }` 를 남긴다 — 한 번 true 가 된 날은 그날 안에 false 로 되돌리지 않는다
+ *   (다음 월요일 보고가 「지난주 복귀 신호」로 읽는다 — 월요일에 주간 합계가 0 에서 다시 시작해도 사라지지 않게).
+ * 반환의 tally = 그 집계(p6Tally) · kept.pushes = 이번에 푸시 수를 못 세어 앞서 적힌 값을 지켰는가(끝줄의 「이전값」).
  */
-export function recordTally(scan, { testDir = null, nowMs = Date.now(), realPushes = null, testPushes = null, configPath = DEFAULT_CONFIG, hook = null } = {}) {
-  const { realDir, roots, day, metricsPath, next } = prepareDay(scan, { testDir, nowMs, userTurns: null, realPushes, testPushes, configPath })
-  const merged = mergeTally(readDayFile(metricsPath, day, true), next, nowMs)
-  const wrote = [writeAtomic(realDir, metricsPath, `${JSON.stringify(merged, null, 2)}\n`, roots, hook)]
-  return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6, insurance: merged.insurance }
+export function recordTally(scan, { testDir = null, nowMs = Date.now(), realPushes = null, testPushes = null, pushesByDay = null, configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
+  const { realDir, roots, day, metricsPath, next } = prepareDay(scan, { testDir, nowMs, userTurns: null, realPushes, testPushes, configPath, handover: false })
+  return withMetricsLock(realDir, roots, () => {
+    const prev = readDayFile(metricsPath, day, true)
+    const merged = mergeTally(prev, next, nowMs)
+    const m = loadMetrics(join(realDir, 'metrics'), day)
+    const mine = { day, userTurns: merged.p6.userTurns, realStopPushes: merged.p6.realStopPushes, testPushes: merged.p6.testPushes, decisionsWaiting: merged.p6.decisionsWaiting }
+    const tally = p6Tally(overlayPushes([...m.records.filter((r) => r.day !== day), mine], pushesByDay), { today: day, decisionsNow: merged.p6.decisionsWaiting, firstDay: m.firstDay ?? day })
+    const signal = tally.returnSignal === true ? true : tally.returnSignal === false ? false : null
+    const before = obj(prev?.returnSignal) ? prev.returnSignal : null
+    merged.returnSignal = before?.signal === true && signal !== true ? before : { at: new Date(nowMs).toISOString(), signal, weekPushes: tally.weekPushes, decisionsNow: tally.decisionsNow }
+    const wrote = [writeAtomic(realDir, metricsPath, `${JSON.stringify(merged, null, 2)}\n`, roots, hook)]
+    return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6, insurance: merged.insurance, returnSignal: merged.returnSignal, tally, kept: { pushes: !Number.isInteger(realPushes) && Number.isInteger(merged.p6.realStopPushes) } }
+  }, lock)
 }
-/** 보험 집계 합치기 — prev = 그날 앞선 기록(없으면 null) · next = 이번 수집으로 만든 기록. */
+/** 보험 집계 합치기 — prev = 그날 앞선 기록(없으면 null) · next = 이번 수집으로 만든 기록. 사람 필요 수도 관측 시각(insurance.at)이 더 늦은 쪽이 이긴다. */
 export function mergeTally(prev, next, nowMs) {
   const base = mergeMetrics(prev, next)
   const act = Object.values(next.projects).map((p) => (p.pairOk ? p.needsHuman?.active : null))
-  const insurance = { at: new Date(nowMs).toISOString(), runs: (Number.isInteger(prev?.insurance?.runs) ? prev.insurance.runs : 0) + 1, needsHumanActive: act.length && act.every(Number.isInteger) ? act.reduce((s, n) => s + n, 0) : null } // 못 읽은 프로젝트가 있으면 0 이 아니라 모름
+  const was = obj(prev?.insurance) ? prev.insurance : {}
+  const wasAt = typeof was.at === 'string' && Number.isFinite(Date.parse(was.at)) ? Date.parse(was.at) : null
+  const seen = wasAt !== null && nowMs < wasAt ? { at: was.at, needsHumanActive: Number.isInteger(was.needsHumanActive) ? was.needsHumanActive : null } // 먼저 본 값이 늦게 도착 — 나중에 본 값을 지킨다
+    : { at: new Date(nowMs).toISOString(), needsHumanActive: act.length && act.every(Number.isInteger) ? act.reduce((s, n) => s + n, 0) : null } // 못 읽은 프로젝트가 있으면 0 이 아니라 모름
+  const insurance = { at: seen.at, runs: (Number.isInteger(was.runs) ? was.runs : 0) + 1, needsHumanActive: seen.needsHumanActive }
   if (!prev || prev.summaryFrom === 'insurance') return { ...base, summaryFrom: 'insurance', insurance }
   const before = obj(prev.projects) ? prev.projects : {}
   const mine = Object.entries(base.projects).map(([id, cur]) => [id, Object.hasOwn(before, id) && before[id]?.pairOk === true ? { ...before[id], observations: cur.pairOk ? cur.observations : before[id].observations ?? [] } : cur])
   return { ...prev, updatedAt: next.updatedAt, p6: base.p6, projects: { ...before, ...Object.fromEntries(mine) }, insurance }
 }
 
-/** 공통 준비 — 입력·경로 검사 + 판정 + 그날 기록(next). 여기까지는 아무것도 쓰지 않는다(검사에서 걸리면 폴더도 안 만든다). */
-function prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, configPath }) {
+/** 공통 준비 — 입력·경로 검사 + 판정 + 그날 기록(next). 여기까지는 아무것도 쓰지 않는다(검사에서 걸리면 폴더도 안 만든다). handover:false = 인수인계 파일을 쓰지 않는 쪽(보험 집계) — 그 파일은 검사하지 않는다. */
+function prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, configPath, handover = true }) {
   if (!Number.isFinite(nowMs)) throw fail('EINPUT', '--now 시각을 읽지 못함')
   if (!obj(scan) || scan.schema !== SCAN_SCHEMA || !Array.isArray(scan.projects)) throw fail('EINPUT', 'orch-scan 결과가 아님(schema 다름)')
   for (const [k, v] of [['user-turns', userTurns], ['real-pushes', realPushes], ['test-pushes', testPushes]]) if (v !== null && !(Number.isInteger(v) && v >= 0 && v <= 9999)) throw fail('EINPUT', `--${k} 는 0 이상 정수`)
@@ -268,13 +341,13 @@ function prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, c
   const day = localDay(nowMs)
   const metricsPath = join(realDir, 'metrics', `${day}.json`)
   const handoverPath = join(realDir, 'handover.md')
-  checkTarget(realDir, metricsPath, roots); checkTarget(realDir, handoverPath, roots) // 둘 다 통과해야 하나라도 쓴다
+  checkTarget(realDir, metricsPath, roots); if (handover) checkTarget(realDir, handoverPath, roots) // 쓸 것이 모두 통과해야 하나라도 쓴다
   const { json } = buildReport(scan, { nowMs }) // 판정은 **기록하는 지금 시각** 기준 — 수집 시각으로 되돌려 낡은 수집 결과를 「새것」으로 적지 않는다(오래된 수집이면 판정 보류로 남는다 · 다시 기록하려면 수집부터)
   if (!json.ok) throw fail('EINPUT', 'orch-scan 결과로 보고를 만들 수 없음')
   const next = {
     schema: METRICS_SCHEMA, day, firstRecordedAt: new Date(nowMs).toISOString(), updatedAt: new Date(nowMs).toISOString(), scanAt: typeof scan.now === 'string' && Number.isFinite(Date.parse(scan.now)) ? scan.now : null,
     conclusion: json.conclusion.code, unknownCount: json.unknownCount,
-    p6: { userTurns, realStopPushes: realPushes, testPushes, decisionsWaiting: json.humanTurns.total },
+    p6: { userTurns, realStopPushes: realPushes, testPushes, pushesAt: realPushes !== null || testPushes !== null ? new Date(nowMs).toISOString() : null, decisionsWaiting: json.humanTurns.total, decisionsAt: new Date(nowMs).toISOString() }, // …At = 그 값을 센(관측한) 시각
     projects: Object.fromEntries(scan.projects.map((p, i) => [json.projects[i].id, summarizeProject(reageProject(p, nowMs), json.projects[i])])),
   }
   return { realDir, roots, day, metricsPath, handoverPath, json, next }

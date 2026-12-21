@@ -488,7 +488,8 @@ test('주 1회 모드 — 심박과 무관하게 보험이 매번 직접 검사 
   assert.equal(A.insurance(b.at(65)).action, 'none')
   assert.deepEqual(A.readMode(b.at(65)), { report: 'weekly', alert: 'direct' })
   writeFileSync(join(b.dir, 'mode.json'), '{ 깨짐')
-  assert.deepEqual(A.readMode(b.at(65)), { report: 'daily', alert: 'loop' }) // 못 읽으면 매일 모드
+  assert.deepEqual(A.readMode(b.at(65)), { report: 'daily', alert: 'loop', invalid: 'JSON 으로 읽히지 않음' }) // 못 읽으면 매일 모드 — 다만 「무효」로 알린다(O5 2차: 조용히 돌아가지 않게)
+  assert.deepEqual(A.status(b.at(65)).degraded, ['mode-invalid'])
   assert.equal(readFileSync(join(b.dir, 'mode.json'), 'utf8'), '{ 깨짐') // mode.json 은 읽기만
 })
 
@@ -1478,4 +1479,50 @@ test('복구 전 원본 확인(4차 sol high) — alerts.log 가 다른 파일�
   assert.equal(readFileSync(victim, 'utf8'), damaged); assert.equal(readdirSync(b.dir).some((n) => /\.tmp-/.test(n)), false)
   const code = readFileSync(LIB, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
   assert.doesNotMatch(code, /copyFileSync/); assert.equal((code.match(/\blinkSync\(/g) || []).length, 1) // 링크를 만드는 곳 = 「없을 때만 만들기」(임시 파일 → 새 파일) 한 곳뿐
+})
+
+// ── O5 2차: 정상 경로 수신 시험의 증거(발송 주체) · 창 번호(세션 id)를 못 읽은 창 ─────────────────────────────
+test('발송 주체가 기록에 남는다(2차 astra high) — 총괄 창이 보낸 것 = owner:… · 보험이 보낸 것 = insurance:… · 월요일 보험 시험 경보는 루프가 살아 있어도 보험이 보낸다(정상 경로 증거 아님)', () => {
+  const b = box(); const mon = new Date(2026, 11, 21, 10, 0, 0).getTime() // 현지 월요일 10:00
+  const fresh = (ms, pa = []) => { for (const id of ['pa', 'pb', 'pc']) writeFileSync(join(b.states[id], 'needs-human.json'), JSON.stringify({ schema: 'needs-human/1', producer: 'watchdog', version: 't', writtenAt: iso(ms), items: id === 'pa' ? pa : [] })) }
+  fresh(mon); take(b.atMs(mon), 'w1'); const me = owner('w1', 1)
+  const s = A.loopStart(b.atMs(mon), me)
+  // ① 보험 경로: 루프가 살아 있는데도(심박 1분 전) 월요일 시험 경보는 보험이 만들고 보험이 보낸다
+  const ins = A.insurance(b.atMs(mon + MIN)); const round = { role: 'insurance', round: ins.round }
+  assert.deepEqual([ins.action, ins.direct, ins.loop.hbAgeMin], ['send', false, 1])
+  const t = A.sendBegin(b.atMs(mon + MIN), round); A.sendFinish(b.atMs(mon + MIN), round, t.sendId, 'requested', { attempt: t.attempt }); A.ack(b.atMs(mon + MIN), round, 'all')
+  // ② 정상 경로: 러너 쪽(시험용) 사람 필요 항목 → 루프가 사건을 만들고 끝나 창을 깨움 → 그 창(세대 주인)이 보낸다
+  const since = iso(mon + 2 * MIN)
+  fresh(mon + 2 * MIN, [{ id: `cfg-pa:runner-stopped:${since}`, project: 'cfg-pa', at: since, kind: 'runner-stopped', since, severity: 'high', evidence: '시험용 사람 필요 항목', ask: '정상 경로 수신 시험' }])
+  assert.equal(A.tick(b.atMs(mon + 2 * MIN), me, s.token).exit, A.EXIT.EVENTS)
+  const w = A.sendBegin(b.atMs(mon + 2 * MIN), me); A.sendFinish(b.atMs(mon + 2 * MIN), me, w.sendId, 'requested', { attempt: w.attempt }); A.ack(b.atMs(mon + 2 * MIN), me, 'all')
+  // 확인 방법 1 — status 의 awaitingConfirm[].actor(「받음」이라고 답하기 전)
+  const wait = A.status(b.atMs(mon + 3 * MIN)).awaitingConfirm
+  assert.deepEqual(wait.map((x) => [x.sendId, x.actor, x.test]), [[t.sendId, `insurance:${ins.round}`, true], [w.sendId, 'owner:w1:1', false]])
+  // 확인 방법 2 — 기록(alerts.log)의 발송 줄 actor 칸(시작 줄·확정 줄 둘 다)
+  const actors = (id) => b.log().filter((l) => l.type === 'send' && l.sendId === id).map((l) => l.actor)
+  assert.deepEqual([actors(t.sendId), actors(w.sendId)], [[`insurance:${ins.round}`, `insurance:${ins.round}`], ['owner:w1:1', 'owner:w1:1']])
+  // 60분 안 👤 「받음」 → received(그 알림 하나만) — 「보낸 주체」는 시작 줄 그대로다
+  assert.equal(A.sendFinish(b.atMs(mon + 40 * MIN), me, w.sendId, 'received', { humanConfirmed: true }).status, 'received')
+  const st = A.status(b.atMs(mon + 41 * MIN))
+  assert.deepEqual([st.lastReceived.sendId, st.lastReceived.ageMin, st.awaitingConfirm.map((x) => x.actor)], [w.sendId, 39, [`insurance:${ins.round}`]])
+  assert.equal(A.replaySends(A.readAlertLog(join(b.dir, 'alerts.log')).lines).find((x) => x.sendId === w.sendId).actor, 'owner:w1:1')
+})
+
+test('창 번호(세션 id)를 못 읽은 창(2차 astra high) — 빈 값·허용 글자 밖이면 인계·루프·발송 명령이 모두 거부된다(쓰기 0) · 서로 다른 창은 서로 다른 주인', () => {
+  const b = box(); b.fresh(0)
+  const before = JSON.stringify(fingerprint(b.root))
+  for (const bad of ['', ' ', '$CLAUDE_CODE_SESSION_ID', 'a b', 'sess/1', '창-1', 'x'.repeat(81), undefined, null]) {
+    assert.equal(exitOf(() => A.takeover(b.at(0), bad, 0)), A.EXIT.USAGE, `takeover ${JSON.stringify(bad)}`)
+    for (const cmd of [['loop-start'], ['check'], ['send-begin'], ['ack', '--all']]) {
+      const r = spawnSync(process.execPath, [LIB, ...cmd, ...(typeof bad === 'string' ? ['--owner', bad] : []), '--gen', '1', '--config', b.config], { encoding: 'utf8', env: b.env() })
+      assert.equal(r.status, A.EXIT.USAGE, `${cmd[0]} ${JSON.stringify(bad)}: ${r.stdout}`)
+    }
+  }
+  assert.equal(JSON.stringify(fingerprint(b.root)), before, '아무것도 쓰지 않는다(세대 파일·기록·잠금 없음)')
+  // 앱이 창마다 붙이는 고유 번호(UUID 모양)는 그대로 받는다 — 같은 분에 열린 두 창도 번호가 달라 서로 다른 주인이다(분 단위 대체값을 쓰지 않는 까닭)
+  const s1 = '0b4c2f6e-1d3a-4e5f-8a9b-0c1d2e3f4a5b'; const s2 = '7f8e9d0c-1b2a-4c3d-9e8f-7a6b5c4d3e2f'
+  const t1 = A.takeover(b.at(1), s1, 0); const t2 = A.takeover(b.at(1), s2, 0)
+  assert.deepEqual([t1.gen, t1.changed, t2.exit], [1, true, A.EXIT.NOT_OWNER], '같은 세대를 본 두 번째 창은 물러난다(늦게 온 인계)')
+  assert.equal(A.takeover(b.at(1), s2, 1).gen, 2); assert.equal(A.sendBegin(b.at(2), owner(s1, 1)).exit, A.EXIT.NOT_OWNER, '물러난 창은 발송하지 못한다')
 })

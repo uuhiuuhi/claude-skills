@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { tally } from './orch-tally.mjs'
 import { scan } from './orch-scan.mjs'
 import { record } from './orch-record.mjs'
-import { loadMetrics, p6Tally, buildReport, addDays } from './orch-report.mjs'
+import { loadMetrics, overlayPushes, p6Tally, buildReport, addDays } from './orch-report.mjs'
 import * as A from './alert-lib.mjs'
 
 process.env.TZ = 'Asia/Seoul'
@@ -33,9 +33,11 @@ function gitT(cwd, args, date) {
 }
 const nhItem = (sinceMs) => ({ id: `solo:runner-stopped:${iso(sinceMs)}`, project: 'solo', at: iso(sinceMs), kind: 'runner-stopped', since: iso(sinceMs), severity: 'high', evidence: '예약 꺼짐 · 승인함 · 배포해', ask: '러너를 다시 켜 주세요 — 단계 올려' })
 /** 가짜 세계 하나: 러너 클론(git) + 상태 폴더 + 총괄 폴더 + projects.json. stopped = 사람 필요 항목 1건(러너 정지). */
-function world(name, { stopped = true, mode = 'weekly' } = {}) {
+function world(name, { stopped = true, mode = 'weekly', logSince = NOW - 20 * D } = {}) {
   const root = join(ROOT, name); const clone = join(root, 'clone'); const state = join(root, 'state'); const dir = join(root, '.orchestrator')
   mkdirSync(join(clone, 'tools', 'auto'), { recursive: true }); mkdirSync(state, { recursive: true }); mkdirSync(dir, { recursive: true })
+  // 경보 기록의 첫 줄(옛 인계) — 푸시 수는 이 기록에서 날짜별로 다시 센다(O5 2차). logSince = 기록이 시작한 때(그 뒤 날만 셀 수 있다) · null = 기록 없음
+  if (logSince !== null) writeFileSync(join(dir, 'alerts.log'), `${JSON.stringify({ at: iso(logSince), type: 'takeover', gen: 1, owner: 'w0' })}\n`)
   writeFileSync(join(clone, 'tools', 'auto', 'auto.config.json'), JSON.stringify({ project: 'solo', stateDir: state.replace(/\\/g, '/'), retro: { maxAttempts: 2 } }))
   gitT(clone, ['init', '-q', '-b', 'auto/test']); gitT(clone, ['remote', 'add', 'origin', 'https://github.com/test/solo.git'])
   const art = join(clone, '_bmad-output', 'implementation-artifacts'); mkdirSync(art, { recursive: true })
@@ -66,6 +68,13 @@ function pushed(w, ms, { withTest = false } = {}) {
   for (let i = 0; i < 5; i++) { const b = A.sendBegin(c, me); if (b.action !== 'send') break; A.sendFinish(c, me, b.sendId, 'requested', { attempt: b.attempt }) }
   A.ack(c, me, 'all')
 }
+/** 경보 기록에 확정된 발송 1건을 손으로 붙인다(다른 날의 푸시 재료) — 실제 정지(stop) 또는 시험(test) */
+let logSeq = 0
+function logPush(w, ms, { test: isTest = false } = {}) {
+  const s = { type: 'send', sendId: `s-hand-${++logSeq}`, mode: isTest ? 'test' : 'single', ...(isTest ? { test: true } : { stop: true }), events: [`e-hand-${logSeq}`], keys: [`k-hand-${logSeq}`] }
+  appendFileSync(join(w.dir, 'alerts.log'), `${JSON.stringify({ at: iso(ms), ...s, status: 'requested', pending: true, attempt: 'a', actor: 'insurance:r-x' })}\n${JSON.stringify({ at: iso(ms), ...s, status: 'requested', actor: 'insurance:r-x' })}\n`)
+}
+const core = ({ userTurns, realStopPushes, testPushes, decisionsWaiting }) => ({ userTurns, realStopPushes, testPushes, decisionsWaiting }) // P6 값 4개(관측 시각 칸은 따로)
 function fingerprint(dir, skip = []) {
   const out = []
   const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (skip.includes(p)) continue; if (e.isDirectory()) walk(p); else { const st = statSync(p); out.push(`${p}|${st.size}|${st.mtimeMs}|${createHash('sha256').update(readFileSync(p)).digest('hex')}`) } } }
@@ -89,8 +98,10 @@ test('주 1회 모드 — 그날 기록 파일 하나만 쓴다: 실제 정지 �
   const runner = fingerprint(w.clone) + fingerprint(w.state); const orch = fingerprint(w.dir)
   const r = await tally(w.opts())
   assert.equal(r.ok, true); assert.equal(r.skipped, false); assert.equal(r.day, TODAY); assert.deepEqual(r.wrote, [dayFile(w)])
-  assert.deepEqual(r.p6, { userTurns: null, realStopPushes: 1, testPushes: 1, decisionsWaiting: 1 }); assert.deepEqual(r.insurance, { at: iso(NOW), runs: 1, needsHumanActive: 1 })
+  assert.deepEqual(core(r.p6), { userTurns: null, realStopPushes: 1, testPushes: 1, decisionsWaiting: 1 }); assert.deepEqual(r.insurance, { at: iso(NOW), runs: 1, needsHumanActive: 1 })
+  assert.deepEqual([r.p6.pushesAt, r.p6.decisionsAt, r.partial, r.pushesKept, r.returnSignal], [iso(NOW), iso(NOW), false, false, false])
   assert.equal(r.line, '집계 기록(12-23): 실제 정지 푸시 1 · 결정 대기 1 · 사람 필요 1')
+  assert.deepEqual(A.dailyPushes(ctx(w, NOW), TODAY, TODAY), { [TODAY]: { real: 1, test: 1 } }, '푸시 수의 출처 = 경보 기록에서 날짜별로 다시 센 값(status 의 아침 값이 아니다)')
   assert.equal(fingerprint(w.clone) + fingerprint(w.state), runner, '러너 클론·상태 폴더 쓰기 0')
   assert.equal(fingerprint(w.dir, [join(w.dir, 'metrics')]), orch, '총괄 폴더의 다른 파일(경보 기록·사건·세대·모드)은 그대로'); assert.deepEqual(tree(join(w.dir, 'metrics')), [`${TODAY}.json`])
   assert.equal(existsSync(join(w.dir, 'handover.md')), false, '인수인계는 보고 창 몫')
@@ -104,8 +115,39 @@ test('주 1회 모드 — 그날 기록 파일 하나만 쓴다: 실제 정지 �
   writeFileSync(join(w.state, 'needs-human.json'), JSON.stringify({ schema: 'needs-human/1', producer: 'watchdog', version: '1', writtenAt: iso(NOW + 50 * M), items: [] }))
   const wd = NOW + 55 * M; writeFileSync(join(w.state, 'watchdog.log'), [`[${stamp(wd)}] 진단 — task=Ready(x|y|0) lock=true`, `[${stamp(wd)}] 판정 — ok`, ''].join('\n'))
   const r2 = await tally(w.opts({ nowMs: NOW + H }))
-  assert.deepEqual(r2.p6, { userTurns: null, realStopPushes: 1, testPushes: 1, decisionsWaiting: 0 }); assert.deepEqual(r2.insurance, { at: iso(NOW + H), runs: 2, needsHumanActive: 0 })
+  assert.deepEqual(core(r2.p6), { userTurns: null, realStopPushes: 1, testPushes: 1, decisionsWaiting: 0 }); assert.deepEqual(r2.insurance, { at: iso(NOW + H), runs: 2, needsHumanActive: 0 })
   assert.equal(r2.line, '집계 기록(12-23): 실제 정지 푸시 1 · 결정 대기 0 · 사람 필요 0')
+  // 그날 오후에 나간 푸시도 다음 회차가 센다(아침에 한 번 적고 끝이 아니다)
+  logPush(w, NOW + 90 * M)
+  const r3 = await tally(w.opts({ nowMs: NOW + 2 * H }))
+  assert.equal(r3.p6.realStopPushes, 2); assert.match(r3.line, /^집계 기록\(12-23\): 실제 정지 푸시 2 · 결정 대기 0 · 사람 필요 0 · 매일 복귀 신호\(이번 주 실제 정지 푸시 2 · 결정 대기 0\)/)
+})
+
+test('집계 끝줄 표시(2차 둘 다 medium) — 부분 수집 「집계 기록(부분 — …)」 · 못 센 푸시 「(이전값)」 · 「복귀 판단 보류」 · 인수인계 파일 상태와 무관하게 자기 파일만 검사', async () => {
+  // ① 부분 수집: 프로젝트 하나를 못 읽음(경로 짝 어긋남) — 종료는 정상이지만 성공처럼 보이지 않는다 · 사람 필요 수는 0 이 아니라 모름
+  const w = world('partial', { stopped: false })
+  const cfg = JSON.parse(readFileSync(w.config, 'utf8')); const gc = join(w.root, 'ghost-clone'); const gs = join(w.root, 'ghost-state'); mkdirSync(gc, { recursive: true }); mkdirSync(gs, { recursive: true })
+  cfg.projects.push({ ...cfg.projects[0], id: 'ghost', name: 'Ghost', clone: gc, state: gs, configProject: 'ghost', remote: 'test/ghost', tasks: { runner: 'ghost-auto-slots', watchdog: 'ghost-watchdog' }, release: { mode: 'main-merge', mainMergeLog: join(gs, 'main-merge.log') } })
+  writeFileSync(w.config, JSON.stringify(cfg))
+  const r = await tally(w.opts())
+  assert.deepEqual([r.ok, r.partial, r.insurance.needsHumanActive], [true, true, null])
+  assert.match(r.line, /^집계 기록\(부분 — 프로젝트 1곳 못 읽음 · 12-23\): 실제 정지 푸시 0 · 결정 대기 \d+ · 사람 필요 모름/)
+  // ② 인수인계 파일 자리가 잘못돼 있어도(폴더) 집계는 된다 — 보험은 그 파일을 쓰지 않는다
+  const h = world('own-file', { stopped: false }); mkdirSync(join(h.dir, 'handover.md'))
+  const rh = await tally(h.opts())
+  assert.equal(rh.ok, true); assert.equal(rh.line, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 0 · 사람 필요 0'); assert.equal(statSync(join(h.dir, 'handover.md')).isDirectory(), true)
+  // ③ 이전값: 앞 회차가 1 을 적어 둔 뒤 경보 기록이 깨져 이번엔 못 셈 → 앞 값을 지키고 「(이전값)」 · 복귀 판단은 보류
+  const k = world('kept'); pushed(k, NOW - H)
+  assert.equal((await tally(k.opts())).line, '집계 기록(12-23): 실제 정지 푸시 1 · 결정 대기 1 · 사람 필요 1')
+  appendFileSync(join(k.dir, 'alerts.log'), '{ 찢긴 줄\n')
+  const rk = await tally(k.opts({ nowMs: NOW + H }))
+  assert.deepEqual([rk.pushesKept, rk.p6.realStopPushes, rk.p6.pushesAt, rk.returnSignal], [true, 1, iso(NOW), null])
+  assert.match(rk.line, /^집계 기록\(12-23\): 실제 정지 푸시 1\(이전값\) · 결정 대기 \d+ · 사람 필요 1 · 복귀 판단 보류\(이번 주 실제 정지 푸시를 못 센 날이 있음 · 센 것만 0\)$/)
+  // ④ 경보 기록이 이번 주 앞날을 덮지 못함(화요일 낮에 시작) → 오늘 수는 세지만 신호 없음을 단정하지 않는다
+  const u = world('hold', { stopped: false, logSince: NOW - 20 * H })
+  const ru = await tally(u.opts())
+  assert.equal(ru.returnSignal, null); assert.equal(ru.line, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 0 · 사람 필요 0 · 복귀 판단 보류(이번 주 실제 정지 푸시를 못 센 날이 있음 · 센 것만 0)')
+  assert.equal(readDay(u).returnSignal.signal, null)
 })
 
 test('매일 모드·모드 파일 없음·깨짐 — 쓰지 않는다(그날 기록은 보고 창 몫) · 매일 보고 + 보험 직접 확인(daily/direct)도 안 쓴다', async () => {
@@ -125,7 +167,7 @@ test('보고 창이 적은 칸 보존 — 월요일 보고 창이 먼저 기록�
   record(res, { testDir: w.dir, nowMs: NOW - 30 * M, userTurns: 2, realPushes: 0, testPushes: 0, notes: ['남은 일'], configPath: w.config }) // 보고 창(푸시 수를 0 으로 잘못 적었다고 치자)
   const before = readDay(w); const handover = readFileSync(join(w.dir, 'handover.md'), 'utf8')
   const r = await tally(w.opts())
-  assert.deepEqual(r.p6, { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 }, '말 건 횟수 보존 · 푸시 수는 다시 센 값으로 정정')
+  assert.deepEqual(core(r.p6), { userTurns: 2, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 }, '말 건 횟수 보존 · 푸시 수는 다시 센 값으로 정정')
   const after = readDay(w)
   assert.equal(after.summaryFrom, undefined); assert.equal(after.conclusion, before.conclusion); assert.equal(after.scanAt, before.scanAt); assert.equal(after.firstRecordedAt, before.firstRecordedAt)
   assert.deepEqual({ ...after.projects.solo, observations: null }, { ...before.projects.solo, observations: null }); assert.equal(after.insurance.runs, 1)
@@ -134,31 +176,33 @@ test('보고 창이 적은 칸 보존 — 월요일 보고 창이 먼저 기록�
   appendFileSync(join(w.dir, 'alerts.log'), '{ 찢긴 줄\n')
   assert.equal(A.status(ctx(w, NOW + H)).statsToday, null)
   const r2 = await tally(w.opts({ nowMs: NOW + H }))
-  assert.equal(r2.p6.realStopPushes, 1); assert.equal(r2.p6.userTurns, 2); assert.equal(r2.insurance.runs, 2)
+  assert.equal(r2.p6.realStopPushes, 1); assert.equal(r2.p6.userTurns, 2); assert.equal(r2.insurance.runs, 2); assert.match(r2.line, /실제 정지 푸시 1\(이전값\)/)
   // 기록이 아예 없던 날이면 그 칸은 모름으로 남는다(0 아님)
   const w2 = world('merge-unknown'); writeFileSync(join(w2.dir, 'alerts.log'), '{ 찢긴 줄\n')
   const r3 = await tally(w2.opts())
-  assert.equal(r3.p6.realStopPushes, null); assert.match(r3.line, /^집계 기록\(12-23\): 실제 정지 푸시 모름 · 결정 대기 2 · 사람 필요 1$/) // 결정 대기 2 = 러너 정지 + 「경보 길 저하(발송 기록 손상)」
+  assert.equal(r3.p6.realStopPushes, null); assert.match(r3.line, /^집계 기록\(12-23\): 실제 정지 푸시 모름 · 결정 대기 2 · 사람 필요 1 · 복귀 판단 보류\(/) // 결정 대기 2 = 러너 정지 + 「경보 길 저하(발송 기록 손상)」
 })
 
-test('매일 복귀 신호 — 이번 주 실제 정지 푸시 ≥2 또는 결정 대기 ≥3 이 보험이 남긴 기록으로 계산된다 · 끝줄에 실린다', async () => {
-  // 월요일 보고 창 기록(푸시 0) + 화요일 보험 기록(푸시 1) + 오늘 보험 집계(푸시 1) = 이번 주 2건
-  const w = world('return'); pushed(w, NOW - H)
-  writeDay(w, addDays(TODAY, -2), { userTurns: 1, realStopPushes: 0, testPushes: 1, decisionsWaiting: 0 }); writeDay(w, addDays(TODAY, -1), { userTurns: null, realStopPushes: 1, testPushes: 0, decisionsWaiting: 1 })
+test('매일 복귀 신호 — 이번 주 실제 정지 푸시 ≥2 또는 결정 대기 ≥3 이 경보 기록(+ 그날 기록의 결정 대기)으로 계산된다 · 끝줄에 실리고 그날 기록에 남는다', async () => {
+  // 그날 기록의 푸시 칸은 전부 0(아침 값) — 경보 기록에는 화요일 오후 1건 + 오늘 1건 = 이번 주 2건
+  const w = world('return'); pushed(w, NOW - H); logPush(w, NOW - D + 5 * H)
+  writeDay(w, addDays(TODAY, -2), { userTurns: 1, realStopPushes: 0, testPushes: 1, decisionsWaiting: 0 }); writeDay(w, addDays(TODAY, -1), { userTurns: null, realStopPushes: 0, testPushes: 0, decisionsWaiting: 1 })
   const r = await tally(w.opts())
   assert.equal(r.returnSignal, true); assert.equal(r.weekPushes, 2)
   assert.equal(r.line, '집계 기록(12-23): 실제 정지 푸시 1 · 결정 대기 1 · 사람 필요 1 · 매일 복귀 신호(이번 주 실제 정지 푸시 2 · 결정 대기 1) — 👤 에게 매일 복귀를 제안할 때')
+  assert.deepEqual(readDay(w).returnSignal, { at: iso(NOW), signal: true, weekPushes: 2, decisionsNow: 1 }, '그날 기록에 남긴다(다음 월요일 보고가 읽는다)')
   const m = loadMetrics(join(w.dir, 'metrics'), TODAY)
-  const t = p6Tally(m.records, { today: TODAY, decisionsNow: m.records.find((x) => x.day === TODAY).decisionsWaiting, firstDay: m.firstDay })
-  assert.equal(t.returnSignal, true, '보고가 쓰는 같은 함수(p6Tally)가 이 기록만으로 복귀 신호를 낸다'); assert.equal(t.weekPushes, 2)
-  // 시험 푸시는 복귀 신호에 세지 않는다 · 이번 주 기록이 다 있고 조용하면 신호 없음
-  const q = world('return-quiet', { stopped: false })
-  writeDay(q, addDays(TODAY, -2), { userTurns: 0, realStopPushes: 0, testPushes: 1, decisionsWaiting: 0 }); writeDay(q, addDays(TODAY, -1), { userTurns: null, realStopPushes: 0, testPushes: 3, decisionsWaiting: 0 })
+  const t = p6Tally(overlayPushes(m.records, A.dailyPushes(ctx(w, NOW), addDays(TODAY, -2), TODAY)), { today: TODAY, decisionsNow: m.records.find((x) => x.day === TODAY).decisionsWaiting, firstDay: m.firstDay })
+  assert.equal(t.returnSignal, true, '보고가 쓰는 같은 함수(p6Tally · 경보 기록 값 덧씌움)가 같은 신호를 낸다'); assert.equal(t.weekPushes, 2)
+  assert.equal(p6Tally(m.records, { today: TODAY, decisionsNow: 1, firstDay: m.firstDay }).weekPushes, 1, '그날 기록의 아침 값만으로는 화요일 오후 푸시가 빠진다(옛 판의 결함)')
+  // 시험 푸시는 복귀 신호에 세지 않는다 · 이번 주가 조용하면 신호 없음
+  const q = world('return-quiet', { stopped: false }); logPush(q, NOW - 2 * D, { test: true }); for (let i = 0; i < 3; i++) logPush(q, NOW - D + i * M, { test: true })
   const rq = await tally(q.opts())
-  assert.equal(rq.returnSignal, false); assert.equal(rq.line, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 0 · 사람 필요 0')
-  // 이번 주 앞날 기록이 빠져 있으면 모름(0 으로 세지 않는다) — 신호를 꾸며 내지 않는다
-  const u = world('return-unknown', { stopped: false })
-  assert.equal((await tally(u.opts())).returnSignal, null)
+  assert.equal(rq.returnSignal, false); assert.equal(rq.line, '집계 기록(12-23): 실제 정지 푸시 0 · 결정 대기 0 · 사람 필요 0'); assert.equal(readDay(q).returnSignal.signal, false)
+  // 경보 기록이 없으면 모름(0 으로 세지 않는다) — 신호를 꾸며 내지 않는다
+  const u = world('return-unknown', { stopped: false, logSince: null })
+  const ru = await tally(u.opts())
+  assert.equal(ru.returnSignal, null); assert.match(ru.line, /^집계 기록\(12-23\): 실제 정지 푸시 모름 · 결정 대기 0 · 사람 필요 0 · 복귀 판단 보류\(/)
 })
 
 test('깨진 그날 기록·설정 오류 — 덮어쓰지 않고 실패 · 명령줄은 「집계 기록 실패 — <사유>」 한 줄(종료 코드 2)', async () => {
