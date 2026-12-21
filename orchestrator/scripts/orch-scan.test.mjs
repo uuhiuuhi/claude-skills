@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import {
   scan, readGuard, git, classifyGapSubject, readRetro, validObservation, readNeedsHumanLocal, parseMainMerge, isUnknown, localDay,
-  checkPair, repoOf, setReadRoots, GIT_ENV,
+  checkPair, repoOf, setReadRoots, GIT_ENV, readLiveness, readAlertPath,
 } from './orch-scan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -157,6 +157,8 @@ test('⑤ 편성 0 — 유효 관측만 셈(리허설·검증 실패·오류 수
   assert.deepEqual(pl.last.cls, { 3: 1 })
   assert.equal(pl.invalid['리허설'], 1); assert.equal(pl.invalid['validation 「fail」'], 1); assert.equal(pl.invalid['키 없는 오류 수 모름'], 1)
   assert.equal(pl.invalid['미래 시각'], 1, '미래 시각 관측은 판정에서 뺀다')
+  assert.deepEqual(pl.damaged, { total: 2, sinceRecent2: 2, since3Days: 2 }, '오류 수 모름·미래 시각 = 판독 불가(리허설·검증 실패는 손상이 아님) — 최근 구간에 있으면 보고가 판정을 보류한다')
+  assert.deepEqual(byId.normal.planner.damaged, { total: 0, sinceRecent2: 0, since3Days: 0 })
   assert.ok(pl.pickedZeroDays.includes(localDay(NOW - 30 * 60000)))
   const lastDay = pl.lastByDay.at(-1) // O3: 날짜별 마지막 유효 관측(리허설·검증 실패 줄은 안 들어감)
   assert.equal(lastDay.day, localDay(NOW - 30 * 60000)); assert.equal(lastDay.picked, 0); assert.deepEqual(lastDay.cls, { 3: 1 }); assert.equal(lastDay.runId, 'r30')
@@ -184,7 +186,7 @@ test('⑦ 경로 짝 어긋남 — 그 프로젝트는 아무 자료도 안 섞�
 test('⑧ 부분 실패 — 깨진 파일은 그 칸만 「모름」, 나머지는 정상 수집', () => {
   const p = byId.partial
   assert.ok(isUnknown(p.liveness.lock)); assert.equal(p.needsHuman.status, 'read-error')
-  assert.equal(p.planner.unparsable, 1); assert.equal(p.planner.validCount, 1)
+  assert.equal(p.planner.unparsable, 1); assert.equal(p.planner.validCount, 1); assert.equal(p.planner.damaged.sinceRecent2, 1, '깨진 줄을 세기만 하고 넘기지 않는다')
   assert.equal(p.watchdog.verdict, 'ok'); assert.equal(p.feedQueues.queue.count, 1)
   assert.equal(res.partial, true)
 })
@@ -271,12 +273,37 @@ test('계산 규칙 — 틈 적용 분류 · 회고 상한 · 관측 유효성 �
   assert.deepEqual(off.due, [1]); assert.deepEqual(off.runnable, [], '회고 꺼짐 = 실행 가능 0')
   assert.ok(isUnknown(readRetro('development_status:\n', null, {}, '2026-12-20')), '스토리 줄 0 = 모름')
   assert.ok(isUnknown(readRetro(SPRINT(3), [1], {}, '2026-12-20')), '장부 구조 이상 = 모름')
-  assert.equal(validObservation({ at: iso(NOW), rehearsal: false, validation: 'ok', keylessErrors: 0, batches: 0 }).ok, true)
-  assert.equal(validObservation({ at: iso(NOW), rehearsal: false, validation: 'ok', keylessErrors: 0, batches: null }).ok, false, 'batches null = 대기열 못 읽음 → 유효 아님')
+  const good = { at: iso(NOW), rehearsal: false, validation: 'ok', keylessErrors: 0, batches: 0, picked: 0, excluded: [] }
+  assert.deepEqual(validObservation(good), { ok: true })
+  assert.equal(validObservation({ ...good, batches: null }).ok, false, 'batches null = 대기열 못 읽음 → 유효 아님')
   assert.equal(validObservation({ at: iso(NOW), rehearsal: false, validation: 'missing', keylessErrors: null }).ok, false)
   assert.equal(validObservation({ at: iso(NOW), validation: 'ok', keylessErrors: 0 }).ok, false, 'rehearsal 칸 없는 옛 기록은 못 씀')
+  // 손상(판독 불가)과 N7 로 빼는 줄을 가른다 — excluded·picked 가 빠진 줄을 「제외 0건」으로 읽지 않는다(sol·astra high)
+  const dmg = (o) => validObservation(o).damaged === true
+  for (const bad of [{ ...good, excluded: undefined }, { ...good, excluded: null }, { ...good, excluded: 'x' }, { ...good, excluded: {} }, { ...good, excluded: [null] }, { ...good, excluded: [[]] }, { ...good, picked: undefined }, { ...good, picked: '0' }, { ...good, picked: -1 }, { ...good, picked: 1.5 },
+    { ...good, at: 'x' }, { ...good, batches: null }, { ...good, keylessErrors: null }, { ...good, rehearsal: 'false' }, { ...good, rehearsal: undefined }, { ...good, validation: undefined }, { ...good, validation: true }, null, 7, 'x', []]) assert.equal(dmg(bad), true, JSON.stringify(bad))
+  for (const skip of [{ ...good, rehearsal: true }, { rehearsal: true }, { ...good, validation: 'fail' }, { ...good, validation: 'missing', keylessErrors: null, batches: null }, { ...good, keylessErrors: 3 }]) { assert.equal(validObservation(skip).ok, false); assert.equal(dmg(skip), false, JSON.stringify(skip)) }
   const mm = parseMainMerge('2026-12-18 19:54 ✅ main 올림 a → b\n2026-12-19 ❌ 검사 실패\n2026-12-20 ❌ fetch 실패')
   assert.equal(mm.failsSinceSuccess, 2); assert.match(mm.lastSuccess, /✅/)
   const nhPath = join(PROJECTS['needs-human'].state, 'needs-human.json')
   assert.equal(readNeedsHumanLocal(nhPath, { now: NOW, project: 'other' }).status, 'read-error', '다른 프로젝트 항목 = 짝 어긋남')
+})
+
+test('lock 「없음」과 「조회 오류」 구분(sol high) — 조회에 실패한 lock 을 없는 것으로 치지 않음', () => {
+  assert.deepEqual(readLiveness(PROJECTS.missing.state, NOW).lock, { present: false }, '파일이 없음(ENOENT) = 없음')
+  const bad = readLiveness(`${PROJECTS.normal.state}\0x`, NOW).lock // 조회 자체가 실패하는 경로(ENOENT 가 아닌 오류)
+  assert.ok(isUnknown(bad), JSON.stringify(bad)); assert.equal(bad.present, undefined); assert.match(bad.why, /runner\.lock 조회 실패/)
+  assert.equal(readLiveness(PROJECTS.normal.state, NOW).lock.present, true)
+})
+
+test('경보 경로 마지막 수신(astra high) — 상태 칸이 정확히 received 인 줄만 · 글 속 낱말은 안 셈', () => {
+  const dir = join(ROOT, 'alerts'); mkdirSync(dir, { recursive: true })
+  const line = (o) => JSON.stringify(o)
+  const write = (lines) => writeFileSync(join(dir, 'alerts.log'), lines.join('\n') + '\n')
+  write([line({ at: iso(NOW - 5 * H), type: 'send', sendId: 'a', status: 'requested' }), line({ at: iso(NOW - 4 * H), type: 'send', sendId: 'a', status: 'unknown', note: 'not received yet' }),
+    `${iso(NOW - 3 * H)} received id=x`, line({ at: iso(NOW - 2 * H), type: 'event', status: 'undeliverable', evidence: 'received' }), line({ at: iso(NOW - H), status: 'RECEIVED' }), line({ at: iso(NOW - H), status: ['received'] }), line('received')])
+  assert.ok(isUnknown(readAlertPath(dir, [], NOW).lastReceived), '수신 확인이 한 건도 없으면 모름')
+  write([line({ at: iso(NOW - 9 * H), confirmedAt: iso(NOW - 8 * H), type: 'send', sendId: 'b', status: 'received' }), line({ at: iso(NOW - 30 * H), type: 'send', sendId: 'c', status: 'received' }), line({ at: iso(NOW - H), type: 'send', sendId: 'd', status: 'requested', note: 'received' })])
+  const r = readAlertPath(dir, [], NOW).lastReceived
+  assert.equal(r.at, iso(NOW - 9 * H), '가장 늦게 보낸 수신 확인 — 뒤에 적힌 옛 수신 줄·미확인 줄에 끌려가지 않음'); assert.equal(r.ageMin, 540)
 })

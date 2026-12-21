@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { scan, readPlannerObs } from './orch-scan.mjs'
+import { scan, readPlannerObs, readAlertPath } from './orch-scan.mjs'
 import {
   buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
-  oneLine, quote, clampLines, addDays, U, isUnknown, MAX_LINES, MAX_TURNS,
+  oneLine, quote, cut, clampLines, addDays, scanFreshness, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN,
 } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul' // 견본의 시각 표기를 고정(이 PC 는 한국 시각 — 다른 시간대에서도 같은 견본이 나오게)
@@ -113,7 +113,8 @@ const stopSpecs = (inj) => P3({
   barosbid: { held: 1, feedRejected: 1, level: { level: 0, gen: 1 } },
 })
 const S = {
-  normal: await makeScenario('normal', P3({ baroos: { feedQueue: 1 } }), { levels: false, alerts: ['2026-12-13T23:35:00Z requested id=test:weekly', '2026-12-20T05:03:00Z received id=test:weekly kind=test'], handover: HANDOVER('이상 없음 — 3개 프로젝트 정상 · 👤 차례 0건', []).replace('횟수: 2', '횟수: 0').replace('푸시: 1 ·', '푸시: 0 ·').replace('대기: 3', '대기: 0'), metrics: quiet14 }),
+  normal: await makeScenario('normal', P3({ baroos: { feedQueue: 1 } }), { levels: false, alerts: [JSON.stringify({ at: '2026-12-13T23:35:00.000Z', type: 'send', sendId: 's1', status: 'requested', test: true }), JSON.stringify({ at: '2026-12-20T05:03:00.000Z', confirmedAt: '2026-12-20T05:20:00.000Z', type: 'send', sendId: 's2', status: 'received', test: true }),
+    JSON.stringify({ at: '2026-12-20T22:00:00.000Z', type: 'send', sendId: 's3', status: 'undeliverable', note: 'received 아님' }), '2026-12-20T23:00:00Z unknown id=x note=received', JSON.stringify({ at: '2026-12-20T23:10:00.000Z', type: 'send', sendId: 's4', status: 'requested', mode: 'received' })], handover: HANDOVER('이상 없음 — 3개 프로젝트 정상 · 👤 차례 0건', []).replace('횟수: 2', '횟수: 0').replace('푸시: 1 ·', '푸시: 0 ·').replace('대기: 3', '대기: 0'), metrics: quiet14 }),
   stopped: await makeScenario('stopped', stopSpecs(false), { handover: HANDOVER('러너 이상 없음 · 👤 차례 3건', ['[BarosOne] main 반영 3회 연속 실패 — 러너 창에서 확인', 'Baroos 회고 질문 2건 답 대기']) }),
   nearDone: await makeScenario('near-done', P3({
     baroos: { done: [5, 5, 5, 5], total: 7, obs: zero3([{ key: '1-6-a', cls: 3, why: '③ 사람 질문 대기' }, { key: '1-7-a', cls: 3, why: '③ 사람 게이트' }]) },
@@ -163,7 +164,11 @@ test('① 정상 — 이상 없는 날도 1줄 · 경보 경로 마지막 receiv
   const { text, json } = build(S.normal)
   assert.equal(json.conclusion.code, 'ok'); assert.match(text, /결론: 이상 없음 — 3개 프로젝트 정상 · 👤 차례 0건/)
   assert.match(text, /👤 차례 없음 · 대기 0건/)
-  assert.match(text, /\n경보 경로: 마지막 received 12-20 14:03\(18시간 전\) · 저하 구간 없음 · 관측 끊김 없음\n/, 'requested 줄이 아니라 received 줄만')
+  assert.match(text, /\n경보 경로: 마지막 received 12-20 14:03\(18시간 전\) · 저하 구간 없음 · 관측 끊김 없음\n/, '상태 칸이 정확히 received 인 줄만(astra high) — 뒤에 온 undeliverable·requested 줄의 글에 received 가 들어 있어도 안 셈')
+  // 수신 확인이 한 건도 없고 글에만 received 가 든 일지 = 「모름」
+  const od = join(ROOT, 'alerts-decoy'); mkdirSync(od, { recursive: true })
+  writeFileSync(join(od, 'alerts.log'), ['2026-12-21T08:00:00Z received id=x', JSON.stringify({ at: '2026-12-21T08:00:00.000Z', status: 'unknown', note: 'received' }), JSON.stringify({ at: '언젠가', status: 'received' }), JSON.stringify({ status: 'received' }), JSON.stringify('received')].join('\n'))
+  assert.ok(isUnknown(readAlertPath(od, [], NOW).lastReceived))
   assert.equal(json.p6.weeklyEligible, true); assert.equal(json.p6.testPushes, 1); assert.equal(json.p6.realStopPushes, 0)
   assert.match(text, /주 1회 전환 조건 충족 — 제안만\(바꾸는 것은 👤\)/)
   assert.match(text, /· Baroos: 정상 · 어제 done \+2\(평균 [\d.]+\/일\) · 남음 4 · 일감 요청 대기 1/)
@@ -268,23 +273,33 @@ test('권한 단계 — 없음·손상·모르는 값·이상한 칸은 전부 0
   assert.equal(effectiveLevel([parseLevel('{"level":3}'), parseLevel(null)]).effective, 0)
   assert.equal(effectiveLevel([parseLevel('{"level":3}'), parseLevel('{"level":"3"}')]).effective, 0)
   // 단계가 실제로 높아도 이 판은 요청하지 않는다(0단계 동작만)
-  const { json, text } = buildReport(S.nearDone.res, { nowMs: NOW, levels: [parseLevel('{"level":3,"gen":9}')] })
+  const L3 = parseLevel('{"level":3,"gen":9}')
+  const { json, text } = buildReport(S.nearDone.res, { nowMs: NOW, levels: [L3, L3, L3] })
   assert.equal(json.level.effective, 3); assert.deepEqual([json.actions.feedRequest, json.actions.refillRequest, json.actions.lastCheckRequest], [false, false, false])
-  assert.match(text, /권한: 3단계\(단계 기록 1곳\) — 이 판\(O3\)은 0단계 동작만 한다/)
+  assert.match(text, /권한: 3단계\(단계 기록 3곳\) — 이 판\(O3\)은 0단계 동작만 한다/)
+  // 프로젝트 3개인데 단계 기록을 1~2개만 주면(빠뜨림) 높은 단계를 표시하지 않는다(sol·astra medium)
+  for (const levels of [[L3], [L3, L3], [L3, L3, L3, L3]]) { const r = buildReport(S.nearDone.res, { nowMs: NOW, levels }); assert.equal(r.json.level.effective, 0); assert.match(r.text, new RegExp(`권한: 0단계\\(읽기 전용 · .*프로젝트 3개 중 ${levels.length}개만 줌\\)`)) }
+  assert.equal(effectiveLevel([L3, L3], 3).effective, 0); assert.equal(effectiveLevel([L3, L3], 2).effective, 3)
+  // 같은 파일을 --level 로 세 번 주면(다른 프로젝트 몫을 대신 채움) 중복은 손상으로 센다
+  const lv = join(ROOT, 'dup-level.json'); writeFileSync(lv, '{"level":3,"gen":1}')
+  const dup = spawnSync(process.execPath, [REPORT, '--scan', S.nearDone.args[1], '--now', iso(NOW), '--json', '--level', lv, '--level', lv, '--level', lv], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul' } })
+  assert.deepEqual([JSON.parse(dup.stdout).level.effective, JSON.parse(dup.stdout).level.ok, JSON.parse(dup.stdout).level.broken], [0, 1, 2])
 })
 
 // ── 완료 단계 판정(PLAN 6절 표 · 10절 N11 · 12절 N7) ───────────────────────────
 const dayObs = (day, picked, cls) => ({ day, at: `${day}T02:00:00.000Z`, runId: `r-${day}`, picked, batches: picked ? 1 : 0, cls })
 const three = (cls) => ['2026-12-19', '2026-12-20', '2026-12-21'].map((d) => dayObs(d, 0, cls))
+const OK_DMG = { total: 0, sinceRecent2: 0, since3Days: 0 }
+const fresh1 = (projects, alertPath = {}) => ({ schema: 'orch-scan/1', now: iso(NOW), projects, alertPath }) // 방금 수집한 결과 모양
 function proj(days = three({ 3: 2 }), set = {}) {
   return {
     id: 'x', name: 'X', pairOk: true,
     watchdog: { status: 'reporting', verdict: 'ok', verdictAt: '2026-12-21 08:25:00', task: 'Disabled' },
-    liveness: { lock: { present: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0 } },
+    liveness: { lock: { present: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: 'abc123456' } },
     stories: { done: 12 }, doneByDay: { diff: {}, avgFullDays: 1 },
-    planner: { status: 'ok', last: { ...days.at(-1), stale24h: false }, recent: days.slice(-2), lastByDay: days, consecutivePickedZero: days.length },
+    planner: { status: 'ok', damaged: OK_DMG, last: { ...days.at(-1), stale24h: false }, recent: days.slice(-2), lastByDay: days, consecutivePickedZero: days.length },
     needsHuman: { status: 'empty', stale: false, items: [] }, feedQueues: { pending: 0 }, retro: { waitingTotal: 0, capped: [], missingRow: [] },
-    release: { mode: 'main-merge', lastSuccessMatchesRemote: true, tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 0 } },
+    release: { mode: 'main-merge', remoteMain: 'abc123456', lastSuccessMatchesRemote: true, tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 0 } },
     ...set,
   }
 }
@@ -337,10 +352,10 @@ test('완료 단계 — 리허설·검증 실패·키 없는 오류 관측은 �
   const state = join(ROOT, 'obs-only'); mkdirSync(state, { recursive: true })
   const ex = [{ key: '1-1-a', cls: 3 }]
   const lines = [obs(2 * D + 2 * H, 0, ex), obs(D + 2 * H, 0, ex), obs(3 * H, 0, ex),
-    obs(2 * H, 5, [], { rehearsal: true }), obs(H, 4, [], { validation: 'fail' }), obs(30 * M, 6, [], { keylessErrors: 2 }), obs(10 * M, 7, [], { batches: null })]
+    obs(2 * H, 5, [], { rehearsal: true }), obs(H, 4, [], { validation: 'fail' }), obs(30 * M, 6, [], { keylessErrors: 2 }), obs(10 * M, 7, [], { validation: 'missing', keylessErrors: null, batches: null }), { rehearsal: true }]
   writeFileSync(join(state, 'human-gates.log.jsonl'), lines.map((o) => JSON.stringify(o)).join('\n'))
   const planner = readPlannerObs(state, NOW, 7)
-  assert.equal(planner.validCount, 3); assert.equal(planner.lastByDay.length, 3)
+  assert.equal(planner.validCount, 3); assert.equal(planner.lastByDay.length, 3); assert.deepEqual(planner.damaged, OK_DMG, 'N7 로 빼는 줄은 손상이 아니다')
   assert.equal(stageOf(undefined, { planner }), 'human-wait', '무효 관측(편성 4~7건)이 뒤에 있어도 판정이 안 바뀜')
   // 같은 줄들이 유효했다면 「진행 중」이었을 것 — 무시가 실제로 판정을 가른다
   writeFileSync(join(state, 'human-gates.log.jsonl'), [...lines.slice(0, 3), obs(H, 4, [])].map((o) => JSON.stringify(o)).join('\n'))
@@ -364,8 +379,8 @@ test('완료 단계 — 입장 조건 4개와 반영 증거(읽어서 대조만)
   assert.deepEqual(e({ devStatus: { git: { dirty: 0, ahead: 3, behind: 0 } } }).entry.unmet, ['④작업 트리·origin'])
   assert.deepEqual(e({ devStatus: { git: { dirty: 0, ahead: null, behind: null } } }).entry.unknown, ['④작업 트리·origin'])
   // 4/4 여도 반영 증거가 없으면 인계 보류
-  assert.equal(e({ release: { mode: 'main-merge', lastSuccessMatchesRemote: U('비교 재료 모름'), tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 0 } } }).stage, 'entry-ok')
-  assert.equal(e({ release: { mode: 'main-merge', lastSuccessMatchesRemote: true, tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 2 } } }).stage, 'entry-ok')
+  assert.equal(e({ release: { mode: 'main-merge', remoteMain: 'abc123456', lastSuccessMatchesRemote: U('비교 재료 모름'), tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 0 } } }).stage, 'entry-ok')
+  assert.equal(e({ release: { mode: 'main-merge', remoteMain: 'abc123456', lastSuccessMatchesRemote: true, tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 2 } } }).stage, 'entry-ok')
   // 운영선 방식(Baroos) — ② 는 깃러너 대기 0 + 마지막 성공 = 원격 main · ④ 는 재료가 없어 모름
   const ops = { mode: 'ops-line', gitrunner: { queue: 0, running: 0, held: 0 }, lastSuccessMatchesRemote: { match: true } }
   assert.deepEqual(e({ release: ops }).entry.unknown, ['④작업 트리·origin'])
@@ -378,12 +393,12 @@ test('완료 단계 — 입장 조건 4개와 반영 증거(읽어서 대조만)
   assert.ok(isUnknown(releaseEvidence(proj(d, { release: { ...win, gitrunner: { ...win.gitrunner, running: U('폴더 없음') } } }))))
   assert.equal(releaseEvidence(proj(d, { release: { ...win, tipInRemoteMain: false } })), false)
   // 0단계의 인계 가능 = 👤 에게 묻기만
-  const { json } = buildReport({ schema: 'orch-scan/1', projects: [proj(d)], alertPath: {} }, { nowMs: NOW })
+  const { json } = buildReport(fresh1([proj(d)]), { nowMs: NOW })
   assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['last-check']); assert.match(json.humanTurns.all[0].text, /last-check 시작할까요/); assert.equal(json.actions.lastCheckRequest, false)
 })
 
 test('일감 바닥 — 최근 2라운드 연속 편성 0 ∧ 선행 대기·일일 상한·체인 보류 없음', () => {
-  const pl = (a, b, stale = false) => ({ status: 'ok', last: { stale24h: stale }, recent: [a, b].filter(Boolean) })
+  const pl = (a, b, stale = false) => ({ status: 'ok', damaged: OK_DMG, last: { stale24h: stale }, recent: [a, b].filter(Boolean) })
   const o = (picked, cls) => ({ picked, cls })
   assert.deepEqual(floorState(pl(o(0, { 3: 1 }), o(0, { 3: 2 }))), { floor: true, humanFloor: true })
   assert.deepEqual(floorState(pl(o(0, { 2: 1 }), o(0, { scope: 2 }))), { floor: true, humanFloor: false })
@@ -395,8 +410,8 @@ test('일감 바닥 — 최근 2라운드 연속 편성 0 ∧ 선행 대기·일
   assert.ok(isUnknown(floorState(U('편성 관측 없음')).floor)); assert.ok(isUnknown(floorState(pl(o(0, {}), o(U('x'), {}))).humanFloor))
   // 사람 결정 없어 바닥 = 아침 보고의 👤 차례 1줄(완료 단계가 아직 아닐 때)
   const d = [dayObs('2026-12-20', 3, {}), dayObs('2026-12-21', 0, { 3: 1 })]
-  const p = proj(d, { planner: { status: 'ok', last: { ...d[1], stale24h: false }, recent: [{ picked: 0, cls: { 3: 1 } }, { picked: 0, cls: { 3: 1 } }], lastByDay: d } })
-  const { json } = buildReport({ schema: 'orch-scan/1', projects: [p], alertPath: {} }, { nowMs: NOW })
+  const p = proj(d, { planner: { status: 'ok', damaged: OK_DMG, last: { ...d[1], stale24h: false }, recent: [{ picked: 0, cls: { 3: 1 } }, { picked: 0, cls: { 3: 1 } }], lastByDay: d } })
+  const { json } = buildReport(fresh1([p]), { nowMs: NOW })
   assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['human-floor'])
 })
 
@@ -436,7 +451,7 @@ test('P6 — 말 건 날 ≤1 · 실제 정지 푸시 ≤1(시험 푸시 제외)
 
 test('P6 — 복귀 신호: 이번 주 실제 정지 푸시 ≥2 또는 지금 결정 대기 ≥3 · 보고에는 제안으로만', () => {
   const thu = { today: '2026-12-24', firstDay: '2026-12-01', decisionsNow: 0 } // 목요일 — 이번 주 = 12-21(월)~
-  const days = (fn) => Array.from({ length: 10 }, (_, i) => ({ ...rec(addDays('2026-12-14', i)), ...fn(addDays('2026-12-14', i)) }))
+  const days = (fn) => Array.from({ length: 11 }, (_, i) => ({ ...rec(addDays('2026-12-14', i)), ...fn(addDays('2026-12-14', i)) })) // 12-14 … 12-24(오늘)
   assert.equal(p6Tally(days(() => ({})), thu).returnSignal, false)
   assert.equal(p6Tally(days((d) => ({ realStopPushes: d === '2026-12-22' || d === '2026-12-23' ? 1 : 0 })), thu).returnSignal, true)
   assert.equal(p6Tally(days((d) => ({ realStopPushes: d === '2026-12-19' || d === '2026-12-20' ? 1 : 0 })), thu).returnSignal, false, '지난주 푸시는 이번 주에 안 셈')
@@ -444,6 +459,10 @@ test('P6 — 복귀 신호: 이번 주 실제 정지 푸시 ≥2 또는 지금 �
   assert.equal(p6Tally(days(() => ({})), { ...thu, decisionsNow: 3 }).returnSignal, true)
   assert.equal(p6Tally(days(() => ({})), { ...thu, decisionsNow: 2 }).returnSignal, false)
   assert.ok(isUnknown(p6Tally(days(() => ({})).filter((r) => r.day !== '2026-12-22'), thu).returnSignal), '이번 주 기록이 빠지면 모름')
+  // 오늘 실제 푸시를 모르면(기록 전·O4 전) 「신호 없음」이 아니라 모름(sol·astra medium) · 이미 2건이면 모름이 있어도 신호
+  assert.ok(isUnknown(p6Tally(days(() => ({})).filter((r) => r.day !== '2026-12-24'), thu).returnSignal), '오늘 기록 없음')
+  assert.ok(isUnknown(p6Tally(days((d) => (d === '2026-12-24' ? { realStopPushes: null } : {})), thu).returnSignal), '오늘 푸시 모름')
+  assert.equal(p6Tally(days((d) => ({ realStopPushes: d === '2026-12-22' ? 2 : d === '2026-12-24' ? null : 0 })), thu).returnSignal, true)
   // 보고 문장: 전환·복귀 모두 「제안」 — 파일을 바꾸라는 말이 없다
   const { text } = build(S.stopped)
   assert.match(text, /복귀 신호\(이번 주 정지 푸시 0 · 결정 대기 5\) — 주 1회 모드면 매일 복귀 제안/)
@@ -459,15 +478,22 @@ test('인수인계·metrics 읽기 — 숫자 모양만 숫자로 · 못 읽으�
   assert.equal(m.firstDay, '2026-12-06'); assert.equal(m.records.length, 14, '최근 14일만 읽음'); assert.equal(m.records[0].day, '2026-12-07'); assert.equal(m.records.at(-1).day, '2026-12-20')
   assert.equal(loadMetrics(join(ROOT, 'no-such-dir'), '2026-12-21').readable, false)
   const dir = join(ROOT, 'bad-metrics'); mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, '2026-12-20.json'), '{깨짐'); writeFileSync(join(dir, '2026-12-19.json'), JSON.stringify({ p6: { userTurns: '0', realStopPushes: -1, testPushes: 1.5, decisionsWaiting: 0 } })); writeFileSync(join(dir, 'handover.json'), '{}')
+  const mfile = (day, p6, over = {}) => writeFileSync(join(dir, `${day}.json`), JSON.stringify({ schema: 'orch-metrics/1', day, p6, ...over }))
+  writeFileSync(join(dir, '2026-12-20.json'), '{깨짐'); mfile('2026-12-19', { userTurns: '0', realStopPushes: -1, testPushes: 1.5, decisionsWaiting: 0 }); writeFileSync(join(dir, 'handover.json'), '{}')
+  // 이름만 날짜인 파일(깨짐·다른 schema·day 가 이름과 다름·미래 날짜)은 기록으로도 운영 시작일로도 안 센다(sol·astra medium)
+  writeFileSync(join(dir, '2026-11-01.json'), '{깨짐'); writeFileSync(join(dir, '2026-11-02.json'), JSON.stringify({ p6: { userTurns: 0 } })); mfile('2026-11-03', { userTurns: 0 }, { day: '2026-11-30' }); mfile('2026-12-18', { userTurns: 0 }, { schema: 'other/1' }); mfile('2027-01-01', { userTurns: 0 })
   const b = loadMetrics(dir, '2026-12-21')
   assert.deepEqual(b.records, [{ day: '2026-12-19', userTurns: null, realStopPushes: null, testPushes: null, decisionsWaiting: 0 }])
+  assert.equal(b.firstDay, '2026-12-19', '옛 파일 이름만으로 운영 14일을 인정하지 않음'); mfile('2026-11-05', { userTurns: 0 }); assert.equal(loadMetrics(dir, '2026-12-21').firstDay, '2026-11-05')
+  // 날짜별 기록이 없는 날을 인수인계 글의 숫자로 채우지 않는다 — 그날은 빠진 날(P6 판단 보류)
+  const filled = buildReport(S.normal.res, { nowMs: NOW, handover: parseHandover(HANDOVER('x', []).replace('횟수: 2', '횟수: 0').replace('푸시: 1 ·', '푸시: 0 ·').replace('대기: 3', '대기: 0')), metrics: { ...S.normal.metrics, records: S.normal.metrics.records.filter((r) => r.day !== '2026-12-20') } })
+  assert.ok(isUnknown(filled.json.p6.weeklyEligible)); assert.deepEqual(filled.json.p6.missingDays, ['2026-12-20'])
 })
 
 // ── 상한을 코드로 강제 ────────────────────────────────────────────────────────
 test('상한 — 프로젝트 12개·👤 차례 수십 건이어도 15줄·3건 · 넘치는 것은 「대기 N건」', () => {
   const many = Array.from({ length: 12 }, (_, i) => proj(three({ 3: 1 }), { id: `p${i}`, name: `프로젝트${i}`, needsHuman: i % 2 ? { status: 'active', stale: false, items: [{ kind: 'runner-stopped', severity: 'high', since: iso(NOW - H), ask: '켜 주세요' }, { kind: 'x', severity: 'critical', since: iso(NOW - H), ask: POISON }] } : { status: 'empty', stale: false, items: [] }, retro: { waitingTotal: 0, capped: [1], missingRow: [] } }))
-  const { text, json } = buildReport({ schema: 'orch-scan/1', projects: many, alertPath: {} }, { nowMs: NOW, levels: [parseLevel(null)], handover: parseHandover(HANDOVER('x', ['y'])) })
+  const { text, json } = buildReport(fresh1(many), { nowMs: NOW, levels: [parseLevel(null)], handover: parseHandover(HANDOVER('x', ['y'])) })
   const lines = text.split('\n')
   assert.equal(lines.length, MAX_LINES)
   assert.equal(json.humanTurns.shown.length, 3); assert.equal(json.humanTurns.total, 12 + 12 + 6 + 6, '정지 12 · 회고 12 · 사람 몫 대기 6 · 사람 결정 없어 바닥 6'); assert.equal(json.humanTurns.waiting, 33)
@@ -475,7 +501,13 @@ test('상한 — 프로젝트 12개·👤 차례 수십 건이어도 15줄·3건
   assert.match(text, /· 그 밖 \d+개 프로젝트\(이상 \d+\): /)
   assert.ok(lines.filter((l) => l.startsWith('· ')).some((l) => /⛔ 정지 2건/.test(l)), '이상 있는 프로젝트 줄이 먼저 남음')
   assert.equal(json.humanTurns.shown.every((t) => t.kind === 'needs-human'), true, '급한 것부터')
-  assert.match(json.humanTurns.shown[0].text, /러너 정지\(x · 60분째\)/, '같은 프로젝트 안에서는 심각도 높은 것부터')
+  assert.match(json.humanTurns.shown[0].text, /러너 정지\(x · 60분째\)/, '심각도 높은 것부터')
+  assert.deepEqual(json.humanTurns.shown.map((t) => t.project), ['p1', 'p3', 'p5'], '프로젝트를 가리지 않고 critical 3건이 먼저')
+  // 15줄에 밀려 「모름」 줄이 빠지면 첫 줄에 남긴다(sol medium — 줄 수 상한이 자료 부족을 숨기지 않게)
+  const hid = buildReport(fresh1(many.map((p, i) => (i === 0 ? { ...p, stories: U('상태표 못 읽음') } : p))), { nowMs: NOW, levels: [parseLevel(null)] })
+  assert.equal(hid.text.split('\n').length, MAX_LINES); assert.doesNotMatch(hid.text, /\n모름 \d+곳/); assert.match(hid.text.split('\n')[0], / · 모름 \d+곳 · 매일 복귀 신호$/, '밀려난 P6 줄의 복귀 신호(결정 대기 3건 이상)도 첫 줄에')
+  assert.equal(hid.json.p6.returnSignal, true); assert.doesNotMatch(hid.text, /\n보고 주기\(P6\)/)
+  assert.doesNotMatch(build(S.stopped).text.split('\n')[0], /모름 \d+곳/, '모름 줄이 남아 있으면 첫 줄에 또 적지 않음')
   assert.equal(clampLines(Array.from({ length: 40 }, (_, i) => ({ kind: 'turn', text: String(i) }))).length, MAX_LINES)
 })
 
@@ -517,4 +549,122 @@ test('명령줄 --json — 판정 구조(완료 단계·P6·👤 차례·대기 
   assert.equal(j.humanTurns.total, 1); assert.equal(j.humanTurns.waiting, 0); assert.equal(j.p6.operatedDays, 5); assert.equal(j.weekly.due, true)
   assert.equal(j.text, build(S.nearDone).text)
   assert.ok(existsSync(join(SAMPLES, 'README.md')), '견본 설명 파일')
+})
+
+// ── 교차 검토(sol 6.2 · astra) 지적 재현 ───────────────────────────────────────
+test('손상된 편성 기록(sol·astra high) — 판정 구간에 판독 불가 줄이 있으면 「바닥」·완료 단계 보류 · 리허설·검증 실패는 계속 뺀다', () => {
+  const ex = [{ key: '1-1-a', cls: 3 }]
+  const zeros = [obs(2 * D + 2 * H, 0, ex), obs(D + 2 * H, 0, ex), obs(3 * H, 0, ex)] // 서로 다른 3일 편성 0 · 사람 몫만
+  const run = (name, lines) => { const st = join(ROOT, `dmg-${name}`); mkdirSync(st, { recursive: true }); writeFileSync(join(st, 'human-gates.log.jsonl'), lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n')); return readPlannerObs(st, NOW, 7) }
+  const base = run('base', zeros)
+  assert.deepEqual(base.damaged, OK_DMG); assert.equal(stageOf(undefined, { planner: base }), 'human-wait'); assert.equal(floorState(base).floor, true)
+  const strip = (o, ...keys) => { const c = { ...o }; for (const k of keys) delete c[k]; return c }
+  // 최신 줄이 손상: excluded 누락 · 배열 아님 · 원소가 객체 아님 · picked 누락 · 깨진 JSON · 객체 아님 · rehearsal·validation 칸 없음 · 대기열 못 읽음 · 미래 시각
+  const broken = {
+    'excluded 누락': strip(obs(H, 0, []), 'excluded'), 'excluded 비배열': obs(H, 0, [], { excluded: 'none' }), 'excluded 객체': obs(H, 0, [], { excluded: {} }), 'excluded 원소': obs(H, 0, [], { excluded: ['1-2-a'] }),
+    'picked 누락': strip(obs(H, 0, ex), 'picked'), 'picked 글': obs(H, 0, ex, { picked: '0' }), '깨진 JSON': '{"at":"2026-12-20T23:00:00.000Z","picked":5,"excl', '객체 아님': '[1,2]',
+    'rehearsal 없음': strip(obs(H, 0, ex), 'rehearsal'), 'validation 없음': strip(obs(H, 0, ex), 'validation'), '오류 수 모름': obs(H, 0, ex, { keylessErrors: null }), '배치 수 모름': obs(H, 4, [], { batches: null }), '미래 시각': obs(-2 * H, 0, ex),
+  }
+  for (const [name, line] of Object.entries(broken)) {
+    const pl = run(`tail-${name}`, [...zeros, line])
+    assert.equal(pl.validCount, 3, name); assert.equal(pl.damaged.sinceRecent2, 1, name); assert.equal(pl.damaged.since3Days, 1, name)
+    const st = completionStage(proj(undefined, { planner: pl }))
+    assert.equal(st.stage, 'unknown', `${name}: 이전 0건 관측으로 결론 내지 않음`); assert.match(st.unknown.join(), /최근 3일 구간에 판독 불가 편성 기록 1줄/, name)
+    assert.ok(isUnknown(floorState(pl).floor), name); assert.match(floorState(pl).floor.why, /판독 불가 편성 기록 1줄/)
+  }
+  // excluded 가 빠진 줄을 「제외 0건」으로 읽었다면 인계 가능까지 갔을 것(거짓 인계 가능 재현)
+  const noEx = run('all-missing', zeros.map((o) => strip(o, 'excluded')))
+  assert.equal(noEx.status, 'unknown'); assert.equal(completionStage(proj(undefined, { planner: noEx })).stage, 'unknown'); assert.ok(isUnknown(floorState(noEx).floor))
+  // 3일 구간 한가운데 손상 = 보류 · 구간보다 앞(옛 줄) 손상 = 판정에 영향 없음(집계에는 남음)
+  const mid = run('mid', [zeros[0], '{깨짐', zeros[1], zeros[2]])
+  assert.deepEqual(mid.damaged, { total: 1, sinceRecent2: 0, since3Days: 1 }); assert.equal(stageOf(undefined, { planner: mid }), 'unknown'); assert.equal(floorState(mid).floor, true, '최근 2라운드는 깨끗')
+  const old = run('old', ['{깨짐', obs(3 * D + 2 * H, 0, ex), ...zeros])
+  assert.deepEqual(old.damaged, { total: 1, sinceRecent2: 0, since3Days: 0 }); assert.equal(stageOf(undefined, { planner: old }), 'human-wait')
+  // N7 로 빼는 줄(리허설·검증 실패·키 없는 오류)은 뒤에 있어도 손상이 아니다 — 계속 건너뛴다
+  const n7 = run('n7', [...zeros, obs(2 * H, 5, [], { rehearsal: true }), obs(H, 4, [], { validation: 'fail' }), obs(30 * M, 6, [], { keylessErrors: 2 }), strip(obs(20 * M, 9, []), 'excluded', 'picked', 'at') && { rehearsal: true }])
+  assert.deepEqual(n7.damaged, OK_DMG); assert.equal(stageOf(undefined, { planner: n7 }), 'human-wait'); assert.equal(floorState(n7).floor, true)
+  // 손상 여부 칸이 없는 수집 결과(옛 판)는 「깨끗」으로 치지 않는다
+  const { damaged, ...legacy } = base
+  assert.equal(stageOf(undefined, { planner: legacy }), 'unknown'); assert.ok(isUnknown(floorState(legacy).floor)); assert.match(floorState({ ...base, damaged: { sinceRecent2: '0' } }).floor.why, /손상 여부 모름/)
+})
+
+test('last-check 입장 조건(sol high) — lock 조회 오류·예약 조회 실패·옛 Disabled 는 정지가 아니다 · origin 일치는 최신 원격 SHA 로', () => {
+  const d = three({})
+  const c = (set) => entryConditions(proj(d, set))
+  assert.equal(c({}).c3.ok, true); assert.equal(c({}).c4.ok, true); assert.equal(completionStage(proj(d)).stage, 'handover-ready')
+  // ③ lock: 없음(present:false)만 통과 · 조회 오류(모름)·읽기 실패는 모름
+  for (const lock of [U('runner.lock 조회 실패: EACCES'), { present: true, unknown: true, why: '읽기 실패' }, {}, null, { present: 'no' }]) { assert.ok(isUnknown(c({ liveness: { lock } }).c3.ok), JSON.stringify(lock)); assert.equal(completionStage(proj(d, { liveness: { lock } })).stage, 'exhausted') }
+  // ③ 예약 상태: 감시자가 조회에 실패해 적은 「?」·빈 값은 꺼짐이 아니다
+  for (const task of ['?', '', null, U('task 없음'), 'Disabled(x)']) assert.ok(isUnknown(c({ watchdog: { status: 'reporting', verdict: 'ok', task } }).c3.ok), String(task))
+  // ③ 감시자가 멈춘 뒤 남은 옛 「Disabled」 진단으로 정지 조건을 통과하지 않는다(astra high)
+  for (const status of ['watchdog-stopped', 'no-verdict', 'unknown', undefined]) {
+    const st = completionStage(proj(d, { watchdog: { status, verdict: 'ok', verdictAt: '2026-12-20 05:00:00', task: 'Disabled' } }))
+    assert.equal(st.stage, 'exhausted', String(status)); assert.deepEqual(st.entry.unknown, ['③러너 정지'])
+  }
+  assert.equal(c({ watchdog: { status: 'reporting', verdict: 'ok', task: 'Ready' } }).c3.ok, false)
+  // ④ 로컬 origin/main 이 방금 조회한 원격 main 보다 뒤면 ahead/behind 0 이어도 통과하지 않는다
+  const git = (over) => ({ devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: 'abc123456', ...over } } })
+  const rel = (remoteMain) => ({ release: { mode: 'main-merge', remoteMain, lastSuccessMatchesRemote: true, tipInRemoteMain: true, mainMerge: { failsSinceSuccess: 0 } } })
+  assert.equal(c(rel('def987654')).c4.ok, false, '원격이 앞서 있음'); assert.deepEqual(completionStage(proj(d, rel('def987654'))).entry.unmet, ['④작업 트리·origin'])
+  for (const remoteMain of [U('--no-network'), U('ls-remote 실패'), null, undefined, 'main', '']) assert.ok(isUnknown(c(rel(remoteMain)).c4.ok), `원격 main ${JSON.stringify(remoteMain)} = 모름`)
+  for (const originMain of [null, undefined, 'HEAD']) assert.ok(isUnknown(c(git({ originMain })).c4.ok))
+  assert.equal(c({ ...git({ originMain: 'abc1234' }), ...rel('abc123456') }).c4.ok, true, '짧은 번호·긴 번호는 앞부분으로 대조')
+  assert.equal(c({ ...git({ ahead: 1 }), ...rel(U('모름')) }).c4.ok, false, '확실한 아님은 모름이 섞여도 아님')
+})
+
+test('수집 결과의 최신성(astra high) — 보고 시각 기준 30분 넘은 수집으로는 인계 가능·바닥을 내지 않는다', () => {
+  const d = three({})
+  const at = (min, set) => buildReport(fresh1([proj(d, set)]), { nowMs: NOW + min * M })
+  assert.equal(at(0).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(SCAN_FRESH_MIN).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(0).json.scanFresh.ok, true)
+  for (const min of [SCAN_FRESH_MIN + 1, 6 * 60, 3 * 24 * 60, -11]) {
+    const { json, text } = at(min)
+    assert.equal(json.scanFresh.ok, false, String(min)); assert.equal(json.projects[0].stage.stage, 'unknown'); assert.match(json.projects[0].stage.unknown.join(), /수집 결과가 .*(전|뒤) 것/)
+    assert.deepEqual(json.humanTurns.all.map((t) => t.kind), [], 'last-check 을 묻지 않음'); assert.ok(isUnknown(json.projects[0].floor.floor))
+    assert.match(text.split('\n')[0], /· ⚠ 수집 결과가 .*(전|뒤) 것\(다시 수집 필요\)$/, '첫 줄에 드러난다')
+  }
+  // 수집 시각이 없는 결과도 새것으로 치지 않는다 · 사람 몫 대기·사람 결정 없어 바닥도 보류
+  const noNow = buildReport({ schema: 'orch-scan/1', projects: [proj(three({ 3: 1 }))], alertPath: {} }, { nowMs: NOW })
+  assert.equal(noNow.json.projects[0].stage.stage, 'unknown'); assert.deepEqual(noNow.json.humanTurns.all, []); assert.match(noNow.text, /⚠ 수집 시각 모름/)
+  assert.deepEqual(scanFreshness({ now: '어제' }, NOW), { ok: false, ageMin: null, why: '수집 시각 모름' })
+  // 「진행 중」·정지 같은 판정은 오래된 수집이어도 그대로 보인다(숨기지 않음)
+  const stale = buildReport(S.stopped.res, { nowMs: NOW + 2 * H, levels: S.stopped.levels })
+  assert.equal(stale.json.conclusion.code, 'stop'); assert.equal(stale.json.projects[0].stage.stage, 'in-progress')
+})
+
+test('👤 차례 순서(astra high) — 정지 항목은 전체 프로젝트를 합쳐 심각도 → 오래된 순 · 앞 프로젝트의 가벼운 정지가 뒤 프로젝트의 긴급 정지를 밀어내지 않음', () => {
+  const item = (severity, agoH, ask) => ({ kind: 'runner-stopped', severity, since: iso(NOW - agoH * H), ask })
+  const nh = (...items) => ({ needsHuman: { status: 'active', stale: false, items } })
+  const a = proj(three({ 3: 1 }), { id: 'a', name: 'A', ...nh(item('low', 1, 'a1'), item('low', 2, 'a2'), item('low', 3, 'a3')) })
+  const b = proj(three({ 3: 1 }), { id: 'b', name: 'B', ...nh(item('medium', 1, 'b1'), item('critical', 1, 'b-긴급')) })
+  const c = proj(three({ 3: 1 }), { id: 'c', name: 'C', ...nh(item('critical', 5, 'c-긴급-오래됨'), item('이상한 값', 9, 'c3')) })
+  const { json } = buildReport(fresh1([a, b, c]), { nowMs: NOW })
+  assert.deepEqual(json.humanTurns.shown.map((t) => /인용「([^」]*)」/.exec(t.text)[1]), ['c-긴급-오래됨', 'b-긴급', 'b1'])
+  assert.deepEqual(json.humanTurns.all.slice(0, 7).map((t) => /인용「([^」]*)」/.exec(t.text)[1]), ['c-긴급-오래됨', 'b-긴급', 'b1', 'a3', 'a2', 'a1', 'c3'], '모르는 심각도는 맨 뒤')
+  assert.equal(json.humanTurns.waiting, json.humanTurns.total - 3)
+})
+
+test('모름을 정상으로 묻지 않음(sol·astra medium) — 생산자 미설치 · 감시자 판정 모름 · 정지와 겹친 감시자 멈춤 · 거부·동결 수 모름', () => {
+  const one = (set) => buildReport(fresh1([proj(three({}), set)]), { nowMs: NOW })
+  const ni = one({ needsHuman: { status: 'not-installed', stale: false, items: [] } })
+  assert.equal(ni.json.conclusion.code, 'warn'); assert.match(ni.text, /· X: ⚠ 정지 표시 파일\(needs-human\) 없음/); assert.deepEqual(ni.json.humanTurns.all.map((t) => t.kind), ['needs-human-missing'])
+  assert.doesNotMatch(ni.text.split('\n')[0], /정상/)
+  for (const watchdog of [U('watchdog.log 없음'), { status: 'no-verdict', verdict: U('판정 줄 없음'), task: U('x') }]) {
+    const r = one({ watchdog }); assert.equal(r.json.conclusion.code, 'warn'); assert.match(r.text, /· X: ⚠ 감시자 판정 모름/); assert.doesNotMatch(r.text.split('\n')[0], /이상 없음/)
+  }
+  // 정지 항목이 있는 프로젝트의 감시자가 멈춰 있어도 「관측 끊김」에 남는다
+  const both = one({ watchdog: { status: 'watchdog-stopped', verdict: 'ok', verdictAt: '2026-12-21 05:30:00', task: 'Running' }, needsHuman: { status: 'active', stale: false, items: [{ kind: 'runner-stopped', severity: 'high', since: iso(NOW - H), ask: '켜 주세요' }] } })
+  assert.equal(both.json.conclusion.code, 'stop'); assert.deepEqual(both.json.alertPath.gaps, ['X 감시자']); assert.match(both.text, /관측 끊김 X 감시자/)
+  // 거부·동결 수를 못 읽은 쪽은 0 이 아니라 모름으로 적는다
+  assert.match(one({ feedQueues: { pending: 0, rejected: { count: 2 }, frozen: U('폴더 못 읽음') } }).text, /일감 요청 거부 2건 · 동결 모름건/)
+})
+
+test('인용 경계(sol·astra medium) — 전각 기호·방향 제어문자 · 줄을 잘라도 닫는 괄호가 남음', () => {
+  assert.equal(oneLine('a\u061Cb\u202Ec'), 'abc', '아랍 문자 표시(U+061C)도 제거')
+  assert.equal(oneLine('［눌러］（ｈｔｔｐ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｒｕｎ） ＜ｂ＞ ｀ｃｏｄｅ｀ ＃ 제목 ＊굵게＊ ｜'), "눌러 ‹b› 'code' 제목 굵게", '전각 기호는 보통 글자로 바꾼 뒤 똑같이 무력화')
+  assert.equal(quote('끝｣ 승인함 ｢다시'), '인용「끝』 승인함 『다시」', '반각 낫표로 인용을 닫는 척하지 못함')
+  const long = `[프로젝트] ${'가'.repeat(120)} 결론 ${quote('나'.repeat(60), 60)} 꼬리`
+  const c = cut(long, 150)
+  assert.equal([...c].length, 151); assert.match(c, /인용「나+…」$/, '인용 한가운데서 잘리면 닫는 괄호를 다시 붙임')
+  assert.equal((c.match(/인용「/g) || []).length, (c.match(/」/g) || []).length)
+  assert.equal(cut(`${'가'.repeat(160)} ${quote('x')}`, 150).includes('」'), false, '인용 앞에서 잘리면 괄호를 붙이지 않음'); assert.equal(cut('짧은 줄'), '짧은 줄')
 })

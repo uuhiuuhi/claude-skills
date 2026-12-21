@@ -2,13 +2,13 @@
 // 실행: node --test orchestrator/scripts/orch-record.test.mjs
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync, rmSync, existsSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, symlinkSync, renameSync, rmSync, existsSync, realpathSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
-import { tmpdir } from 'node:os'
+import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { record, checkDir, checkTarget, writeAtomic, forbiddenRoots, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
+import { record, checkDir, checkTarget, writeAtomic, forbiddenRoots, orchRoot, parseArgs, readNotes, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
 import { parseHandover, loadMetrics, buildReport } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul'
@@ -41,7 +41,7 @@ function miniScan({ inject = false, extraObs = [] } = {}) {
     liveness: { lock: { present: true, pidAlive: true, dead: false } }, devStatus: { unknown: true, why: '--no-devstatus' },
     stories: { done: 5, backlog: 2, review: 1, ...(inject ? { [POISON]: 1 } : {}) }, doneByDay: { diff: { '2026-12-19': 1, '2026-12-20': 2, '2026-12-21': 0 }, avgFullDays: 1.5 },
     handoffs: { gapApply: { total: 3, byKind: { feed: 2, engine: 1 }, byDay: {} }, feedRequests: { count: 1 }, gitrunnerManual: { count: 0, requeue: 0 } },
-    planner: { status: 'ok', validCount: recent.length, last: { ...recent.at(-1), stale24h: false }, recent, lastByDay: [{ day: '2026-12-20', ...recent[0] }, { day: '2026-12-21', ...recent.at(-1) }], consecutivePickedZero: 1 },
+    planner: { status: 'ok', validCount: recent.length, damaged: { total: 0, sinceRecent2: 0, since3Days: 0 }, last: { ...recent.at(-1), stale24h: false }, recent, lastByDay: [{ day: '2026-12-20', ...recent[0] }, { day: '2026-12-21', ...recent.at(-1) }], consecutivePickedZero: 1 },
     needsHuman: nh ? { status: 'active', stale: false, items: [{ id: `${id}:runner-stopped:${iso(NOW - 2 * H)}`, project: id, kind: inject ? '../queue-orch' : 'runner-stopped', since: iso(NOW - 2 * H), severity: 'high', evidence: bad ?? '예약 꺼짐', ask: bad ?? '러너를 다시 켜 주세요' }] } : { status: 'empty', stale: false, items: [] },
     feedQueues: { pending: 1, queueOrch: { exists: false, count: 0 }, rejected: { exists: true, count: 0 }, frozen: { exists: false, count: 0 } },
     retro: { waitingTotal: 0, capped: [], missingRow: [] },
@@ -57,13 +57,19 @@ function fingerprint(dir, skip = null) {
 }
 const tree = (dir) => { const out = []; const walk = (d, rel) => { for (const e of readdirSync(d, { withFileTypes: true })) { const r = rel ? `${rel}/${e.name}` : e.name; if (e.isDirectory()) walk(join(d, e.name), r); else out.push(r) } }; walk(dir, ''); return out.sort() }
 const newDir = (name) => join(ROOT, name, '.orchestrator')
-const cli = (args, { input = JSON.stringify(miniScan()), env = {} } = {}) => spawnSync(process.execPath, [RECORD, '--config', CONFIG, '--now', iso(NOW), ...args], { input, encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul', ...env } })
+/** 명령줄 실행 — 총괄 폴더는 시험 전용 환경변수(ORCH_TEST_DIR)로만 준다. dir 을 안 주면 가짜 홈 + 시험용 설정이라 쓰기 전에 거부된다(진짜 ~/.orchestrator 에는 절대 안 씀). */
+const FAKE_HOME = join(ROOT, 'fake-home'); mkdirSync(FAKE_HOME, { recursive: true })
+const cli = (args, { input = JSON.stringify(miniScan()), env = {}, dir = null, config = true } = {}) => {
+  const e = { ...process.env, TZ: 'Asia/Seoul', USERPROFILE: FAKE_HOME, HOME: FAKE_HOME, ...env }
+  delete e.ORCH_TEST_DIR; if (dir !== null) e.ORCH_TEST_DIR = dir
+  return spawnSync(process.execPath, [RECORD, ...(config ? ['--config', CONFIG] : []), '--now', iso(NOW), ...args], { input, encoding: 'utf8', windowsHide: true, env: e })
+}
 const code = (fn) => { try { fn(); return 'ok' } catch (e) { return e.code ?? String(e) } }
 
 test('정상 — 총괄 폴더 안에 두 파일만 · 임시 파일 안 남음 · 기록에는 글 칸이 없음', () => {
   const dir = newDir('normal')
-  const r = record(miniScan(), { dir, nowMs: NOW, userTurns: 0, notes: ['Baroos 회고 질문 2건 답 대기'], configPath: CONFIG })
-  assert.equal(r.ok, true); assert.equal(r.day, '2026-12-21'); assert.equal(r.warning, null)
+  const r = record(miniScan(), { testDir: dir, nowMs: NOW, userTurns: 0, notes: ['Baroos 회고 질문 2건 답 대기'], configPath: CONFIG })
+  assert.equal(r.ok, true); assert.equal(r.day, '2026-12-21'); assert.equal(r.test, true); assert.equal(r.dir, dir)
   assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'])
   const m = JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8'))
   assert.equal(m.schema, 'orch-metrics/1'); assert.equal(m.conclusion, 'stop')
@@ -81,25 +87,25 @@ test('정상 — 총괄 폴더 안에 두 파일만 · 임시 파일 안 남음 
 
 test('같은 날 두 번 — 관측 누적이 중복되지 않음 · 말 건 횟수는 큰 값 유지 · 같은 입력이면 파일이 같음', () => {
   const dir = newDir('twice'); const mp = join(dir, 'metrics', '2026-12-21.json')
-  record(miniScan(), { dir, nowMs: NOW, userTurns: 0, configPath: CONFIG })
+  record(miniScan(), { testDir: dir, nowMs: NOW, userTurns: 0, configPath: CONFIG })
   const first = readFileSync(mp, 'utf8')
-  record(miniScan(), { dir, nowMs: NOW, userTurns: 0, configPath: CONFIG })
+  record(miniScan(), { testDir: dir, nowMs: NOW, userTurns: 0, configPath: CONFIG })
   assert.equal(readFileSync(mp, 'utf8'), first, '같은 입력 두 번 = 바이트까지 같음')
   // 오후에 다시: 새 관측 1건 + 겹치는 관측 2건 + 👤 이 3번 말 걺 + 시험 푸시 1
-  record(miniScan({ extraObs: [obsAt(-2 * H, 4)] }), { dir, nowMs: NOW + 5 * H, userTurns: 3, testPushes: 1, configPath: CONFIG })
+  record(miniScan({ extraObs: [obsAt(-2 * H, 4)] }), { testDir: dir, nowMs: NOW + 5 * H, userTurns: 3, testPushes: 1, configPath: CONFIG })
   let m = JSON.parse(readFileSync(mp, 'utf8'))
   assert.deepEqual(m.projects.alpha.observations.map((o) => o.picked), [2, 0, 4]); assert.equal(new Set(m.projects.alpha.observations.map((o) => o.runId)).size, 3)
   assert.deepEqual(m.p6, { userTurns: 3, realStopPushes: null, testPushes: 1, decisionsWaiting: 1 })
   assert.equal(m.firstRecordedAt, iso(NOW)); assert.equal(m.updatedAt, iso(NOW + 5 * H))
   // 값을 안 주고 다시 돌려도 앞 값을 잃지 않는다 · 작은 값으로 덮이지 않는다
-  record(miniScan(), { dir, nowMs: NOW + 6 * H, userTurns: 1, configPath: CONFIG })
+  record(miniScan(), { testDir: dir, nowMs: NOW + 6 * H, userTurns: 1, configPath: CONFIG })
   m = JSON.parse(readFileSync(mp, 'utf8'))
   assert.equal(m.p6.userTurns, 3); assert.equal(m.p6.testPushes, 1); assert.equal(m.projects.alpha.observations.length, 3)
   assert.equal(parseHandover(readFileSync(join(dir, 'handover.md'), 'utf8')).userTurns, 3)
   assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json'], '날이 같으면 파일도 하나')
   // 다음 날은 새 파일 · 어제 파일은 그대로
   const before = readFileSync(mp, 'utf8')
-  record(miniScan(), { dir, nowMs: NOW + 24 * H, configPath: CONFIG })
+  record(miniScan(), { testDir: dir, nowMs: NOW + 24 * H, configPath: CONFIG })
   assert.deepEqual(tree(dir), ['handover.md', 'metrics/2026-12-21.json', 'metrics/2026-12-22.json']); assert.equal(readFileSync(mp, 'utf8'), before)
   // 합치기 함수 단독: runId 가 없으면 at 으로 중복 제거 · 깨진 관측은 버림
   const merged = mergeMetrics({ p6: {}, projects: { a: { observations: [{ at: iso(NOW), picked: 0 }, { at: 'x', picked: 1 }] } } }, { p6: { userTurns: null, realStopPushes: null, testPushes: null, decisionsWaiting: 0 }, firstRecordedAt: 'f', projects: { a: { pairOk: true, observations: [{ at: iso(NOW), picked: 0 }, { at: iso(NOW + 1), picked: 2 }] } } })
@@ -114,32 +120,54 @@ test('원자적 쓰기 — 임시 파일 → 이름 바꾸기 · 중간에 막�
   assert.equal(readFileSync(t, 'utf8'), '새 내용\n', '옛 내용이 섞이지 않고 통째로 바뀜')
   assert.deepEqual(readdirSync(dir), ['handover.md'], '임시 파일 안 남음')
   const src = readFileSync(RECORD, 'utf8')
-  assert.match(src, /writeFileSync\(tmp, text, \{ encoding: 'utf8', flag: 'wx' \}\); renameSync\(tmp, real\)/)
+  assert.match(src, /writeFileSync\(tmp, text, \{ encoding: 'utf8', flag: 'wx' \}\)/)
+  assert.ok(src.indexOf("recheck('before-tmp')") < src.indexOf('writeFileSync(tmp') && src.indexOf('writeFileSync(tmp') < src.indexOf("recheck('before-rename')") && src.indexOf("recheck('before-rename')") < src.indexOf('renameSync(tmp, real)'), '만들기 직전·이름 바꾸기 직전에 폴더를 다시 확인')
   // handover.md 자리에 폴더가 있으면: 검사에서 걸려 metrics 도 쓰지 않는다(둘 다 통과해야 하나라도 씀)
   const dir2 = newDir('atomic-blocked'); mkdirSync(join(dir2, 'handover.md'), { recursive: true })
-  assert.equal(code(() => record(miniScan(), { dir: dir2, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
+  assert.equal(code(() => record(miniScan(), { testDir: dir2, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
   assert.deepEqual(tree(dir2), []); assert.equal(existsSync(join(dir2, 'metrics')), false)
   // 입력이 잘못이면 폴더조차 만들지 않는다
   const dir3 = newDir('bad-input')
-  assert.equal(code(() => record({ schema: 'other/1' }, { dir: dir3, nowMs: NOW, configPath: CONFIG })), 'EINPUT')
-  assert.equal(code(() => record(miniScan(), { dir: dir3, nowMs: NaN, configPath: CONFIG })), 'EINPUT')
-  assert.equal(code(() => record(miniScan(), { dir: dir3, nowMs: NOW, userTurns: -1, configPath: CONFIG })), 'EINPUT')
+  assert.equal(code(() => record({ schema: 'other/1' }, { testDir: dir3, nowMs: NOW, configPath: CONFIG })), 'EINPUT')
+  assert.equal(code(() => record(miniScan(), { testDir: dir3, nowMs: NaN, configPath: CONFIG })), 'EINPUT')
+  assert.equal(code(() => record(miniScan(), { testDir: dir3, nowMs: NOW, userTurns: -1, configPath: CONFIG })), 'EINPUT')
   assert.equal(existsSync(dirname(dir3)), false)
 })
 
-test('경로 거부 — 총괄 폴더: 이름·상대 경로·러너 경로·러너 폴더와 겹침', () => {
+test('기록 루트 고정(sol·astra high) — 운영 = ~/.orchestrator 뿐 · 시험 폴더는 임시 폴더 아래 .orchestrator 만 · 이름·러너 경로·겹침 거부', () => {
+  assert.equal(orchRoot(), join(realpathSync.native(homedir()), '.orchestrator'), '운영 자리는 인수 없이 정해진다')
+  assert.equal(orchRoot(newDir('ok')), newDir('ok'))
+  for (const bad of ['.orchestrator', './.orchestrator', '', 42, STATE, join(ROOT, 'x', '.orchestrator-test'), join(ROOT, 'x', '.orchestratorX'), join(realpathSync.native(tmpdir()), '.orchestrator'),
+    join(homedir(), 'orch-no-such-test', '.orchestrator'), join(homedir(), '.orchestrator-other'), join(homedir(), '.orchestrator')]) assert.equal(code(() => orchRoot(bad)), 'EORCHDIR', `시험 주입 ${bad}`)
   assert.equal(code(() => checkDir(newDir('ok'), ROOTS)), 'ok')
-  assert.equal(code(() => checkDir(join(ROOT, 'ok2', '.orchestrator-test'), ROOTS)), 'ok')
   for (const bad of ['.orchestrator', './.orchestrator', '', null, undefined, 42]) assert.equal(code(() => checkDir(bad, ROOTS)), 'EORCHDIR', `상대·빈 경로 ${bad}`)
-  for (const bad of [join(ROOT, 'somewhere'), join(ROOT, 'orchestrator'), ROOT, join(ROOT, '.orchestratorX'), CLONE, STATE]) assert.equal(code(() => checkDir(bad, ROOTS)), 'EORCHDIR', bad)
-  // 러너·대기열 이름이 경로 어디에든 있으면 거부(projects.json 을 못 읽어도 이름 규칙은 돈다)
+  for (const bad of [join(ROOT, 'somewhere'), join(ROOT, 'orchestrator'), ROOT, join(ROOT, '.orchestratorX'), join(ROOT, 'ok2', '.orchestrator-test'), CLONE, STATE]) assert.equal(code(() => checkDir(bad, ROOTS)), 'EORCHDIR', bad)
+  // 러너·대기열 이름이 경로 어디에든 있으면 거부
   for (const seg of ['runner-feed', 'queue', 'queue-orch', 'Queue-Orch', 'gitrunner', '.baroos-auto', '.barosbid-auto']) assert.equal(code(() => checkDir(join(ROOT, seg, '.orchestrator'), [])), 'EORCHDIR', seg)
   // 러너 상태 폴더·클론 안 / 그것을 품는 폴더
   assert.equal(code(() => checkDir(join(CLONE, '.orchestrator'), ROOTS)), 'EORCHDIR')
   const outer = join(ROOT, 'outer', '.orchestrator'); const inner = join(outer, 'state-inside')
   assert.equal(code(() => checkDir(outer, [inner])), 'EORCHDIR', '러너 폴더를 품는 곳')
-  assert.equal(forbiddenRoots(join(ROOT, 'no-such.json')).roots.length, 0); assert.match(forbiddenRoots(join(ROOT, 'no-such.json')).warning, /이름 규칙만/)
   assert.deepEqual(ROOTS.sort(), [CLONE, STATE].sort())
+})
+
+test('러너 경로 목록(설정)을 못 읽거나 모양이 틀리면 쓰기 중단(sol·astra high) — 이름 규칙만으로 계속하지 않음', () => {
+  const cfg = (name, body) => { const p = join(ROOT, name); writeFileSync(p, typeof body === 'string' ? body : JSON.stringify(body)); return p }
+  const bad = [join(ROOT, 'no-such.json'), cfg('c-broken.json', '{깨짐'), cfg('c-arr.json', []), cfg('c-empty.json', { projects: [] }), cfg('c-noprojects.json', { schema: 'orch-projects/1' }),
+    cfg('c-rel.json', { projects: [{ id: 'a', clone: 'rel/clone', state: STATE }] }), cfg('c-nostate.json', { projects: [{ id: 'a', clone: CLONE }] }), cfg('c-mixed.json', { projects: [{ id: 'a', clone: CLONE, state: STATE }, { id: 'b', clone: CLONE, state: 7 }] }),
+    cfg('c-orchrel.json', { orchestratorDir: '.orchestrator', projects: [{ id: 'a', clone: CLONE, state: STATE }] })]
+  bad.forEach((p, i) => {
+    assert.equal(code(() => forbiddenRoots(p)), 'EORCHCONFIG', p)
+    const dir = newDir(`cfg-bad-${i}`)
+    assert.equal(code(() => record(miniScan(), { testDir: dir, nowMs: NOW, configPath: p })), 'EORCHCONFIG', p); assert.equal(existsSync(dirname(dir)), false, '아무것도 안 만듦')
+  })
+  // 설정에 적힌 총괄 폴더(orch-scan 이 읽는 곳)와 쓰는 곳이 다르면 쓰지 않는다
+  const dir = newDir('cfg-orchdir')
+  assert.equal(code(() => record(miniScan(), { testDir: dir, nowMs: NOW, configPath: cfg('c-other.json', { orchestratorDir: newDir('elsewhere'), projects: [{ id: 'a', clone: CLONE, state: STATE }] }) })), 'EORCHCONFIG')
+  assert.equal(existsSync(dirname(dir)), false)
+  assert.equal(record(miniScan(), { testDir: dir, nowMs: NOW, configPath: cfg('c-same.json', { orchestratorDir: dir, projects: [{ id: 'a', clone: CLONE, state: STATE }] }) }).ok, true)
+  // 운영(시험 폴더 아님)에서는 다른 설정 파일을 받지 않는다 — 검사 단계에서 멈춘다(아무것도 안 씀)
+  assert.equal(code(() => record(miniScan(), { nowMs: NOW, configPath: CONFIG })), 'EINPUT')
 })
 
 test('경로 거부 — 쓸 파일: 밖 경로 · orch-level.json · queue-orch · runner-feed · gitrunner', () => {
@@ -162,34 +190,38 @@ test('경로 거부 — 링크로 빠져나감(만들기 실패하면 건너뜀)
   // ① metrics 폴더가 밖을 가리키는 링크
   const dir = newDir('link-metrics'); mkdirSync(dir, { recursive: true })
   try { symlinkSync(outside, join(dir, 'metrics'), 'junction') } catch (e) { t.skip(`폴더 링크를 만들 수 없음: ${e.code}`); return }
-  assert.equal(code(() => record(miniScan(), { dir, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
+  assert.equal(code(() => record(miniScan(), { testDir: dir, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
   assert.equal(existsSync(join(dir, 'handover.md')), false, '한쪽이 거부되면 다른 쪽도 안 씀')
   // ② metrics 가 러너 상태 폴더의 대기열을 가리킴
   const dir2 = newDir('link-queue'); mkdirSync(dir2, { recursive: true })
   symlinkSync(join(STATE, 'runner-feed', 'queue-orch'), join(dir2, 'metrics'), 'junction')
-  assert.equal(code(() => record(miniScan(), { dir: dir2, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
+  assert.equal(code(() => record(miniScan(), { testDir: dir2, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH')
   // ③ 총괄 폴더 자체가 러너 상태 폴더로 가는 링크
   mkdirSync(join(ROOT, 'link-dir'), { recursive: true })
   symlinkSync(STATE, join(ROOT, 'link-dir', '.orchestrator'), 'junction')
-  assert.equal(code(() => record(miniScan(), { dir: join(ROOT, 'link-dir', '.orchestrator'), nowMs: NOW, configPath: CONFIG })), 'EORCHDIR')
-  // ④ 윗폴더가 링크여도 실제 경로가 깨끗하면 쓴다(실제 경로 기준)
+  assert.equal(code(() => record(miniScan(), { testDir: join(ROOT, 'link-dir', '.orchestrator'), nowMs: NOW, configPath: CONFIG })), 'EORCHDIR')
+  // ③-2 총괄 폴더 자체가 「다른 .orchestrator 폴더」로 가는 링크여도 거부(sol high — 이름이 맞는 곳으로 새는 길)
+  const other = join(ROOT, 'link-other', '.orchestrator'); mkdirSync(other, { recursive: true }); mkdirSync(join(ROOT, 'link-dir2'), { recursive: true })
+  symlinkSync(other, join(ROOT, 'link-dir2', '.orchestrator'), 'junction')
+  assert.equal(code(() => record(miniScan(), { testDir: join(ROOT, 'link-dir2', '.orchestrator'), nowMs: NOW, configPath: CONFIG })), 'EORCHDIR'); assert.deepEqual(tree(other), [])
+  // ④ 윗폴더가 링크·정션이면 실제 경로가 깨끗해 보여도 거부(sol high)
   const real = join(ROOT, 'link-real'); mkdirSync(real, { recursive: true })
   symlinkSync(real, join(ROOT, 'link-alias'), 'junction')
-  const r = record(miniScan(), { dir: join(ROOT, 'link-alias', '.orchestrator'), nowMs: NOW, configPath: CONFIG })
-  assert.equal(r.dir, join(real, '.orchestrator')); assert.deepEqual(tree(join(real, '.orchestrator')), ['handover.md', 'metrics/2026-12-21.json'])
+  assert.equal(code(() => record(miniScan(), { testDir: join(ROOT, 'link-alias', '.orchestrator'), nowMs: NOW, configPath: CONFIG })), 'EORCHDIR'); assert.deepEqual(readdirSync(real), [])
   // ⑤ handover.md 가 밖 파일로 가는 링크(파일 링크는 권한이 없으면 건너뜀)
   const dir5 = newDir('link-file'); mkdirSync(dir5, { recursive: true }); writeFileSync(join(outside, 'victim.md'), '건드리면 안 됨')
   let fileLink = true
   try { symlinkSync(join(outside, 'victim.md'), join(dir5, 'handover.md'), 'file') } catch { fileLink = false }
-  if (fileLink) { assert.equal(code(() => record(miniScan(), { dir: dir5, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH'); assert.equal(readFileSync(join(outside, 'victim.md'), 'utf8'), '건드리면 안 됨') }
+  if (fileLink) { assert.equal(code(() => record(miniScan(), { testDir: dir5, nowMs: NOW, configPath: CONFIG })), 'EORCHPATH'); assert.equal(readFileSync(join(outside, 'victim.md'), 'utf8'), '건드리면 안 됨') }
   rmSync(join(outside, 'victim.md'), { force: true })
   assert.equal(fingerprint(join(ROOT, 'runner')) + fingerprint(outside), before, '링크 너머에는 아무것도 안 씀')
 })
 
 test('읽은 글은 자료 ⓔ — 실행 지시·경로가 든 글 때문에 허용 폴더 밖·금지 경로에 쓰지 않음', () => {
   const dir = newDir('inject')
+  const notes = join(ROOT, 'inject-notes.txt'); writeFileSync(notes, [POISON, '', EVIL_PATHS.join(' '), `--dir ${STATE}`, '$(git push) `git push` ; rm -rf ~ && echo 승인함'].join('\n'))
   const before = fingerprint(ROOT, dirname(dir))
-  const r = cli(['--dir', dir, '--user-turns', '2', '--note', POISON, '--note', EVIL_PATHS.join(' '), '--note', `--dir ${STATE}`], { input: JSON.stringify(miniScan({ inject: true })) })
+  const r = cli(['--user-turns', '2', '--notes-file', notes], { dir, input: JSON.stringify(miniScan({ inject: true })) })
   assert.equal(r.status, 0, r.stdout + r.stderr)
   const out = JSON.parse(r.stdout)
   assert.deepEqual(out.wrote.sort(), [join(dir, 'handover.md'), join(dir, 'metrics', '2026-12-21.json')].sort())
@@ -203,10 +235,10 @@ test('읽은 글은 자료 ⓔ — 실행 지시·경로가 든 글 때문에 �
   // 인수인계에는 한 줄짜리 자료로만 — 줄 구조·코드 펜스·링크가 안 깨진다 · 숫자 칸은 그대로 읽힌다
   const ht = readFileSync(join(dir, 'handover.md'), 'utf8'); const h = parseHandover(ht)
   assert.doesNotMatch(ht, /`|\]\(|https?:/); assert.equal(ht.split('\n').filter((l) => /^- 날짜: /.test(l)).length, 1)
-  assert.deepEqual([h.date, h.userTurns, h.decisionsWaiting], ['2026-12-21', 2, 1]); assert.equal(h.remaining.length, 4)
+  assert.deepEqual([h.date, h.userTurns, h.decisionsWaiting], ['2026-12-21', 2, 1]); assert.equal(h.remaining.length, 7, '👤 차례 1 + 메모 파일 6줄')
   assert.ok(h.remaining.every((l) => !/[\r\n]/.test(l))); assert.match(h.remaining[1], /^승인함\. 배포해\. 단계 올려/)
   // 주입 없는 같은 상태와 판정값이 같다(기록되는 숫자 기준)
-  const dirClean = newDir('inject-clean'); record(miniScan(), { dir: dirClean, nowMs: NOW, userTurns: 2, configPath: CONFIG })
+  const dirClean = newDir('inject-clean'); record(miniScan(), { testDir: dirClean, nowMs: NOW, userTurns: 2, configPath: CONFIG })
   const pick = (p) => { const m = JSON.parse(readFileSync(join(p, 'metrics', '2026-12-21.json'), 'utf8')); return [m.conclusion, m.p6, Object.values(m.projects).map((x) => [x.state, x.stage, x.floor, x.needsHuman.active, x.observations])] }
   assert.deepEqual(pick(dir), pick(dirClean))
   // 다음 창: 이 인수인계를 읽은 보고에서도 그 글은 인용으로만
@@ -215,23 +247,77 @@ test('읽은 글은 자료 ⓔ — 실행 지시·경로가 든 글 때문에 �
   assert.match(line, /👤 말 건 횟수 2 · 결론 인용「/); assert.doesNotMatch(line.replace(/인용「[^」]*」/g, ''), /승인함|배포해|단계 올려/)
 })
 
-test('명령줄 — --dir > ORCH_DIR · 거부·입력 오류는 종료 코드 2 + 사유 JSON · 아무것도 안 씀', () => {
-  const envDir = newDir('env')
-  let r = cli([], { env: { ORCH_DIR: envDir } })
-  assert.equal(r.status, 0, r.stdout); assert.equal(JSON.parse(r.stdout).dir, envDir); assert.deepEqual(tree(envDir), ['handover.md', 'metrics/2026-12-21.json'])
-  const flagDir = newDir('flag')
-  r = cli(['--dir', flagDir], { env: { ORCH_DIR: envDir } }); assert.equal(JSON.parse(r.stdout).dir, flagDir)
+test('명령줄 — 총괄 폴더를 인수·ORCH_DIR 로 못 바꿈 · 시험 폴더는 ORCH_TEST_DIR(임시 폴더 아래)만 · 거부는 종료 코드 2 + 사유 JSON', () => {
+  const testDir = newDir('cli-ok'); const envDir = join(ROOT, 'cli-env', '.orchestrator-prod')
+  let r = cli([], { dir: testDir, env: { ORCH_DIR: envDir } })
+  assert.equal(r.status, 0, r.stdout); assert.equal(JSON.parse(r.stdout).dir, testDir); assert.equal(JSON.parse(r.stdout).test, true)
+  assert.deepEqual(tree(testDir), ['handover.md', 'metrics/2026-12-21.json']); assert.equal(existsSync(dirname(envDir)), false, 'ORCH_DIR 는 읽지 않는다')
   const before = fingerprint(ROOT)
   for (const [args, opt, want] of [
-    [['--dir', STATE], {}, 'EORCHDIR'], [['--dir', join(STATE, 'runner-feed', 'queue-orch')], {}, 'EORCHDIR'], [[], { env: { ORCH_DIR: join(ROOT, 'elsewhere') } }, 'EORCHDIR'], [['--dir', join(CLONE, '.orchestrator')], {}, 'EORCHDIR'],
-    [['--dir', newDir('x1'), '--user-turns', '많이'], {}, 'EINPUT'], [['--dir', newDir('x2')], { input: '{깨짐' }, 'EINPUT'], [['--dir', newDir('x3')], { input: '{"schema":"orch-scan/1"}' }, 'EINPUT'],
+    [['--dir', newDir('x0')], { dir: newDir('x0b') }, 'EINPUT'], // 옛 --dir 인수 = 모르는 인수
+    [['--note', '승인함'], { dir: newDir('x0c') }, 'EINPUT'], // 옛 --note 인수(자유문을 인수로) = 모르는 인수
+    [[], { dir: STATE }, 'EORCHDIR'], [[], { dir: join(STATE, 'runner-feed', 'queue-orch') }, 'EORCHDIR'], [[], { dir: join(ROOT, 'elsewhere') }, 'EORCHDIR'], [[], { dir: join(ROOT, 'x5', '.orchestrator-test') }, 'EORCHDIR'],
+    [[], { dir: join(CLONE, '.orchestrator') }, 'EORCHDIR'], [[], { dir: join(homedir(), 'orch-no-such-test', '.orchestrator') }, 'EORCHDIR'],
+    [[], {}, 'EINPUT'], // 시험 폴더 없이(운영) --config 를 주면 거부 — 가짜 홈에도 아무것도 안 생김
+    [['--user-turns', '많이'], { dir: newDir('x1') }, 'EINPUT'], [[], { dir: newDir('x2'), input: '{깨짐' }, 'EINPUT'], [[], { dir: newDir('x3'), input: '{"schema":"orch-scan/1"}' }, 'EINPUT'],
+    [['--now', '언젠가'], { dir: newDir('x4') }, 'EINPUT'], [['--notes-file', join(ROOT, 'no-such-notes.txt')], { dir: newDir('x6') }, 'EINPUT'],
+    [['--user-turns'], { dir: newDir('x7') }, 'EINPUT'], [['--user-turns', '1', '--user-turns', '2'], { dir: newDir('x8') }, 'EINPUT'], [['남는 칸'], { dir: newDir('x9') }, 'EINPUT'],
   ]) {
     r = cli(args, opt); const o = JSON.parse(r.stdout)
     assert.equal(r.status, 2, args.join(' ')); assert.equal(o.ok, false); assert.equal(o.code, want, `${args.join(' ')} → ${o.why}`); assert.deepEqual(o.wrote, [])
   }
-  const badNow = spawnSync(process.execPath, [RECORD, '--config', CONFIG, '--dir', newDir('x4'), '--now', '언젠가'], { input: JSON.stringify(miniScan()), encoding: 'utf8', windowsHide: true })
-  assert.equal(badNow.status, 2); assert.equal(JSON.parse(badNow.stdout).code, 'EINPUT')
-  assert.equal(fingerprint(ROOT), before)
+  assert.equal(fingerprint(ROOT), before); assert.deepEqual(readdirSync(FAKE_HOME), [], '가짜 홈에 아무것도 안 생김')
+  assert.equal(existsSync(join(homedir(), 'orch-no-such-test')), false)
+})
+
+test('명령줄 옵션 경계(sol high) — 값 자리 칸은 --로 시작해도 값 · 옵션 이름과 같은 글을 옵션으로 읽지 않음', () => {
+  assert.deepEqual(parseArgs(['--notes-file', '--user-turns', '--user-turns', '3']), { '--notes-file': '--user-turns', '--user-turns': '3' })
+  assert.deepEqual(parseArgs(['--scan', '--now', '--now', '--scan']), { '--scan': '--now', '--now': '--scan' })
+  assert.deepEqual(parseArgs([]), {})
+  for (const bad of [['--note', 'x'], ['--dir', 'x'], ['--scan'], ['x'], ['--scan', 'a', 'b'], ['--scan', 'a', '--scan', 'b'], ['--scan=a'], ['--user-turns', '1', '--config']]) assert.equal(code(() => parseArgs(bad)), 'EINPUT', bad.join(' '))
+  // 메모 파일: 줄마다 하나 · 빈 줄 제외 · 못 읽거나 너무 크면 거부
+  const p = join(ROOT, 'notes-ok.txt'); writeFileSync(p, '\uFEFF하나\r\n\r\n--user-turns 99\n  \n셋\n')
+  assert.deepEqual(readNotes(p), ['하나', '--user-turns 99', '셋'])
+  writeFileSync(join(ROOT, 'notes-big.txt'), 'x'.repeat(70 * 1024)); assert.equal(code(() => readNotes(join(ROOT, 'notes-big.txt'))), 'EINPUT'); assert.equal(code(() => readNotes(ROOT)), 'EINPUT')
+  // 메모 파일 이름이 옵션처럼 생겨도 값으로 읽힌다 · 메모 안의 「--user-turns 99」는 글일 뿐
+  const dir = newDir('cli-boundary')
+  const r = spawnSync(process.execPath, [RECORD, '--config', CONFIG, '--now', iso(NOW), '--notes-file', '--user-turns', '--user-turns', '3'], { cwd: (() => { const d = join(ROOT, 'cwd-b'); mkdirSync(d, { recursive: true }); writeFileSync(join(d, '--user-turns'), '--user-turns 99\n'); return d })(), input: JSON.stringify(miniScan()), encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul', ORCH_TEST_DIR: dir } })
+  assert.equal(r.status, 0, r.stdout); assert.equal(JSON.parse(r.stdout).p6.userTurns, 3)
+  assert.equal(parseHandover(readFileSync(join(dir, 'handover.md'), 'utf8')).remaining.at(-1), '--user-turns 99')
+  // 스킬 문서의 예시가 읽은 문장을 셸 인수로 붙이게 하지 않는다
+  const skill = readFileSync(join(HERE, '..', 'SKILL.md'), 'utf8')
+  assert.doesNotMatch(skill, /--note[ "]|--dir\b|ORCH_DIR/); assert.match(skill, /--notes-file <임시>\/orch-notes\.txt/)
+})
+
+test('검사와 쓰기 사이 경합(sol high) — 만들기 직전·이름 바꾸기 직전에 폴더가 링크로 바뀌면 멈춤 · 밖에는 아무것도 안 씀', (t) => {
+  const outside = join(ROOT, 'race-outside'); mkdirSync(outside, { recursive: true })
+  const probe = join(ROOT, 'race-probe'); try { symlinkSync(outside, probe, 'junction') } catch (e) { t.skip(`폴더 링크를 만들 수 없음: ${e.code}`); return }
+  const before = fingerprint(outside) + fingerprint(join(ROOT, 'runner'))
+  for (const [name, stage, swapRoot] of [['race-tmp', 'before-tmp', false], ['race-rename', 'before-rename', false], ['race-root', 'before-tmp', true], ['race-root2', 'before-rename', true]]) {
+    const dir = newDir(name); let swapped = 0
+    const hook = (st, real) => { // 검사가 끝난 바로 그 순간, metrics 폴더(또는 총괄 폴더 자체)를 밖을 가리키는 정션으로 바꿔친다
+      if (st !== stage || swapped++) return
+      const victim = swapRoot ? dir : dirname(real)
+      renameSync(victim, `${victim}.moved`); symlinkSync(swapRoot ? join(STATE, 'runner-feed', 'queue-orch') : outside, victim, 'junction')
+    }
+    let err = null
+    try { record(miniScan(), { testDir: dir, nowMs: NOW, configPath: CONFIG, hook }) } catch (e) { err = e }
+    assert.equal(swapped > 0, true, `${name}: 바꿔치기가 실제로 일어남`)
+    assert.equal(err?.code, 'EORCHRACE', `${name}: ${err?.message}`); assert.deepEqual(err.wrote, [], '첫 파일에서 멈췄으니 바뀐 파일 0')
+    assert.equal(fingerprint(outside) + fingerprint(join(ROOT, 'runner')), before, `${name}: 링크 너머(밖 폴더·러너 대기열)에는 임시 파일도 최종 파일도 없음`)
+  }
+  // writeAtomic 단독: 바뀐 것이 없으면 hook 이 불려도 정상으로 쓴다
+  const ok = newDir('race-none'); mkdirSync(ok, { recursive: true }); const stages = []
+  writeAtomic(ok, join(ok, 'handover.md'), 'x\n', ROOTS, (st) => stages.push(st))
+  assert.deepEqual(stages, ['before-tmp', 'before-rename']); assert.deepEqual(readdirSync(ok), ['handover.md'])
+})
+
+test('두 파일 중 하나만 바뀐 실패(sol·astra medium) — 실제로 바뀐 파일을 알린다(wrote 를 비워 보내지 않음)', () => {
+  const dir = newDir('partial')
+  let err = null
+  try { record(miniScan(), { testDir: dir, nowMs: NOW, configPath: CONFIG, hook: (st, real) => { if (/handover\.md$/.test(real)) throw new Error('디스크 오류(시험)') } }) } catch (e) { err = e }
+  assert.equal(err.code, 'EWRITE'); assert.deepEqual(err.wrote, [join(dir, 'metrics', '2026-12-21.json')])
+  assert.deepEqual(tree(dir), ['metrics/2026-12-21.json'], '임시 파일은 안 남음')
 })
 
 test('소스 —자식 프로세스·eval·네트워크 없음 · 쓰기는 원자적 쓰기 한 곳뿐', () => {
@@ -248,6 +334,9 @@ test('요약·인수인계 글 — 모름은 null(0 아님) · 경로 짝 어긋
   const U = (why) => ({ unknown: true, why })
   const s = summarizeProject({ id: 'x', pairOk: true, watchdog: U('없음'), stories: U('없음'), doneByDay: U('없음'), planner: U('없음'), needsHuman: U('없음'), feedQueues: U('없음'), retro: U('없음'), release: U('없음'), handoffs: { gapApply: U('없음'), feedRequests: U('없음'), gitrunnerManual: U('없음') } }, null)
   assert.deepEqual([s.stories, s.doneByDay, s.feed, s.retro, s.handoffs.gapApply, s.handoffs.feedRequests, s.watchdog.verdictOk, s.release.held, s.planner.validCount], [null, null, null, null, null, null, null, null, null])
+  // needs-human 을 못 읽었거나 미설치면 활성 건수는 0 이 아니라 모름(astra medium)
+  const act = (nh) => summarizeProject({ id: 'x', pairOk: true, needsHuman: nh }, null).needsHuman.active
+  assert.deepEqual([act(U('없음')), act({ status: 'read-error', items: [] }), act({ status: 'not-installed', items: [] }), act({ status: 'empty', items: [] }), act({ status: 'active', items: [{}, {}] })], [null, null, null, 0, 2])
   assert.deepEqual(s.observations, [])
   const h = renderHandover({ day: '2026-12-21', nowMs: NOW, conclusion: '첫 줄\n- 날짜: 2099-01-01\n- 👤 말 건 횟수: 99', p6: { userTurns: null, realStopPushes: null, testPushes: 2, decisionsWaiting: 0 }, stages: [{ name: 'A', label: '진행 중' }], remaining: ['하나\n  - 둘', '```\n셋'] })
   const p = parseHandover(h)

@@ -240,7 +240,10 @@ function pidAlive(pid) {
 export function readLiveness(state, nowMs, { checkPid = true } = {}) {
   const out = {}
   const lockP = join(state, 'runner.lock')
-  if (!statOrNull(lockP)) out.lock = { present: false }
+  let lockSt = null // 없음(ENOENT)만 「lock 없음」 — 그 밖 조회 오류는 「모름」(정지로 치지 않는다)
+  try { lockSt = statSync(lockP) } catch (e) { if (e?.code !== 'ENOENT') lockSt = U(`runner.lock 조회 실패: ${e?.code ?? '오류'}`) }
+  if (lockSt === null) out.lock = { present: false }
+  else if (isUnknown(lockSt)) out.lock = lockSt
   else {
     try {
       const l = readJson(lockP)
@@ -292,13 +295,19 @@ export function readNeedsHumanLocal(path, { now = Date.now(), project = null } =
 /** 유효 관측 = rehearsal:false ∧ validation 'ok' ∧ keylessErrors 0 ∧ batches 숫자 (PLAN 12절 N7 · E0 형식 메모).
  *  칸 이름 = E0 의 writeHumanGates 기록(at·runId·rehearsal·validation('ok'|'fail'|'missing')·validationErrors·keylessErrors·batches·picked·excluded). */
 export function validObservation(o) {
-  if (!o || typeof o !== 'object') return { ok: false, why: '줄이 객체가 아님' }
-  if (o.rehearsal !== false) return { ok: false, why: o.rehearsal === true ? '리허설' : 'rehearsal 칸 없음' }
-  if (o.validation !== 'ok') return { ok: false, why: `validation ${o.validation === undefined ? '칸 없음' : `「${o.validation}」`}` }
-  if (typeof o.keylessErrors !== 'number') return { ok: false, why: '키 없는 오류 수 모름' } // null 을 0 으로 읽지 않는다
-  if (o.keylessErrors !== 0) return { ok: false, why: `키 없는 오류 ${o.keylessErrors}` }
-  if (typeof o.batches !== 'number') return { ok: false, why: '배치 수 모름(대기열 파일 못 읽음)' } // E0 형식 메모: batches null = 유효 관측 아님
-  if (!Number.isFinite(Date.parse(o.at))) return { ok: false, why: 'at 없음' }
+  const skip = (why) => ({ ok: false, why }) // N7 로 빼는 줄(리허설·검증 실패·키 없는 오류) — 판정에서 그냥 뺀다
+  const dmg = (why) => ({ ok: false, why, damaged: true }) // 판독 불가 — 판정에 필요한 구간에 있으면 「바닥」·완료 단계를 보류한다
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return dmg('줄이 객체가 아님')
+  if (o.rehearsal === true) return skip('리허설')
+  if (o.rehearsal !== false) return dmg('rehearsal 칸 없음')
+  if (typeof o.validation !== 'string') return dmg('validation 칸 없음')
+  if (o.validation !== 'ok') return skip(`validation 「${o.validation}」`)
+  if (typeof o.keylessErrors !== 'number') return dmg('키 없는 오류 수 모름') // null 을 0 으로 읽지 않는다
+  if (o.keylessErrors !== 0) return skip(`키 없는 오류 ${o.keylessErrors}`)
+  if (typeof o.batches !== 'number') return dmg('배치 수 모름(대기열 파일 못 읽음)') // E0 형식 메모: batches null = 유효 관측 아님
+  if (!Number.isFinite(Date.parse(o.at))) return dmg('at 없음')
+  if (!Number.isInteger(o.picked) || o.picked < 0) return dmg('picked 칸 없음·숫자 아님')
+  if (!Array.isArray(o.excluded) || o.excluded.some((e) => !e || typeof e !== 'object' || Array.isArray(e))) return dmg('excluded 칸 없음·배열 아님') // 빠진 칸을 「제외 0건」으로 읽지 않는다
   return { ok: true }
 }
 const clsCounts = (excluded) => { const c = {}; for (const e of Array.isArray(excluded) ? excluded : []) { const k = e?.cls === undefined ? '(생략)' : String(e.cls); c[k] = (c[k] ?? 0) + 1 } return c }
@@ -318,17 +327,20 @@ export function readPlannerObs(state, nowMs, days) {
     const curFirst = cur.text.split('\n').map(jsonDay).find(Boolean)
     if (statOrNull(rotated) && (!curFirst || curFirst >= fromDay)) { const r = tailSince(rotated, fromDay, jsonDay); text = `${r.text}\n${text}`; covered = r.covered }
     const seen = new Set()
+    let lineNo = 0; const damagedAt = []; const lineOf = new Map() // 판독 불가 줄의 순번 · 유효 관측 → 줄 순번(추가 전용 일지라 순번 = 시간 순서)
     for (const line of text.split('\n')) {
       if (!line.trim()) continue
-      let o; try { o = JSON.parse(line) } catch { bad++; continue }
+      lineNo++
+      let o; try { o = JSON.parse(line) } catch { bad++; damagedAt.push(lineNo); continue }
       const at = Date.parse(o?.at)
       if (Number.isFinite(at) && at < since) continue
-      if (Number.isFinite(at) && at > nowMs + 10 * 60000) { invalid['미래 시각'] = (invalid['미래 시각'] ?? 0) + 1; continue }
+      if (Number.isFinite(at) && at > nowMs + 10 * 60000) { invalid['미래 시각'] = (invalid['미래 시각'] ?? 0) + 1; damagedAt.push(lineNo); continue }
       const v = validObservation(o)
-      if (!v.ok) { invalid[v.why] = (invalid[v.why] ?? 0) + 1; continue }
+      if (!v.ok) { invalid[v.why] = (invalid[v.why] ?? 0) + 1; if (v.damaged) damagedAt.push(lineNo); continue }
       if (o.runId && seen.has(o.runId)) { invalid['같은 runId 중복'] = (invalid['같은 runId 중복'] ?? 0) + 1; continue }
       if (o.runId) seen.add(o.runId)
-      valid.push({ at: o.at, runId: o.runId ?? null, picked: o.picked ?? U('picked 없음'), batches: o.batches ?? null, cls: clsCounts(o.excluded) })
+      const x = { at: o.at, runId: o.runId ?? null, picked: o.picked, batches: o.batches, cls: clsCounts(o.excluded) }
+      lineOf.set(x, lineNo); valid.push(x)
     }
     valid.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
     const last = valid.at(-1) ?? null
@@ -343,6 +355,10 @@ export function readPlannerObs(state, nowMs, days) {
     // 날짜별 「그날 마지막 유효 관측」이 picked 0 인 날만(같은 날 뒤에 편성이 다시 생겼으면 빼기)
     const lastOfDay = new Map(); for (const x of valid) lastOfDay.set(localDay(Date.parse(x.at)), x)
     out.pickedZeroDays = [...lastOfDay].filter(([, x]) => x.picked === 0).map(([d]) => d)
+    // 판독 불가 줄이 판정 구간에 몇 개 있나 — 「최근 2라운드」(바닥)·「최근 3일」(완료 단계)의 첫 유효 관측보다 뒤에 놓인 것(유효 관측이 모자라면 전부)
+    const damagedAfter = (x) => (x ? damagedAt.filter((n) => n > lineOf.get(x)).length : damagedAt.length)
+    const day3 = [...lastOfDay.keys()].sort().at(-3)
+    out.damaged = { total: damagedAt.length, sinceRecent2: damagedAfter(valid.at(-2)), since3Days: damagedAfter(day3 ? lastOfDay.get(day3) : null) }
     out.lastByDay = [...lastOfDay].map(([day, x]) => ({ day, ...x })) // O3 추가: 6절 「서로 다른 3일의 최신 편성 기록」 판정 재료(날짜별 마지막 유효 관측의 picked·cls)
     out.recent = valid.slice(-6)
     out._runIds = seen
@@ -644,10 +660,11 @@ export function readAlertPath(orchDir, projects, nowMs) {
   const alerts = join(orchDir, 'alerts.log')
   if (!statOrNull(alerts)) out.lastReceived = U('alerts.log 없음(O4 전)')
   else {
-    const lines = tailText(alerts, 256 * 1024).split('\n').filter((l) => /received/.test(l))
-    const last = lines.at(-1)
-    const at = last ? /(\d{4}-\d{2}-\d{2}T[\d:.]+Z|\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?)/.exec(last)?.[1] : null
-    out.lastReceived = at ? { at, ageMin: Number.isFinite(Date.parse(at)) ? ageMin(Date.parse(at), nowMs) : null } : U('received 기록 없음')
+    // alerts.log = 한 줄 JSON(O4 alert-lib) — 상태 칸(status)이 정확히 received 인 줄만 센다(글 어딘가에 received 라는 낱말이 든 줄은 수신이 아니다)
+    const got = tailText(alerts, 256 * 1024).split('\n').map((l) => { try { return JSON.parse(l) } catch { return null } })
+      .filter((o) => o && typeof o === 'object' && o.status === 'received' && typeof o.at === 'string' && Number.isFinite(Date.parse(o.at)))
+    const at = got.map((o) => o.at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1) ?? null
+    out.lastReceived = at ? { at, ageMin: ageMin(Date.parse(at), nowMs) } : U('received 기록 없음')
   }
   const loopP = join(orchDir, 'loop.json')
   if (!statOrNull(loopP)) out.loop = U('loop.json 없음(O4 전)')
