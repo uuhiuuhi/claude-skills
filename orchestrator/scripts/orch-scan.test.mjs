@@ -310,7 +310,7 @@ test('경보 경로 마지막 수신(2차 sol·astra high) — O4 와 같은 판
   const dir = join(ROOT, 'alerts'); mkdirSync(dir, { recursive: true })
   const line = (o) => JSON.stringify(o)
   const write = (lines) => writeFileSync(join(dir, 'alerts.log'), lines.join('\n') + '\n')
-  const send = (agoH, sendId, status, extra = {}) => line({ at: iso(NOW - agoH * H), type: 'send', sendId, status, events: ['e1'], keys: ['k1'], ...extra })
+  const send = (agoH, sendId, status, extra = {}) => line({ at: iso(NOW - agoH * H), type: 'send', sendId, status, events: ['e1'], keys: ['k1'], ...(status === 'received' ? { confirmedAt: iso(NOW - agoH * H) } : {}), ...extra }) // 수신 줄에는 확인 시각이 있다(3차 sol high)
   const filler = Array.from({ length: 4500 }, (_, i) => line({ at: iso(NOW - 7 * H), type: 'event', id: `fake:runner-stopped:${i}`, kind: 'new' })) // 약 300KB — 옛 판은 끝 256KB 만 봤다
   const good = [
     send(30, 'c', 'requested'), send(29, 'c', 'received'), // 옛 실제 경보 수신
@@ -332,12 +332,17 @@ test('경보 경로 마지막 수신(2차 sol·astra high) — O4 와 같은 판
   for (const [name, bad] of Object.entries({
     'JSON 아님': `${iso(NOW - 3 * H)} received id=x`, '찢긴 줄': '{"at":"2026-12-21T00:00:00.000Z","type":"send","sen', '모르는 종류': line({ at: iso(NOW - H), status: 'RECEIVED' }), '글 한 낱말': line('received'),
     '발송 연결 칸 없음': line({ at: iso(NOW - H), type: 'send', sendId: 'z', status: 'requested' }), '확정 발송 없이 온 수신': send(1, 'y', 'received'),
+    // 3차 sol high — 확정된 requested 와 sendId 만 같다고 수신으로 치지 않는다(옛 판은 아래 3줄을 「5시간 전 발송의 수신」으로 셌다)
+    '확인 시각 없는 수신': send(4, 'a', 'received', { confirmedAt: undefined }), '사건이 다른 수신': send(4, 'a', 'received', { events: ['e-other'] }), '시험 구분이 다른 수신': send(4, 'a', 'received', { test: true }),
   })) {
     write([...good, bad])
     const r = readAlertPath(dir, [], NOW)
     assert.ok(isUnknown(r.lastReceived), name); assert.match(r.lastReceived.why, /기록 손상/, name); assert.equal(r.lastTestReceived, undefined, name)
     assert.deepEqual(r.degraded, ['log-damaged'], name); assert.deepEqual(r.log, { state: 'damaged', corrupt: 1 }, name)
   }
+  // 경보 길이 기록을 격리·복구했으면 그 시각을 낸다(보고의 「경보 기록 복구」 줄 재료) · 없으면 칸도 없다
+  write([...good, line({ at: iso(NOW - H), type: 'log-recovered', from: 'damaged', corrupt: 1, kept: 3, quarantine: 'alerts.log.quarantine-20261221000000' })])
+  assert.deepEqual(readAlertPath(dir, [], NOW).log, { state: 'ok', corrupt: 0, recoveredAt: iso(NOW - H) }); assert.deepEqual(readAlertPath(dir, [], NOW).degraded, [])
   // 크기 상한(8MB) 초과 = 끝부분만 읽어 판정하지 않고 모름
   writeFileSync(join(dir, 'alerts.log'), `${send(9, 'b', 'requested')}\n${send(8, 'b', 'received')}\n${' '.repeat(8 * 1024 * 1024)}\n`)
   const big = readAlertPath(dir, [], NOW)

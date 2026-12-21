@@ -660,7 +660,7 @@ export async function scanProject(p, { nowMs, days, checkPid = true, remote = U(
 /**
  * 경보 경로 상태(전역). configPath = 총괄 설정(projects.json) — 경보 길(alert-lib)과 같은 검사기(loadConfig)로 본다.
  * degraded = 경보 길이 **발송을 멈추는 사유**의 정해진 낱말 목록(보고가 맨 위에 「경보 길 저하」로 올린다 · 글이 아니라 이 낱말로 판정):
- *   'config'(설정 오류 = 쓰기·발송 중단) · 'log-damaged'(깨진 줄 ≥1 = 발송 보류) · 'log-too-big' · 'log-unreadable'.
+ *   'config'(설정 오류 = 쓰기·발송 중단) · 'log-damaged'(깨진 줄 ≥1 — 경보 길의 다음 쓰는 명령이 격리·복구한다 · 수집 때까지 남아 있으면 복구가 안 된 것) · 'log-too-big'(같음) · 'log-unreadable'.
  */
 export function readAlertPath(orchDir, projects, nowMs, configPath = null) {
   const out = { needsHumanHeartbeat: {}, degraded: [] }
@@ -672,10 +672,12 @@ export function readAlertPath(orchDir, projects, nowMs, configPath = null) {
   }
   const alerts = join(orchDir, 'alerts.log')
   // alerts.log = O4 와 같은 판독기·재생기(alert-lib)로 통째로 읽는다 — 끝부분만 보지 않는다. 마지막 수신 = 실제 경보(시험 아님)의
-  // 발송 중 👤 이 받았다고 확인한 것(확정된 requested → received)의 **보낸 시각** 최댓값. 깨진 줄이 1줄이라도 있으면 「모름(기록 손상)」.
+  // 발송 중 👤 이 받았다고 확인한 것(확정된 requested → received)의 **보낸 시각** 최댓값. 깨진 줄이 1줄이라도 있으면 「모름(기록 손상)」
+  // — 수집기는 읽기만 하므로 고치지 않는다(경보 길의 다음 쓰는 명령이 격리·복구한다 · alert-lib status 도 같은 상태를 같은 낱말로 낸다).
   readGuard(alerts)
   const log = readAlertLog(alerts)
-  out.log = { state: log.state, corrupt: log.corrupt }
+  const recovered = log.lines.filter((l) => l.type === 'log-recovered').at(-1) // 경보 길이 기록을 격리·복구한 마지막 시각(보고에 「경보 기록 복구」 1줄)
+  out.log = { state: log.state, corrupt: log.corrupt, ...(recovered ? { recoveredAt: recovered.at } : {}) }
   if (log.state === 'absent') out.lastReceived = U('alerts.log 없음(O4 전)')
   else if (log.state !== 'ok') { out.degraded.push(`log-${log.state}`); out.lastReceived = U(`기록 손상 — ${log.why}`) }
   else {

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as A from './alert-lib.mjs'
+import { readAlertPath } from './orch-scan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LIB = join(HERE, 'alert-lib.mjs')
@@ -73,6 +74,10 @@ function drain(ctx, actor, result = 'requested') {
   return sent
 }
 const exitOf = (fn) => { try { fn(); return 0 } catch (e) { return e.exit ?? -1 } }
+/** 격리된 옛 기록 파일 이름들 · 그 시각의 격리 이름 도장 */
+const quar = (b) => readdirSync(b.dir).filter((n) => n.startsWith('alerts.log.quarantine-')).sort()
+const stamp = (min) => iso(T0 + min * MIN).replace(/[-:.TZ]/g, '').slice(0, 14)
+const QUAR_TAILS = ['', '-2', '-3', '-4', '-5', '-6', '-7', '-8', '-9']
 /** 던진 것이든 돌려준 것이든 종료 코드 */
 const codeOf = (fn) => { try { return fn().exit } catch (e) { return e.exit ?? -1 } }
 /** 새 창의 인계 절차: status 로 지금 세대를 보고 → 그 값을 예상 세대로 넣는다 */
@@ -685,6 +690,12 @@ test('설정(projects.json) 실패 = 쓰기·발송 중단(2차 sol·astra high)
   const p = spawnSync(process.execPath, [LIB, 'check', '--owner', 'w1', '--gen', '1', '--config', b.config, '--now', iso(T0 + 2 * MIN)], { encoding: 'utf8', env: b.env() })
   assert.equal(p.status, A.EXIT.DEGRADED); assert.match(JSON.parse(p.stdout).why, /설정\(projects\.json\) 오류/)
   assert.equal(readdirSync(join(b.dir, 'events')).some((n) => n.startsWith('loop-anomaly-')), false) // 설정 오류 사건(푸시감)을 만들지 않는다
+  // 보험은 명령줄로 불러도 문서(insurance-prompt.md)대로 「action none + 저하 line」을 낸다(3차 sol medium — 옛 판은 why 만 내고 끝났다) · 쓰기·발송 없음
+  const beforeIns = fingerprint(b.dir)
+  const pi = spawnSync(process.execPath, [LIB, 'insurance', '--config', b.config, '--now', iso(T0 + 2 * MIN)], { encoding: 'utf8', env: b.env() })
+  const io = JSON.parse(pi.stdout)
+  assert.equal(pi.status, A.EXIT.DEGRADED); assert.deepEqual([io.ok, io.action, io.exit], [false, 'none', A.EXIT.DEGRADED]); assert.match(io.line, /^총괄 경보 보험: 저하 — 설정\(projects\.json\) 오류/)
+  assert.deepEqual(fingerprint(b.dir), beforeIns)
   writeFileSync(b.config, good)
   assert.equal(A.check(b.at(3), me).newEvents.length, 1)
 })
@@ -760,7 +771,7 @@ test('묶음·재전송 — 실제 정지를 먼저 싣고(프로젝트·종류�
   assert.deepEqual(A.status(c.at(121)).unsent, [])
 })
 
-test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른다 · 못 읽으면 발송 판정을 멈추고 저하로 알린다 · 깨진 낱줄이 있어도 발송을 멈춘다(연결은 잃지 않는다)', () => {
+test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른다 · 못 읽으면 발송 판정을 멈추고 저하로 알린다 · 깨진 줄은 격리하고 잇는다(연결은 잃지 않는다)', () => {
   const b = box(); for (const id of ['pa', 'pb', 'pc']) b.nh(id, 0)
   assert.deepEqual(A.status(b.at(0)).degraded, []) // 처음(파일 없음)은 빈 이력
   take(b.at(0), 'w1'); const me = owner('w1', 1)
@@ -778,18 +789,22 @@ test('읽기 실패 — 기록이 없는 것(처음)과 못 읽는 것을 가른
   const st = A.status(b.at(30))
   assert.deepEqual([st.degraded, st.lastReceived, st.awaitingConfirm, st.currentGen], [['log-unreadable'], null, null, null])
   assert.deepEqual(readdirSync(logPath), []); rmSync(logPath, { recursive: true })
-  // ② 통째로 깨짐
+  // ② 통째로 깨짐 → 멈추지 않는다(3차 sol high): 원본을 격리하고 새 기록으로 잇는다(세대 파일에 맞춰 인계 줄도 채운다)
   writeFileSync(logPath, '깨진 줄\n{ 또 깨짐\n')
-  assert.equal(exitOf(() => A.sendBegin(b.at(2), me)), A.EXIT.DEGRADED)
-  // ③ 발송 시작 줄 하나만 깨짐 → 확정 줄에도 연결이 있어 이미 보낸 사건을 다시 보내지 않는다 · 숨기지 않고 저하로 표시
+  const sb2 = A.sendBegin(b.at(2), me)
+  assert.deepEqual([sb2.exit, sb2.action], [0, 'none']) // 남은 사건은 이미 닫힌 것뿐
+  assert.equal(quar(b).length, 1); assert.equal(readFileSync(join(b.dir, quar(b)[0]), 'utf8'), '깨진 줄\n{ 또 깨짐\n')
+  assert.deepEqual(b.log().map((l) => l.type), ['log-recovered', 'takeover'])
+  // ③ 발송 시작 줄 하나만 깨짐 → 격리·복구 뒤에도 확정 줄에 연결이 있어 이미 보낸 사건을 다시 보내지 않는다
   writeFileSync(logPath, good.split('\n').map((l) => (l.includes('"pending":true') ? '{ 깨진 시작 줄' : l)).join('\n'))
   b.fresh(30, { pa: [item('pa', 0)] })
-  assert.equal(exitOf(() => A.sendBegin(b.at(31), me)), A.EXIT.DEGRADED) // 깨진 줄이 1줄이라도 있으면 발송 판정을 멈춘다(2차 sol·astra high)
-  assert.equal(b.held('alerts.lock'), false)
+  assert.equal(A.status(b.at(31)).degraded.join(), 'log-damaged') // 읽기만 하는 status 는 고치지 않고 손상 상태를 낸다
+  const sb3 = A.sendBegin(b.at(31), me)
+  assert.deepEqual([sb3.exit, sb3.action], [0, 'none']); assert.equal(b.held('alerts.lock'), false); assert.equal(quar(b).length, 2)
   const st3 = A.status(b.at(31))
-  assert.deepEqual([st3.degraded, st3.awaitingConfirm.length, st3.unsent], [['log-corrupt-lines:1'], 1, []])
+  assert.deepEqual([st3.degraded, st3.awaitingConfirm.length, st3.unsent], [[], 1, []])
   const ins3 = A.insurance(b.at(31))
-  assert.deepEqual([ins3.exit, ins3.action], [A.EXIT.DEGRADED, 'none']); assert.match(ins3.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\)에 깨진 줄 1개/)
+  assert.deepEqual([ins3.exit, ins3.action], [0, 'none'])
   // ④ 쓰다 끊긴 마지막 줄(줄바꿈 없음)에 다음 기록이 붙어 함께 깨지지 않는다
   appendFileSync(logPath, '{"at":"2026-12-22T03:3')
   b.nh('pa', 32, [item('pa', 0), item('pa', 31)]); const made = A.check(b.at(32), me).newEvents
@@ -1006,7 +1021,7 @@ test('주 1회 모드 — 한 세대의 루프는 인계 뒤 26시간까지만(�
 
 // ── 2차 교차 검토(sol 6.2 · astra 6.3) 지적 재현 시험 ───────────────────────────────
 
-test('경보 기록 공통 판독기(2차 sol·astra high) — 줄마다 필수 칸 검증 · 깨진 줄이 1줄이라도 있으면 발송 보류 · 크기 상한 초과 = 모름 · 마지막 수신 = 실제 경보의 확인된 발송', () => {
+test('경보 기록 공통 판독기(2차·3차 sol·astra high) — 줄마다 필수 칸 검증 · received 는 확인 시각·원 발송과 같은 사건·시험 구분일 때만 · 손상·크기 초과면 status 와 orch-scan 이 똑같이 「모름」 · 복구 뒤 값이 돌아온다', () => {
   const b = box(); b.fresh(0)
   const logPath = join(b.dir, 'alerts.log')
   assert.deepEqual([A.readAlertLog(logPath).state, A.readAlertLog(logPath).lines], ['absent', []])
@@ -1028,34 +1043,42 @@ test('경보 기록 공통 판독기(2차 sol·astra high) — 줄마다 필수 
     JSON.stringify({ at, type: 'send', sendId: 's-forged', status: 'received', events: [], keys: [] }), // 확정된 requested 없이 온 received
     JSON.stringify({ at, type: 'send', sendId: s2.sendId, status: 'received', test: 'yes', events: [], keys: [] }), // 칸 자료형
     JSON.stringify({ at, type: 'takeover', gen: '2', owner: 'w2' }), JSON.stringify({ at, type: 'event', kind: 'new' }),
+    // 3차 sol high — 확정된 requested 와 sendId 만 같다고 수신으로 치지 않는다(옛 판은 아래 4줄을 s2 의 수신으로 셌다)
+    JSON.stringify({ at, type: 'send', sendId: s2.sendId, status: 'received', events: s2.events, keys: [] }), // 확인 시각 없음
+    JSON.stringify({ at, confirmedAt: '언젠가', type: 'send', sendId: s2.sendId, status: 'received', events: s2.events, keys: [] }), // 확인 시각이 시각이 아님
+    JSON.stringify({ at, confirmedAt: at, type: 'send', sendId: s2.sendId, status: 'received', events: ['new-0000000000000000'], keys: [] }), // 원 발송과 다른 사건
+    JSON.stringify({ at, confirmedAt: at, type: 'send', sendId: s2.sendId, status: 'received', test: true, events: s2.events, keys: [] }), // 시험 구분이 원 발송과 다름
   ]) {
     writeFileSync(logPath, `${good}${line}\n`)
     const r = A.readAlertLog(logPath)
     assert.deepEqual([r.state, r.corrupt, r.lines.length], ['damaged', 1, ok.lines.length], line)
+    assert.equal(A.receivedOf(A.replaySends(r.lines), T0 + 6 * MIN).real.sendId, s1.sendId, line) // 깨진 수신 줄은 집계에 들어가지 않는다
   }
-  // 깨진 줄 1줄 → 발송 판정 보류(빠진 이력으로 상한·중복을 판정하지 않는다) · 잠금 파일도 만들지 않는다 · 사건 기록은 계속
+  // 온전한 수신 줄(확인 시각 + 원 발송과 같은 사건·시험 구분)은 그대로 수신이다
+  writeFileSync(logPath, `${good}${JSON.stringify({ at: iso(T0 + 2 * MIN), confirmedAt: at, type: 'send', sendId: s2.sendId, status: 'received', events: s2.events, keys: [] })}\n`)
+  assert.deepEqual([A.readAlertLog(logPath).state, A.receivedOf(A.replaySends(A.readAlertLog(logPath).lines), T0 + 6 * MIN).real.sendId], ['ok', s2.sendId])
+  // 깨진 줄이 있는 기록 — 읽기만 하는 쪽은 고치지 않고 **같은 손상 상태**를 낸다(3차 sol high: 옛 판은 O4 status 가 마지막 수신·집계를 내고 O3 수집기는 모름이었다)
   writeFileSync(logPath, `${good}{ 깨진 줄\n`)
-  b.fresh(7, { pa: [item('pa', 0)], pb: [item('pb', 1)], pc: [item('pc', 6)] })
-  assert.equal(A.check(b.at(7), me).newEvents.length, 1)
   const before = fingerprint(b.dir)
-  assert.equal(exitOf(() => A.sendBegin(b.at(7), me)), A.EXIT.DEGRADED)
-  assert.equal(exitOf(() => A.sendBegin(b.at(7), INS)), A.EXIT.DEGRADED)
-  const ins = A.insurance(b.at(30))
-  assert.deepEqual([ins.exit, ins.action], [A.EXIT.DEGRADED, 'none']); assert.match(ins.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\)에 깨진 줄 1개/)
-  assert.deepEqual(fingerprint(b.dir), before)
-  const st = A.status(b.at(30))
-  assert.deepEqual([st.degraded, st.lastReceived.sendId, st.lastTestReceived], [['log-corrupt-lines:1'], s1.sendId, null])
-  // 사람이 그 줄을 고치면 다시 나간다 · 이미 시작한 발송의 결과 확정은 깨진 줄이 있어도 된다(나간 푸시의 결과를 잃지 않게)
-  writeFileSync(logPath, good)
-  const s3 = A.sendBegin(b.at(31), me)
-  assert.equal(s3.action, 'send')
-  appendFileSync(logPath, '{ 깨진 줄\n')
-  assert.equal(A.sendFinish(b.at(31), me, s3.sendId, 'requested', { attempt: s3.attempt }).status, 'requested')
-  // 크기 상한 초과 = 끝부분만 읽어 판정하지 않고 「모름」
+  const st = A.status(b.at(6))
+  assert.deepEqual([st.degraded, st.lastReceived, st.lastTestReceived, st.stats24h, st.statsToday, st.awaitingConfirm, st.undelivered, st.unsent, st.currentGen], [['log-damaged'], null, null, null, null, null, null, null, 1])
+  assert.equal(exitOf(() => A.lastReceived(b.at(6))), A.EXIT.DEGRADED); assert.equal(exitOf(() => A.alertStats(b.at(6))), A.EXIT.DEGRADED)
+  const seen = readAlertPath(b.dir, [], T0 + 6 * MIN)
+  assert.deepEqual([seen.degraded, seen.log.state, seen.lastReceived.unknown, seen.lastTestReceived], [['log-damaged'], 'damaged', true, undefined])
+  // 크기 상한 초과도 같은 낱말(끝부분만 읽어 판정하지 않는다)
   writeFileSync(logPath, `${good}${' '.repeat(A.LOG_MAX_BYTES)}\n`)
   assert.equal(A.readAlertLog(logPath).state, 'too-big')
-  assert.equal(exitOf(() => A.sendBegin(b.at(40), me)), A.EXIT.DEGRADED)
-  assert.deepEqual(A.status(b.at(40)).degraded, ['log-unreadable'])
+  const big = A.status(b.at(6))
+  assert.deepEqual([big.degraded, big.lastReceived, big.stats24h, big.awaitingConfirm, big.currentGen], [['log-too-big'], null, null, null, 1])
+  assert.deepEqual(readAlertPath(b.dir, [], T0 + 6 * MIN).degraded, ['log-too-big'])
+  writeFileSync(logPath, `${good}{ 깨진 줄\n`)
+  assert.deepEqual(fingerprint(b.dir), before) // status·수집기는 읽기만
+  // 쓰는 명령이 격리·복구한 뒤에는 두 곳 모두 같은 값이 돌아온다
+  assert.equal(A.check(b.at(7), me).ok, true)
+  const after = A.status(b.at(7))
+  assert.deepEqual([after.degraded, after.lastReceived.sendId, after.awaitingConfirm.map((w) => w.sendId), after.stats24h.real.received], [[], s1.sendId, [s2.sendId], 1])
+  const seenAfter = readAlertPath(b.dir, [], T0 + 7 * MIN)
+  assert.deepEqual([seenAfter.degraded, seenAfter.lastReceived.at, seenAfter.log.recoveredAt], [[], after.lastReceived.at, iso(T0 + 7 * MIN)])
 })
 
 test('사건 파일 필수 칸(2차 astra high) — notify·key 칸이 빠진 사건은 「알림 대상 아님」으로 조용히 빠지지 않고 손상으로 잡힌다', () => {
@@ -1212,4 +1235,170 @@ test('시험 폴더 규칙은 한 곳(2차 sol·astra medium) — 임시 폴더 
   for (const bad of [join(root, '.orchestrator-x'), join(root, '.orchestratorX'), root, join(tmpdir(), '.orchestrator'), join(homedir(), '.orchestrator'), join(homedir(), 'orch-no-such-test', '.orchestrator'), '.orchestrator', '', null, undefined, 42]) assert.equal(A.testRoot(bad), null, String(bad))
   for (const f of ['orch-record.mjs', 'orch-scan.mjs']) assert.match(readFileSync(join(HERE, f), 'utf8'), /import \{[^}]*\btestRoot\b[^}]*\} from '\.\/alert-lib\.mjs'/, f)
   assert.equal(A.EXIT.LOCKED, 8) // loop.lock 시간 초과는 중복 기동(4)과 다른 코드
+})
+
+// ── 3차 최종 확인(sol 6.2) 지적 재현 시험 ─────────────────────────────────────────
+
+test('기록 손상은 푸시를 멈추지 않는다(3차 sol high) — 깨진 줄·찢긴 마지막 줄 = 원본 격리 + 최근 7일 발송·ack·takeover 만 옮겨 잇는다 · 복구 뒤 첫 발송 문장에 표시 1회', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me); push(b.at(1), me); A.ack(b.at(1), me, 'all') // 이미 나간 경보 1건
+  const logPath = join(b.dir, 'alerts.log'); const good = readFileSync(logPath, 'utf8')
+  const old = (days, o) => JSON.stringify({ at: iso(T0 - days * 86400000), ...o })
+  const stale = [old(10, { type: 'ack', id: 'new-old' }), old(9, { type: 'send', sendId: 's-old', status: 'requested', mode: 'single', events: ['new-old'], keys: ['k-old'] }), old(8, { type: 'capped', events: ['new-old'] })]
+  const damaged = `${stale.join('\n')}\n${good}{ 깨진 줄\n{"at":"2026-12-22T03:0` // 7일 넘은 줄 3 + 온전한 줄 + 깨진 줄 + 찢긴 마지막 줄
+  writeFileSync(logPath, damaged)
+  assert.deepEqual([A.readAlertLog(logPath).state, A.readAlertLog(logPath).corrupt], ['damaged', 2])
+  b.fresh(2, { pa: [item('pa', 0)], pb: [item('pb', 1.5)] })
+  const made = A.check(b.at(2), me).newEvents // 루프의 1분 검사가 먼저 격리·복구하고 그대로 검사한다
+  assert.equal(made.length, 1)
+  const q = quar(b)
+  assert.deepEqual(q, [`alerts.log.quarantine-${stamp(2)}`]); assert.equal(readFileSync(join(b.dir, q[0]), 'utf8'), damaged) // 원본은 그대로 남는다
+  assert.equal(A.readAlertLog(logPath).state, 'ok')
+  const log = b.log()
+  assert.deepEqual(log.map((l) => l.type), ['takeover', 'send', 'send', 'ack', 'log-recovered', 'event']) // 7일 넘은 줄·사건 줄·깨진 줄은 옮기지 않는다
+  const rec = log.find((l) => l.type === 'log-recovered')
+  assert.deepEqual([rec.at, rec.from, rec.corrupt, rec.kept, rec.quarantine], [iso(T0 + 2 * MIN), 'damaged', 2, 4, q[0]])
+  // 중복 방지 이력이 살아 있다 — 이미 보낸 pa 는 다시 안 나가고 새 pb 만 · 그 문장 끝에 복구 표시(고정 문장)
+  const sb = A.sendBegin(b.at(2), me)
+  assert.deepEqual([sb.action, sb.events], ['send', made]); assert.equal(sb.text, `${A.textOf(b.event(made[0]))} · ${A.RECOVERY_NOTICE}`)
+  assert.equal(A.sendCheck(b.at(2), me, sb.sendId, sb.attempt).go, true)
+  // 표시를 실은 발송이 휴대폰에 못 갔으면(미전송) 다음 발송이 다시 싣는다 — 요청이 나간 뒤에는 더 붙이지 않는다(1회)
+  A.sendFinish(b.at(2), me, sb.sendId, 'undeliverable', { attempt: sb.attempt })
+  b.nh('pc', 3, [item('pc', 2.5)]); const e3 = A.check(b.at(3), me).newEvents
+  const s3 = A.sendBegin(b.at(3), me)
+  assert.deepEqual(s3.events, e3); assert.ok(s3.text.endsWith(` · ${A.RECOVERY_NOTICE}`))
+  A.sendFinish(b.at(3), me, s3.sendId, 'requested', { attempt: s3.attempt })
+  assert.equal(A.status(b.at(3)).awaitingConfirm.at(-1).text, s3.text) // 「몇 시 어떤 알림」 확인 문장도 보낸 글 그대로
+  b.nh('pc', 4, [item('pc', 2.5), item('pc', 3.5)]); A.check(b.at(4), me)
+  const s4 = push(b.at(4), me)
+  assert.equal(s4.action, 'send'); assert.doesNotMatch(s4.text, /복구/)
+  assert.deepEqual(quar(b), q) // 고칠 것이 없으면 격리 파일이 더 생기지 않는다
+  // 보험 경로 — 발송 없이 끝나는 회차는 끝줄에 남기고(「이상 없음」 아님) · 그 뒤 첫 발송 문장에 표시가 붙는다
+  const c = box(); c.fresh(0); take(c.at(0), 'w1')
+  appendFileSync(join(c.dir, 'alerts.log'), '{"at":"2026-12-22T03:0') // 쓰다 끊긴 마지막 줄
+  c.fresh(10)
+  const i1 = A.insurance(c.at(10))
+  assert.deepEqual([i1.exit, i1.action, i1.logRecovered.from, i1.logRecovered.quarantine], [0, 'none', 'damaged', quar(c)[0]])
+  assert.match(i1.line, /^총괄 경보 보험: 발송 없음 · .* · 경보 기록 복구됨\(중복 알림 가능\)$/)
+  c.fresh(120, { pa: [item('pa', 100)] })
+  const i2 = A.insurance(c.at(130))
+  assert.deepEqual([i2.action, i2.logRecovered], ['send', null])
+  const is = A.sendBegin(c.at(130), { role: 'insurance', round: i2.round })
+  assert.equal(is.action, 'send'); assert.ok(is.text.endsWith(` · ${A.RECOVERY_NOTICE}`)); assert.ok(Array.from(is.text).length <= A.TEXT_MAX)
+})
+
+test('크기 상한 순환·복구 실패(3차 sol high) — 8MB 초과도 같은 격리·복구 · 격리 파일은 덮어쓰지 않는다 · 옮기기 자체가 실패할 때만 저하(코드 6)', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me); const s1 = push(b.at(1), me); A.ack(b.at(1), me, 'all')
+  const logPath = join(b.dir, 'alerts.log'); const good = readFileSync(logPath, 'utf8')
+  // ① 크기 상한 초과 → 멈추지 않고 같은 함수로 순환한다 · 같은 초의 격리 이름이 이미 있으면 덮어쓰지 않고 다음 이름
+  writeFileSync(logPath, `${good}${' '.repeat(A.LOG_MAX_BYTES)}\n`)
+  assert.equal(A.readAlertLog(logPath).state, 'too-big')
+  writeFileSync(join(b.dir, `alerts.log.quarantine-${stamp(2)}`), 'keep')
+  b.fresh(2, { pa: [item('pa', 0)] })
+  assert.deepEqual([A.sendBegin(b.at(2), me).exit, A.sendBegin(b.at(2), me).action], [0, 'none']) // 이미 보낸 사건을 다시 보내지도 않는다
+  assert.deepEqual(quar(b), [`alerts.log.quarantine-${stamp(2)}`, `alerts.log.quarantine-${stamp(2)}-2`])
+  assert.equal(readFileSync(join(b.dir, quar(b)[0]), 'utf8'), 'keep'); assert.ok(statSync(join(b.dir, quar(b)[1])).size > A.LOG_MAX_BYTES)
+  const rec = b.log().find((l) => l.type === 'log-recovered')
+  assert.deepEqual([rec.from, rec.quarantine, A.readAlertLog(logPath).state], ['too-big', quar(b)[1], 'ok']); assert.ok(statSync(logPath).size < 4096)
+  assert.equal(statSync(logPath).nlink, 1) // 새 기록은 보통 파일 1개(다음 줄을 그대로 덧붙일 수 있다)
+  assert.equal(A.status(b.at(2)).awaitingConfirm[0].sendId, s1.sendId)
+  // 복구 표시는 복구 뒤 24시간 안의 첫 발송까지만
+  b.fresh(25 * 60, { pa: [item('pa', 0), item('pa', 25 * 60 - 1)] }); A.check(b.at(25 * 60), me)
+  const late = push(b.at(25 * 60), me)
+  assert.equal(late.action, 'send'); assert.doesNotMatch(late.text, /복구/)
+  // ② 옮기기 자체가 실패(그 초의 격리 이름이 모두 쓰임)할 때만 저하(코드 6) — 원본·격리 파일을 건드리지 않고 사건도 만들지 않는다
+  const at = 26 * 60
+  for (const t of QUAR_TAILS) writeFileSync(join(b.dir, `alerts.log.quarantine-${stamp(at)}${t}`), 'keep')
+  const torn = `${readFileSync(logPath, 'utf8')}{"at":"2026-12-2`
+  writeFileSync(logPath, torn)
+  b.fresh(at, { pa: [item('pa', 0), item('pa', 25 * 60 - 1), item('pa', at - 1)] })
+  const eventsBefore = readdirSync(join(b.dir, 'events')).length
+  for (const [name, fn] of [['send-begin', () => A.sendBegin(b.at(at), me)], ['보험 send-begin', () => A.sendBegin(b.at(at), INS)], ['check', () => A.check(b.at(at), me)], ['ack', () => A.ack(b.at(at), me, 'all')], ['takeover', () => A.takeover(b.at(at), 'w2', 1)], ['send-check', () => A.sendCheck(b.at(at), me, 's-x', 'x')]]) assert.equal(codeOf(fn), A.EXIT.DEGRADED, name)
+  const ins = A.insurance(b.at(at))
+  assert.deepEqual([ins.exit, ins.action], [A.EXIT.DEGRADED, 'none'])
+  assert.match(ins.line, /^총괄 경보 보험: 저하 — 발송 기록\(alerts\.log\) 복구 실패\(격리 파일 이름이 모두 쓰임\) — 발송 판정 중단 · 발송 기록\(alerts\.log\)에 깨진 줄 1개/)
+  assert.equal(readFileSync(logPath, 'utf8'), torn); assert.equal(readdirSync(join(b.dir, 'events')).length, eventsBefore)
+  for (const t of QUAR_TAILS) assert.equal(readFileSync(join(b.dir, `alerts.log.quarantine-${stamp(at)}${t}`), 'utf8'), 'keep')
+  assert.equal(b.held('loop.lock'), false); assert.equal(b.held('alerts.lock'), false); assert.equal(JSON.parse(readFileSync(join(b.dir, 'loop.json'), 'utf8')).owner, 'w1')
+  // 다음 호출(다른 시각)에는 복구돼 그대로 나간다
+  assert.equal(A.check(b.at(at + 1), me).newEvents.length, 1)
+  const sb = A.sendBegin(b.at(at + 1), me)
+  assert.equal(sb.action, 'send'); assert.ok(sb.text.endsWith(` · ${A.RECOVERY_NOTICE}`))
+  // 복구 때 끝부분만 읽는 함수 — 잘린 첫 줄은 버린다(아주 큰 기록도 최근 줄을 건진다)
+  const f = join(b.root, 'tail.txt'); writeFileSync(f, 'aaaa\nbbbb\ncccc\n')
+  assert.equal(A.tailText(f, 7), 'cccc\n'); assert.equal(A.tailText(f, 100), 'aaaa\nbbbb\ncccc\n')
+})
+
+test('발송 직전 확인은 장부 상태를 본다(3차 sol high) — send-begin 뒤 기록이 손상되면: 못 읽거나 복구가 안 되면 코드 6 · 복구되면 이어 간다 · 기록에서 그 시도가 사라졌으면 푸시하지 않는다', () => {
+  const b = box(); b.fresh(0)
+  take(b.at(0), 'w1'); const me = owner('w1', 1)
+  b.nh('pa', 1, [item('pa', 0)]); A.check(b.at(1), me)
+  const sb = A.sendBegin(b.at(1), me)
+  const logPath = join(b.dir, 'alerts.log'); const good = readFileSync(logPath, 'utf8')
+  const sc = (min) => A.sendCheck(b.at(min), me, sb.sendId, sb.attempt)
+  assert.equal(sc(1.1).go, true)
+  // ① 기록을 못 읽게 됨(같은 이름의 폴더로 흉내) → 코드 6 · 푸시하지 않는다(옛 판은 잠금만 보고 go:true 였다)
+  rmSync(logPath); mkdirSync(logPath)
+  const blind = sc(1.2)
+  assert.deepEqual([blind.go, blind.exit], [false, A.EXIT.DEGRADED]); assert.match(blind.why, /읽지 못함.*푸시하지 않는다$/)
+  rmSync(logPath, { recursive: true }); writeFileSync(logPath, good)
+  // ② 깨진 줄이 끼어들었는데 복구도 안 됨(그 초의 격리 이름이 모두 쓰임) → 코드 6
+  appendFileSync(logPath, '{ 깨진 줄\n')
+  for (const t of QUAR_TAILS) writeFileSync(join(b.dir, `alerts.log.quarantine-${stamp(1.3)}${t}`), 'keep')
+  const bad = sc(1.3)
+  assert.deepEqual([bad.go, bad.exit], [false, A.EXIT.DEGRADED]); assert.match(bad.why, /복구 실패/)
+  for (const t of QUAR_TAILS) rmSync(join(b.dir, `alerts.log.quarantine-${stamp(1.3)}${t}`))
+  // ③ 복구되면 — 이 시도의 「보내는 중」 줄이 살아 있으므로 그대로 보낸다
+  const ok = sc(1.4)
+  assert.deepEqual([ok.go, ok.exit], [true, 0]); assert.equal(quar(b).length, 1); assert.equal(A.readAlertLog(logPath).state, 'ok')
+  // ④ 그 시도의 「보내는 중」 줄 자체가 깨져 사라졌으면 → 기록에 없는 푸시는 내보내지 않는다(코드 4 · send-begin 부터 다시)
+  writeFileSync(logPath, readFileSync(logPath, 'utf8').split('\n').map((l) => (l.includes('"pending":true') ? '{ 깨진 시작 줄' : l)).join('\n'))
+  const gone = sc(1.5)
+  assert.deepEqual([gone.go, gone.exit], [false, A.EXIT.BUSY]); assert.match(gone.why, /발송 기록에 이 시도가/)
+})
+
+test('인계는 기록 먼저 → 세대 파일(3차 sol high) — 어느 쪽이 끊겨도 다음 호출이 세대 파일과 인계 기록을 맞춘다', () => {
+  // ① 세대 파일을 못 바꾸고 끊긴 인계(loop.json 자리에 폴더 = 쓰기 실패 흉내) → 인계 기록은 이미 있다 → 다음 호출이 그 줄대로 세대 파일을 만든다
+  const b = box(); b.fresh(0)
+  mkdirSync(join(b.dir, 'loop.json'), { recursive: true })
+  assert.notEqual(exitOf(() => A.takeover(b.at(0), 'w1', 0)), 0)
+  assert.deepEqual(b.log().map((l) => [l.type, l.gen, l.owner]), [['takeover', 1, 'w1']])
+  rmSync(join(b.dir, 'loop.json'), { recursive: true })
+  const st = A.status(b.at(1))
+  assert.deepEqual([st.currentGen, st.loop.gen, st.loop.owner, st.loop.unsynced], [1, 1, 'w1', true]); assert.equal(existsSync(join(b.dir, 'loop.json')), false) // status 는 읽기만
+  const again = A.takeover(b.at(1), 'w1', 0) // 같은 창이 다시 부르면 그대로 이어진다(「이미 물러난 세션」으로 막히지 않는다)
+  assert.deepEqual([again.ok, again.gen, again.changed], [true, 1, false])
+  const lj = JSON.parse(readFileSync(join(b.dir, 'loop.json'), 'utf8'))
+  assert.deepEqual([lj.gen, lj.owner, lj.startedAt, lj.heartbeatAt], [1, 'w1', iso(T0), iso(T0)]) // 심박은 인계 시각 그대로(살아 있는 루프로 꾸미지 않는다)
+  assert.equal(b.log().filter((l) => l.type === 'takeover').length, 1); assert.equal(A.status(b.at(1)).loop.unsynced, undefined)
+  assert.equal(A.loopStart(b.at(1), owner('w1', 1)).ok, true)
+  // ② 다른 창의 인계가 세대 파일 앞에서 끊겼다(인계 줄만 있다) → 옛 창은 다음 호출에서 물러나고(쓰지 못한다), 그 창은 다시 불러 잇는다
+  appendFileSync(join(b.dir, 'alerts.log'), `${JSON.stringify({ at: iso(T0 + 2 * MIN), type: 'takeover', gen: 2, owner: 'w2' })}\n`)
+  b.nh('pa', 3, [item('pa', 2.5)])
+  assert.equal(A.check(b.at(3), owner('w1', 1)).exit, A.EXIT.NOT_OWNER); assert.equal(existsSync(join(b.dir, 'events')), false)
+  const lj2 = JSON.parse(readFileSync(join(b.dir, 'loop.json'), 'utf8'))
+  assert.deepEqual([lj2.gen, lj2.owner, lj2.heartbeatAt], [2, 'w2', iso(T0 + 2 * MIN)])
+  const mine = A.takeover(b.at(3), 'w2', 1)
+  assert.deepEqual([mine.ok, mine.gen, mine.changed], [true, 2, false])
+  assert.equal(A.check(b.at(3), owner('w2', 2)).newEvents.length, 1)
+  // ③ 반대쪽 — 세대 파일이 인계 기록보다 앞서 있다(인계 줄이 빠짐) → 다음 쓰는 명령이 인계 줄을 채운다
+  writeFileSync(join(b.dir, 'loop.json'), JSON.stringify({ schema: 'orch-loop/1', gen: 3, owner: 'w3', startedAt: iso(T0 + 4 * MIN), heartbeatAt: iso(T0 + 4 * MIN), hb: iso(T0 + 4 * MIN) }))
+  assert.equal(A.status(b.at(5)).currentGen, 3)
+  assert.equal(A.check(b.at(5), owner('w3', 3)).ok, true)
+  assert.deepEqual(b.log().filter((l) => l.type === 'takeover').map((l) => [l.gen, l.owner, l.at, !!l.repaired]).at(-1), [3, 'w3', iso(T0 + 4 * MIN), true])
+  assert.equal(A.takeover(b.at(5), 'w2', 3).exit, A.EXIT.NOT_OWNER) // 물러난 창은 다시 들어오지 못한다
+  // ④ 인계 기록을 못 쓰면 세대 파일도 바꾸지 않는다(옛 순서는 세대 파일만 새 세대가 됐다) — alerts.log 가 다른 파일의 하드링크라 쓰기가 거부되는 경우
+  const c = box(); c.fresh(0); take(c.at(0), 'w1')
+  const cLog = join(c.dir, 'alerts.log'); const victim = join(c.root, 'elsewhere.log')
+  copyFileSync(cLog, victim); rmSync(cLog)
+  let linked = true
+  try { linkSync(victim, cLog) } catch { linked = false }
+  if (!linked) return // 하드링크가 안 되는 파일 시스템
+  const loopBefore = readFileSync(join(c.dir, 'loop.json'), 'utf8')
+  assert.equal(exitOf(() => A.takeover(c.at(1), 'w2', 1)), A.EXIT.REFUSED)
+  assert.equal(readFileSync(join(c.dir, 'loop.json'), 'utf8'), loopBefore); assert.equal(A.status(c.at(1)).currentGen, 1)
+  assert.equal(A.check(c.at(1), owner('w1', 1)).exit, 0) // 옛 주인이 그대로 주인이다
 })

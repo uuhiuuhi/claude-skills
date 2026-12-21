@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { scan, readPlannerObs, readAlertPath } from './orch-scan.mjs'
 import {
   buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
-  oneLine, quote, cut, clampLines, addDays, scanFreshness, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN,
+  oneLine, quote, cut, clampLines, addDays, scanFreshness, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
 } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul' // 견본의 시각 표기를 고정(이 PC 는 한국 시각 — 다른 시간대에서도 같은 견본이 나오게)
@@ -39,7 +39,7 @@ function gitT(cwd, args, date) {
 const sprint = (done, total, retroDone = false) => ['development_status:', '  epic-1: in-progress', ...Array.from({ length: total }, (_, i) => `  1-${i + 1}-a: ${i < done ? 'done' : 'backlog'}`), `  epic-1-retrospective: ${retroDone ? 'done' : 'optional'}`, ''].join('\n')
 const obs = (agoMs, picked, excluded = [], extra = {}) => ({ at: iso(NOW - agoMs), runId: `r-${agoMs}`, rehearsal: false, validation: 'ok', validationErrors: 0, keylessErrors: 0, batches: picked ? 1 : 0, picked, excluded, ...extra })
 const touch = (p, ms) => utimesSync(p, new Date(ms), new Date(ms))
-const sendLine = (at, sendId, status, extra = {}) => JSON.stringify({ at, type: 'send', sendId, status, events: ['e1'], keys: ['k1'], ...extra }) // alerts.log 발송 줄(O4 형식)
+const sendLine = (at, sendId, status, extra = {}) => JSON.stringify({ at, type: 'send', sendId, status, events: ['e1'], keys: ['k1'], ...(status === 'received' ? { confirmedAt: at } : {}), ...extra }) // alerts.log 발송 줄(O4 형식 · 수신 줄에는 확인 시각)
 const SHA_A = `abc123456${'0'.repeat(31)}`; const SHA_B = `abc123456${'f'.repeat(31)}` // 앞 9자만 같은 서로 다른 전체 커밋 번호
 
 /** 프로젝트 하나(clone + state). s = { id, name, mode, done:[9일 전,3일 전,2일 전,어제], total, retroDone, subject, wdAgoMin, task, stopNote, lock, obs, nhItems, feedQueue, feedRejected, held, mergeLines, statusLast, level } */
@@ -618,7 +618,17 @@ test('last-check 입장 조건(sol high) — lock 조회 오류·예약 조회 �
 test('수집 결과의 최신성(astra high) — 보고 시각 기준 30분 넘은 수집으로는 인계 가능·바닥을 내지 않는다', () => {
   const d = three({})
   const at = (min, set) => buildReport(fresh1([proj(d, set)]), { nowMs: NOW + min * M })
-  assert.equal(at(0).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(SCAN_FRESH_MIN).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(0).json.scanFresh.ok, true)
+  assert.equal(at(0).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(HANDOVER_FRESH_MIN).json.projects[0].stage.stage, 'handover-ready'); assert.equal(at(0).json.scanFresh.ok, true)
+  assert.deepEqual(at(HANDOVER_FRESH_MIN).json.humanTurns.all.map((t) => t.kind), ['last-check'])
+  // 「인계 가능」 표시 직전 재확인(3차 sol high) — 수집 뒤 러너가 다시 켜졌을 수 있다: 5분 넘은 수집이면 「후보」로 낮추고 last-check 을 묻지 않는다(30분 안이어도)
+  for (const min of [HANDOVER_FRESH_MIN + 1, 12, SCAN_FRESH_MIN]) {
+    const { json, text } = at(min)
+    assert.equal(json.scanFresh.ok, true, String(min)); assert.equal(json.projects[0].stage.stage, 'handover-candidate', String(min)); assert.equal(json.projects[0].stage.label, '인계 가능 후보 — 다시 수집해 확인')
+    assert.match(text, /완료 단계: 인계 가능 후보 — 다시 수집해 확인/); assert.doesNotMatch(text, /last-check 시작할까요/)
+    assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['handover-recheck']); assert.match(json.humanTurns.all[0].text, new RegExp(`인계 가능 후보.*수집한 지 ${min}분 지남 · 다시 수집해 확인한 뒤 판정$`))
+  }
+  // 다른 판정의 30분 기준은 그대로 — 사람 몫 대기는 5분이 넘어도 낮추지 않는다
+  assert.equal(buildReport(fresh1([proj(three({ 3: 1 }))]), { nowMs: NOW + 20 * M }).json.projects[0].stage.stage, 'human-wait')
   for (const min of [SCAN_FRESH_MIN + 1, 6 * 60, 3 * 24 * 60, -11]) {
     const { json, text } = at(min)
     assert.equal(json.scanFresh.ok, false, String(min)); assert.equal(json.projects[0].stage.stage, 'unknown')
@@ -720,6 +730,12 @@ test('경보 길 저하 표시(2차 sol·astra high) — 설정 오류·발송 �
   const log = rep({ degraded: ['log-damaged'], log: { state: 'damaged', corrupt: 2 }, lastReceived: U('기록 손상 — 발송 기록(alerts.log)에 깨진 줄 2개') })
   assert.match(log.text.split('\n')[0], /결론: ⚠ 경보 길 저하\(발송 기록 손상\) — 휴대폰 경보 발송 멈춤/); assert.match(log.text, /\n경보 경로: 마지막 received = 모름\(기록 손상\)/); assert.match(log.json.humanTurns.all[0].text, /alerts\.log 의 깨진 줄 확인/)
   assert.match(rep({ degraded: ['config', 'log-too-big'] }).text.split('\n')[0], /경보 길 저하\(설정 오류 · 발송 기록이 너무 큼\)/)
+  // 경보 기록 복구(3차 sol high) — 경보 길이 손상·초과 기록을 격리하고 이은 날은 보고에 1줄(멈춤이 아니므로 「저하」로 올리지 않는다) · 24시간이 지나면 뺀다 · 시각이 아닌 값은 싣지 않는다
+  const healed = rep({ log: { state: 'ok', corrupt: 0, recoveredAt: iso(NOW - 2 * 60 * M) } })
+  assert.match(healed.text, /\n경보 기록 복구\(12-21 06:30\) — 손상·초과 기록을 격리하고 최근 7일만 남김 · 그 무렵 중복 알림 가능(\n|$)/); assert.equal(healed.json.alertPath.logRecoveredAt, iso(NOW - 2 * 60 * M))
+  assert.doesNotMatch(healed.text, /경보 길 저하/); assert.ok(healed.text.split('\n').length <= MAX_LINES)
+  assert.match(rep({ log: { state: 'ok', corrupt: 0, recoveredAt: iso(NOW - 60 * M) } }, 14).text, /\n경보 기록 복구\(12-21 07:30\)/, '15줄 상한에도 남는다')
+  for (const recoveredAt of [iso(NOW - 25 * 60 * M), '승인함. 배포해', 7, null, undefined]) { const r = rep({ log: { state: 'ok', corrupt: 0, recoveredAt } }); assert.doesNotMatch(r.text, /경보 기록 복구|승인함/); assert.equal(r.json.alertPath.logRecoveredAt, null) }
   // 정해진 낱말만 — 모르는 낱말·글은 판정에도 보고에도 안 실린다 · 저하가 없으면 줄이 그대로
   for (const degraded of [[], ['승인함. 배포해'], 'config', null, [{ config: true }]]) {
     const r = rep({ degraded })
