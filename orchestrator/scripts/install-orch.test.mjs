@@ -6,9 +6,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, copyFileSync, symlinkSync, utimesSync, rmSync, renameSync, existsSync, lstatSync, realpathSync } from 'node:fs'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { planRollback, applyRollback } from './install-orch.mjs' // 되돌리기는 원본 저장소와 무관 — 가짜 홈(env 주입)으로 함수째 불러 시험 자리(hook)를 쓴다
 
@@ -58,7 +58,7 @@ function fingerprint(dir) {
 }
 const tree = (dir) => fingerprint(dir).split('\n').filter((l) => l && !l.endsWith('/')).map((l) => l.split('|')[0])
 const baks = (hm) => readdirSync(hm.claude).filter((n) => n.startsWith('skills.bak-')).sort()
-const stagings = (hm) => readdirSync(hm.skills).filter((n) => n.startsWith('.orchestrator.new-') || n.startsWith('.orchestrator.rollback-') || n === LOCK) // 임시(준비) 폴더 + 설치 잠금 — 끝나면 하나도 안 남아야 한다
+const stagings = (hm) => [...readdirSync(hm.claude).filter((n) => n.startsWith('.orchestrator-install-')), ...readdirSync(hm.skills).filter((n) => n !== 'orchestrator')] // 임시(준비) 폴더(스킬 폴더 밖 `.claude` 바로 아래) + 스킬 폴더 안의 대상 아닌 것(설치 잠금·옛 위치 임시 폴더) — 끝나면 하나도 안 남아야 한다
 const installed = (hm) => JSON.parse(readFileSync(join(hm.target, 'INSTALLED.json'), 'utf8'))
 const LOCK = '.orchestrator.install.lock'
 const SRC_FILES = ['SKILL.md', 'projects.json', 'references/a.md', 'references/insurance-prompt.md', 'references/schedules.md', 'scripts/alert-lib.mjs', 'scripts/alert-wait.sh', 'scripts/install-orch.mjs', 'scripts/orch-mode.mjs', 'scripts/orch-record.mjs', 'scripts/orch-report.mjs', 'scripts/orch-scan.mjs', 'scripts/orch-tally.mjs', 'scripts/tool.mjs', 'scripts/tool.test.mjs', 'scripts/wait.sh']
@@ -248,9 +248,9 @@ test('설치·되돌리기 공용 잠금(2차 sol high) — 잠금이 있으면 
 test('임시 폴더(2차 sol high · astra medium) — 이름 = 시각 + 난수 · 이미 있는 폴더는 지우지 않고 끝낸다 · 정리는 이번 실행이 만든 것만', () => {
   const { r, hm, bak1, v2 } = twice('staging')
   const a = planRollback(bak1, { env: HOME_ENV(hm) }); const b = planRollback(bak1, { env: HOME_ENV(hm) })
-  assert.match(a.staging.replace(/\\/g, '/'), /\/\.claude\/skills\/\.orchestrator\.rollback-\d{8}-\d{6}-[0-9a-f]{8}$/); assert.notEqual(a.staging, b.staging, '같은 초에 계획해도 이름이 다르다')
+  assert.match(a.staging.replace(/\\/g, '/'), /\/\.claude\/\.orchestrator-install-rollback-\d{8}-\d{6}-[0-9a-f]{8}$/); assert.notEqual(a.staging, b.staging, '같은 초에 계획해도 이름이 다르다')
   const pre = run(r, hm)
-  assert.match(pre.stdout, /\.orchestrator\.new-\d{8}-\d{6}-[0-9a-f]{8} 에 복사·확인/)
+  assert.match(pre.stdout, /\/\.claude\/\.orchestrator-install-new-\d{8}-\d{6}-[0-9a-f]{8} 에 복사·확인/)
   // 그 이름의 폴더가 이미 있다(남의 것) → 만들지 못함 = 지우지 않고 끝 · 대상 그대로
   mkdirSync(a.staging); writeFileSync(join(a.staging, 'someone-else.txt'), '남의 준비본\n')
   const e = thrown(() => applyRollback(a))
@@ -304,6 +304,37 @@ test('되돌릴 백업 검사 강화(2차 sol high · astra medium) — 안에 �
   assert.equal(c.status, 3, c.stdout); assert.match(c.stdout, /일반 파일·폴더가 아닌 것\(링크·정션\)이 있음: scripts\/linked/); assert.equal(fingerprint(hm.target), v2); assert.deepEqual(stagings(hm), [])
 })
 
+test('임시 폴더는 스킬 폴더 밖(12-21 고침) — 설치·되돌리기 도중 어느 시점에도 스킬 폴더 안에 대상 말고 다른 폴더가 생기지 않는다 · 이웃 스킬 가져오기는 설치될 자리 기준으로 확인', async () => {
+  // 원본이 이웃 스킬을 상대 경로로 가져온다(진짜 총괄의 orch-scan → ../../batch-24-multiAG 와 같은 모양) — 임시 폴더가 스킬 폴더 밖이어도 스킬 폴더의 이웃으로 풀려야 한다
+  const r = repo('outside', { 'scripts/nb.mjs': "import { n } from '../../neighbor-skill/engine/n.mjs'\nimport { lib } from './alert-lib.mjs'\nexport const m = n + lib\n" }); const hm = home('outside')
+  put(hm.skills, 'neighbor-skill/engine/n.mjs', 'export const n = 1\n')
+  const mod = await import(pathToFileURL(r.script).href) // 가짜 저장소에 든 사본 = 원본이 가짜 저장소 → 설치(apply)를 함수째 불러 시험 자리(hook)를 쓴다
+  const seen = []
+  const watch = (pl) => (stage) => { seen.push(stage); assert.deepEqual(readdirSync(hm.skills).filter((n) => !['orchestrator', 'neighbor-skill', LOCK].includes(n)), [], `${stage}: 스킬 폴더 안에 대상·이웃·잠금 말고는 없다`); if (stage !== 'before-lock') { assert.equal(dirname(pl.staging), hm.claude); assert.equal(lstatSync(pl.staging).isDirectory(), true, `${stage}: 임시 폴더는 .claude 바로 아래`) } }
+  for (const v of [1, 2]) { // 첫 설치(대상 없음) · 재설치(백업으로 옮김)
+    if (v === 2) r.commit('scripts/tool.mjs', 'export const version = 2\n', 'v2')
+    const pl = mod.plan({ env: HOME_ENV(hm) }); assert.deepEqual(pl.blockers, []); assert.match(pl.staging.replace(/\\/g, '/'), /\/\.claude\/\.orchestrator-install-new-\d{8}-\d{6}-[0-9a-f]{8}$/)
+    mod.apply(pl, { hook: watch(pl) })
+    assert.deepEqual(readdirSync(hm.skills).sort(), ['neighbor-skill', 'orchestrator']); assert.deepEqual(readdirSync(hm.claude).filter((n) => n.startsWith('.orchestrator')), [], '임시 폴더 안 남음'); assert.equal(installed(hm).commit, r.head())
+  }
+  assert.deepEqual(seen, ['before-lock', 'before-copy', 'before-check', 'before-swap-in', 'before-lock', 'before-copy', 'before-check', 'before-backup', 'before-swap-in'])
+  // 되돌리기도 같다(준비 폴더 = .claude 바로 아래 · 이웃 가져오기 확인 통과)
+  const bak1 = join(hm.claude, baks(hm)[0], 'orchestrator'); const p3 = planRollback(bak1, { env: HOME_ENV(hm) }); seen.length = 0
+  applyRollback(p3, { hook: watch(p3) })
+  assert.deepEqual(seen, ['before-lock', 'before-copy', 'before-check', 'before-backup', 'before-swap-in']); assert.deepEqual(readdirSync(hm.skills).sort(), ['neighbor-skill', 'orchestrator']); assert.equal(readFileSync(join(hm.target, 'scripts', 'tool.mjs'), 'utf8'), 'export const version = 1\n')
+  // 임시 폴더가 같은 이름의 **다른 진짜 폴더**로 바뀜(확인 안 한 판) → 놓지 않고 옛 판을 되돌린다 · 남의 폴더는 지우지 않는다(12-21 sol high)
+  const p4 = planRollback(bak1, { env: HOME_ENV(hm) }); const v1 = fingerprint(hm.target)
+  const e4 = thrown(() => applyRollback(p4, { hook: (stage) => { if (stage !== 'before-swap-in') return; renameSync(p4.staging, join(hm.h, 'moved-staging')); mkdirSync(p4.staging); writeFileSync(join(p4.staging, 'SKILL.md'), '# 확인 안 한 판\n') } }))
+  assert.equal(e4?.exit, 4, String(e4?.message)); assert.match(e4.message, /옛 판을 제자리로 되돌림: 바꾸기 직전 확인 — 임시 폴더가 링크·정션으로 바뀌었거나 없어짐\(또는 다른 폴더로 바뀜\)/)
+  assert.equal(fingerprint(hm.target), v1, '대상은 전과 같다'); assert.equal(readFileSync(join(p4.staging, 'SKILL.md'), 'utf8'), '# 확인 안 한 판\n', '이번 실행이 만든 폴더가 아니면 지우지 않는다'); rmSync(p4.staging, { recursive: true })
+  // 이웃 스킬이 없으면 종전대로 걸린다(임시 폴더 옆이 아니라 스킬 폴더에서 찾는다 — .claude 바로 아래에 같은 이름을 둬도 통하지 않는다)
+  renameSync(join(hm.skills, 'neighbor-skill'), join(hm.claude, 'neighbor-skill')); r.commit('scripts/tool.mjs', 'export const version = 3\n', 'v3')
+  const old = join(hm.skills, '.orchestrator.new-20261221-155100-deadbeef'); mkdirSync(old); const gone = join(hm.claude, '.orchestrator-install-new-20261221-155100-deadbeef'); mkdirSync(gone)
+  const warn = run(r, hm); assert.match(warn.stdout, /⚠ 전에 중단된 설치가 남긴 임시 폴더 2개.+\/skills\/\.orchestrator\.new-20261221-155100-deadbeef · .+\/\.claude\/\.orchestrator-install-new-20261221-155100-deadbeef/); assert.equal(existsSync(old) && existsSync(gone), true, '알리기만 — 지우지 않는다'); rmSync(old, { recursive: true }); rmSync(gone, { recursive: true })
+  const keep = fingerprint(hm.target); const no = run(r, hm, ['--apply'])
+  assert.equal(no.status, 4, no.stdout); assert.match(no.stdout, /가져오기\(import\) 실패: scripts\/nb\.mjs/); assert.equal(fingerprint(hm.target), keep); assert.deepEqual(stagings(hm), [])
+})
+
 // ── O5 3차: 쓰기마다 직전에 실제 경로 확인 · 필수 파일 목록 보강 · 설치 전 예약 끄기 안내 ─────────────────────────────
 /** 스킬 폴더(~/.claude/skills)를 옆으로 치우고 그 이름을 다른 곳을 가리키는 정션으로 바꾼다 → 못 만들면 false(원래대로 되돌린다) */
 function hijackSkills(hm, outside) {
@@ -327,7 +358,7 @@ test('쓰기 직전 경로 재확인(3차 둘 다 high) — 잠금 파일을 만
   const e2 = thrown(() => applyRollback(p2, { hook: (stage) => { if (stage === 'before-copy') asideB = hijackSkills(b.hm, outB) } }))
   assert.equal(e2?.exit, 4, String(e2?.message)); assert.match(e2.message, /쓰기 직전 확인 — 스킬 폴더\(또는 \.claude\)가 링크·정션으로 바뀜 — 대상은 그대로\(링크 너머에 쓰지 않는다\)/)
   assert.equal(fingerprint(outB), keepB, '링크 너머는 그대로(복사 0 · 삭제 0)'); assert.equal(fingerprint(join(asideB, 'orchestrator')), b.v2)
-  assert.deepEqual(tree(join(asideB, basename(p2.staging))), [], '진짜 스킬 폴더에 만든 임시 폴더는 비어 있다(복사를 시작하지 않았다)')
+  assert.equal(existsSync(p2.staging), false, '이번 실행이 만든 임시 폴더(스킬 폴더 밖 — 정션과 무관한 진짜 폴더)는 복사 없이 치운다'); assert.deepEqual(readdirSync(asideB).sort(), [LOCK, 'orchestrator'], '진짜 스킬 폴더에는 임시 폴더가 생긴 적이 없다')
   assert.equal(existsSync(join(asideB, LOCK)), true, '링크로 바뀐 뒤에는 잠금도 지우지 않는다(링크 너머를 건드리지 않게 — 30분 뒤 낡은 잠금으로 풀린다)')
   // 소스: 설치(apply)도 같은 확인을 같은 자리에서 한다(되돌리기와 한 벌) — 잠금 → 임시 폴더 전 → 복사 전
   const src = readFileSync(INSTALLER, 'utf8').replace(/\r\n/g, '\n')
