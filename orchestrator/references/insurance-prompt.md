@@ -70,7 +70,7 @@ LIB = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
 | 기록(`alerts.log`)·사건 폴더를 못 읽음 | 종료 코드 6 · `action:"none"` · `line` = 「총괄 경보 보험: 저하 — …」(빈 이력으로 보고 다시 보내지 않는다) |
 
 ## 합칠 때·O5 에서 확인할 것
-- **주 1회 모드 집계(N9)는 아직 지시문에 넣지 않았다** — 파이프를 받는 `orch-record.mjs`(O3)가 이 갈래에 없고, `orch-scan.mjs --no-devstatus` 만으로는 원격 조회까지 돈다. O3 를 합칠 때 「1번 출력의 reasons 에 weekly-mode 가 있으면 결정 대기 수를 그날 기록에 남긴다」 한 단계를 O3 의 `orch-record.mjs` 사용법(로컬 관측만 읽는 경로 · 실제 정지 푸시/시험 구분)에 맞춰 더하고, **기록이 실패하면 마지막 한 줄에 「집계 기록 실패」를 적게** 한다. 그 전에는 주 1회 모드로 전환하지 않는다. `LIB insurance` 출력의 `needsHumanActive`(활성 사람 필요 항목 수)도 재료로 쓸 수 있다.
+- **주 1회 모드 집계(N9)는 아직 지시문에 넣지 않았다** — O3(`orch-record.mjs`)는 12-21 합쳤지만, `orch-record.mjs` 는 파이프 입력·결정 대기 수 칸이 없고 `orch-scan.mjs --no-devstatus` 만으로는 원격 조회까지 돈다. O5 에서 「1번 출력의 reasons 에 weekly-mode 가 있으면 결정 대기 수를 그날 기록에 남긴다」 한 단계를 O3 의 `orch-record.mjs` 사용법(로컬 관측만 읽는 경로 · 실제 정지 푸시/시험 구분)에 맞춰 더하고, **기록이 실패하면 마지막 한 줄에 「집계 기록 실패」를 적게** 한다. 그 전에는 주 1회 모드로 전환하지 않는다. `LIB insurance` 출력의 `needsHumanActive`(활성 사람 필요 항목 수)도 재료로 쓸 수 있다.
 - 주 1회 모드 직접 확인 1회 비용은 등록 뒤 실측한다(N8 — O0 에서는 orch-scan 이 없어 못 쟀다).
 - 정상 회차 = Bash 1번(O0 실측: 하이쿠 환산 약 13.7만 토큰 · 2시간 간격 하루 ≤ 주간 약 0.84%). 발송 회차는 경보 1건에 Bash 3번(send-begin · send-check · send-finish) + 푸시 1번.
 - 도구 승인 목록: Bash(위 LIB 명령 다섯 가지) · 푸시 알림. `orch-level.json`·러너 폴더·일반 대기열 쓰기가 없어야 한다.

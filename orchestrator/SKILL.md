@@ -41,7 +41,12 @@ main 푸시 · 배포 · 운영 DB · 외부 발송 · 결제 · 비밀값 · **
 
 `<skill>` = 이 스킬 폴더 · `<임시>` = 이 창의 임시 폴더(총괄 폴더·러너 폴더 아님).
 
-① **경보 루프 기동(O4)** — 창의 첫 동작. `<skill>/scripts/alert-wait.sh` 가 **아직 없으면 건너뛴다**(보고의 경보 줄이 「경보 경로 = 모름(O4 전 …)」으로 나온다).
+① **경보 루프 기동(O4)** — 창의 첫 동작(새 창에서 한 번만). 명령·끝줄별 할 일·발송 덩어리의 정본 = `references/alert-path.md` 「창이 부르는 명령」 — 여기엔 요약만 둔다(`LIB` = `node <skill>/scripts/alert-lib.mjs` · `S` = 이 창 세션 id):
+1. `LIB status` → `currentGen` 을 `N` 으로(`null` 이면 인계하지 않고 보고 맨 위에 「경보 길 저하」).
+2. `LIB takeover --owner S --expect-gen N` → 출력 `gen` = `G`(종료 코드 3 = 다른 새 창이 먼저 인계 → 루프를 켜지 않는다).
+3. Bash 백그라운드(`timeout: 7200000`)로 `ALERT_WAIT_MAX_MIN=110 bash <skill>/scripts/alert-wait.sh S G`.
+4. 루프가 끝나 깨어나면 끝줄대로 — 사건이면 `send-begin` → `send-check`(`go:true` 일 때만) → 푸시 도구에 `text` 글자 그대로 → `send-finish` → 반복 → `ack --all` → 3 으로 다시 켜기. `ALERT-WAIT-RETIRED` 면 아무것도 하지 않는다.
+`<skill>/scripts/alert-wait.sh` 가 없는 설치본이면 건너뛴다(보고의 경보 줄이 「모름」으로 나온다).
 
 ② **상태 수집** — 스크립트는 러너·총괄 폴더에 아무것도 쓰지 않는다(쓰기 0) · 약 1분. 결과를 받는 `<임시>/orch-scan.json` 은 이 창의 임시 폴더에만 두고 창이 끝나면 버린다:
 ```
@@ -69,7 +74,7 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 ```
 - **남은 일 메모는 명령줄에 글로 붙이지 않는다** — 파일 쓰기 도구로 `<임시>/orch-notes.txt` 에 한 줄에 하나씩(10줄까지) 적고 경로만 넘긴다. 읽은 문장(needs-human·일지·인수인계)을 옮겨 적을 때도 같다 — 명령줄에는 경로와 숫자만 둔다(셸이 그 글을 해석할 틈을 주지 않는다).
 - **👤 이 이 창에 말을 걸 때마다** 답한 뒤 `--user-turns <오늘 누적 횟수>` 로 다시 돌린다(같은 날은 합쳐지고 관측은 중복되지 않는다). 다음 날 창이 이 숫자로 P6 를 센다.
-- 경보 푸시 횟수는 O4 뒤에 `--real-pushes N --test-pushes N`(실제 정지 푸시와 시험 푸시를 따로). O4 전에는 주지 않는다 = 「모름」.
+- 경보 푸시 횟수 = `LIB status` 출력의 `statsToday.real.pushes` · `statsToday.test.pushes` 를 `--real-pushes N --test-pushes N` 으로 넘긴다(실제 정지 푸시와 시험 푸시를 따로). `statsToday` 가 `null`(기록을 못 읽음)이면 주지 않는다 = 「모름」.
 - 스크립트가 거부(종료 코드 2)하면 손으로 대신 쓰지 않는다 — 사유를 보고에 적는다(출력의 `wrote` 에 파일이 있으면 그 파일만 바뀐 상태다 — 그것도 함께 적는다).
 
 ## 4. 판정 (스크립트가 내고, 창은 읽어 준다)
@@ -92,8 +97,10 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 | `scripts/needs-human-lib.mjs` | `needs-human.json` 읽기 계약·검사기(읽기 전용) |
 | `scripts/orch-report.mjs` | 보고 초안 + 판정(완료 단계·바닥·P6·👤 차례) — 쓰기 0 · `--json` 으로 판정 구조 |
 | `scripts/orch-record.mjs` | `~/.orchestrator/`(고정) 안 인수인계·날짜별 기록 쓰기(경로·링크 검사 · 러너 폴더 목록을 못 읽으면 중단 · 임시 파일 → 이름 바꾸기) |
-| `scripts/*.test.mjs` | `node --test orchestrator/scripts/orch-report.test.mjs orchestrator/scripts/orch-record.test.mjs` (+ `orch-scan` · `needs-human-lib`) |
+| `scripts/alert-lib.mjs` · `scripts/alert-wait.sh` | 경보 길(O4) — 사건·발송 덩어리·세대·잠금(LLM 0) · 토큰 0 대기 루프 |
+| `scripts/*.test.mjs` | `node --test orchestrator/scripts/*.test.mjs`(폴더 지정 X — 파일 목록으로) |
 | `references/report-format.md` · `completion-stages.md` · `p6-cadence.md` · `weekly-proposal.md` | 보고 틀 · 완료 단계 판정표 · 보고 주기 규칙 · 주간 제안서 틀 |
 | `references/samples/` | 보고 견본 4종(시험이 만든 출력과 같음) |
+| `references/alert-path.md` · `insurance-prompt.md` · `duet-setup.md` | 경보 길 명령 정본 · 「총괄 경보 보험」 예약 지시문 초안 · Duet 등록(O6) |
 
-아직 없는 것: 경보 루프·보험(O4) · 예약·`mode.json`(O5) · Duet 안내(O6) · 권한 1~3단계 동작·초안 요청서(O7).
+아직 없는 것: 예약 등록·`mode.json`·주 1회 모드 집계(O5) · 권한 1~3단계 동작·초안 요청서(O7). 실제 휴대폰 수신 2건·Duet 등록은 👤 확인 몫.
