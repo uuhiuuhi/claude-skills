@@ -1250,7 +1250,8 @@ function prepareWorker(stage, story, variant) {
     // 실행에는 객체를 통째로 넘기고 로그에는 display 만 쓴다.
     const effort = routingEnabled ? MODEL_CATALOG[formatModelSpec(spec)]?.effort : null;
     const versions = loadCodexModelVersions();
-    if (versions.missing.length) note(`[${story}][CODEX] 판 장부 못 읽음(${versions.missing.join('·')}) — 내장 최신값 사용(${versions.missing.map((f) => versions.map[f]).join('·')}) · 장부: ${versions.path}`);
+    const usedFam = /^gpt-\d+(?:\.\d+)*-(sol|astra|terra)$/.exec(spec.model || '')?.[1];
+    if (usedFam && versions.missing.includes(usedFam)) note(`[${story}][CODEX] 판 장부 못 읽음(${usedFam}) — 내장 최신값 ${versions.map[usedFam]} 사용 · 장부: ${versions.path}`);
     const built = buildCodexCommand({ bin: codexBin, role, cwd: process.cwd(), model: spec.model, modelVersions: versions.map, schemaPath, outFile, networkAccess: codexNetwork,
       reasoningEffort: effort ?? '' });
     return {

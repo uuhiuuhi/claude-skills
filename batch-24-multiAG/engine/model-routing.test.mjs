@@ -156,6 +156,7 @@ test('Codex -m uses the latest id from the version ledger, not the stale interna
   // 같은 계열(옛 이름 ↔ 최신 이름)은 실행 때 같은 id 라 교차가 아니다 · 다른 계열은 교차
   assert.equal(codexPairCross('codex:gpt-5.6-sol', 'codex:gpt-6.2-sol'), false);
   assert.equal(codexPairCross('codex:gpt-5.6-sol', 'codex:gpt-6-astra'), true);
+  assert.equal(codexPairCross('codex:gpt-5-codex', 'codex:gpt-5.3-codex'), true); // 장부 밖 이름은 전체 id 로 비교
 });
 test('provider-level exhaustion blocks every model from that provider', () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'routing-provider-exhausted-'));

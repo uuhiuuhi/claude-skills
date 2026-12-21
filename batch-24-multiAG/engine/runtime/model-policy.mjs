@@ -30,7 +30,7 @@ export function codexDevPolicy(policy = null) {
 export const codexDevAllowed = (risk, policy = null) => { const p = codexDevPolicy(policy); return p.enabled && Number(risk ?? 0) <= p.maxRisk; };
 /** codex 끼리의 교차 — 제공자가 같아도 **모델**이 다르면(sol ≠ astra) 다른 눈으로 인정한다. */
 /** codex 계열(sol·astra·terra) — 실행 때 같은 계열은 판 장부의 같은 최신 id 로 돌므로(2026-12-21) 이름이 아니라 계열로 비교한다. */
-export const codexFamily = (m) => { const c = canonicalModel(m); return /^codex:gpt-\d+(?:\.\d+)*-([a-z]+)$/.exec(c)?.[1] ?? c; };
+export const codexFamily = (m) => { const c = canonicalModel(m); const f = /^codex:gpt-\d+(?:\.\d+)*-(sol|astra|terra)$/.exec(c)?.[1]; return f ?? c; };
 export const codexPairCross = (a, b) => providerOf(canonicalModel(a)) === 'codex' && providerOf(canonicalModel(b)) === 'codex' && codexFamily(a) !== codexFamily(b);
 
 /** Claude 끼리의 교차 — 👤 2026-11-18 「코덱스 주간 한도 소진 · 코덱스 사용은 중단하고 fable 로 대체」.
@@ -148,7 +148,7 @@ export function selectModel({ role = 'dev', risk = 0, difficulty = 5, preferred 
     if (role === 'dev' && cc.enabled && meta.provider === 'claude' && !cc.dev.includes(model)) continue;
     // Review must be a different eye: a different provider, or — when Codex implements (codexDev) — a different Codex model,
     // or — when modelPolicy.claudeCross is on — its review model over a Claude model from its dev list (never the same model).
-    if (role === 'review' && previous && (model === previous || (crossProvider && meta.provider === providerOf(previous) && !(cd.enabled && codexPairCross(model, previous)) && !claudePairCross(claudeCross, previous, model)))) continue;
+    if (role === 'review' && previous && (model === previous || (meta.provider === 'codex' && providerOf(previous) === 'codex' && codexFamily(model) === codexFamily(previous)) || (crossProvider && meta.provider === providerOf(previous) && !(cd.enabled && codexPairCross(model, previous)) && !claudePairCross(claudeCross, previous, model)))) continue;
     return { model, ...meta, reason: model === initial ? 'requested-and-eligible' : 'policy-selection' };
   }
   return null; // Never silently lower the required quality or invent an available model.

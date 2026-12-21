@@ -19,7 +19,7 @@ import { readRecord } from './runtime/schema-migration.mjs';
 // 모든 함수는 순수·결정적이다(같은 입력 → 같은 출력).
 
 import { isValidModelSpec } from './plan-dag.mjs'
-import { canonicalModel, codexDevPolicy, codexPairCross, selectModel } from './runtime/model-policy.mjs'
+import { codexDevPolicy, codexFamily, codexPairCross, selectModel } from './runtime/model-policy.mjs'
 import { preferredDevProvider } from './runtime/stage-router.mjs'
 
 /** 모델 스펙의 프로바이더 — "codex"·"codex:m" 만 codex(엔진 parseModelSpec 과 같은 규칙) */
@@ -173,7 +173,7 @@ export function assignWorkers({ stories = [], roles = ['dev', 'review'], provide
   const cd = codexDevPolicy(config.codexDev ?? config.modelPolicy?.codexDev)
   const devRiskMax = cd.enabled ? cd.maxRisk : HIGH_RISK_MIN - 1
   // codex 끼리 교차 — dev 와 다른 codex 모델(기본 astra · dev 가 astra 면 sol). 정책이 꺼져 있으면 빈 값(claude 교차).
-  const codexAlt = (avoid) => cd.enabled ? (['codex:gpt-6-astra', 'codex:gpt-5.6-sol'].find((m) => canonicalModel(m) !== canonicalModel(avoid)) ?? '') : ''
+  const codexAlt = (avoid) => cd.enabled ? (['codex:gpt-6-astra', 'codex:gpt-5.6-sol'].find((m) => codexFamily(m) !== codexFamily(avoid)) ?? '') : ''
 
   return stories.map((s, i) => {
     const story = String(s.key ?? s.story ?? '')
