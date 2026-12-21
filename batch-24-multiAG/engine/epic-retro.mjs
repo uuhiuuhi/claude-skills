@@ -55,9 +55,16 @@ export function dailyRuns(state = {}, today) {
 
 /** 기록 파일 읽기 — 없으면 빈 기록 · 읽기·형식 오류는 **던진다**(빈 기록으로 읽으면 하루 상한·시도 상한이 풀린다). */
 export function readRetroState(file) {
-  if (!existsSync(file)) return {}
-  const st = JSON.parse(readFileSync(file, 'utf8'))
-  if (!st || typeof st !== 'object' || Array.isArray(st)) throw new Error('epic-retro.json 형식 오류(객체 아님)')
+  let text
+  try { text = readFileSync(file, 'utf8') } catch (e) { if (e?.code === 'ENOENT') return {}; throw e } // 없음만 빈 기록 — 접근 실패는 던진다
+  const st = JSON.parse(text)
+  const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+  const count = (v) => Number.isInteger(v) && v >= 0
+  if (!isObj(st)) throw new Error('epic-retro.json 형식 오류(객체 아님)')
+  for (const [k, v] of Object.entries(st)) {
+    const ok = k === 'daily' ? isObj(v) && typeof v.date === 'string' && count(v.runs) : isObj(v) && count(v.attempts) && typeof v.last === 'string'
+    if (!ok) throw new Error(`epic-retro.json 형식 오류(${k})`)
+  }
   return st
 }
 /** 기록 파일 쓰기 — 임시 파일에 다 쓴 뒤 rename(쓰다 죽어도 종전 파일이 온전히 남는다). */
@@ -209,7 +216,9 @@ export async function retroInWorktree({ cwd, n, today, art = ART_DEFAULT, prompt
     if (w.code !== 0) return { ok: false, reason: w.timedOut ? 'worker-timeout' : `worker-exit-${w.code}` }
     if (out(g(dir, ['rev-parse', 'HEAD'])) !== base || localGitFingerprintFor(dir) !== fpBefore) return { ok: false, reason: 'worker-touched-git' }
     if (g(dir, ['add', '-A']).status !== 0) return { ok: false, reason: 'stage-failed' }
-    let entries = parseNameStatusZ(g(dir, ['diff', '--cached', '--no-renames', '--name-status', '-z', base]).stdout)
+    const diff = g(dir, ['diff', '--cached', '--no-renames', '--name-status', '-z', base])
+    if (diff.status !== 0 || diff.error) return { ok: false, reason: 'diff-failed' } // 실패·기한 초과의 부분 출력으로 판정하지 않는다(커밋은 인덱스 전체를 담는다)
+    let entries = parseNameStatusZ(diff.stdout)
     // 작업자가 남긴 새 로그(auto-pipeline-logs/ 아래 새 파일)는 싣지 않는다 — 워크트리와 함께 버려진다.
     // 이미 추적 중인 로그를 바꾼 것은 허용 밖으로 판정된다.
     const newLogs = entries.filter((e) => e.status === 'A' && e.path.includes(`/${LOGS}`)).map((e) => e.path)

@@ -491,6 +491,49 @@ describe('E6 검토 수리(sol high 2 · medium) — 재현 시험', () => {
   })
 })
 
+describe('E6 2차 검토 수리(sol high 1 · medium 1) — 재현 시험', () => {
+  it('high — 변경 목록 git diff 가 실패·기한 초과면 부분 출력으로 판정하지 않는다(diff-failed · 커밋·감기 없음)', async (t) => {
+    const partial = `A\0${ART}/epic-16-retro-2026-12-11.md\0M\0${ART}/sprint-status.yaml\0` // 허용 파일만 담긴 잘린 출력
+    const worker = (dir) => { writeFileSync(join(dir, 'app.ts'), 'hacked\n'); return good(dir) } // 허용 밖 변경도 함께
+    for (const broken of [{ status: null, error: { code: 'ETIMEDOUT' } }, { status: 1 }, { status: 0, error: new Error('x') }]) {
+      const r = repo(t)
+      const head = git(r.cwd, 'rev-parse', 'HEAD').stdout.trim()
+      const bad = (c, a, o) => (a.includes('diff') ? { stdout: partial, stderr: '', ...broken } : spawnSync(c, a, o))
+      const res = await retroInWorktree({ ...args(r, worker), git: bad })
+      assert.deepEqual(res, { ok: false, reason: 'diff-failed' })
+      assert.equal(git(r.cwd, 'rev-parse', 'HEAD').stdout.trim(), head)
+      assert.equal(readFileSync(join(r.cwd, 'app.ts'), 'utf8'), 'x\n')
+      assert.deepEqual(readdirSync(r.wtRoot), [])
+    }
+  })
+
+  it('medium — 기록 파일: ENOENT 만 빈 기록 · 그 밖 읽기 오류·필수 칸 형식 이상은 던진다(state-unreadable)', async (t) => {
+    const d = mkdtempSync(join(tmpdir(), 'retro-st2-')); t.after(() => rmSync(d, { recursive: true, force: true }))
+    const file = join(d, 'epic-retro.json')
+    assert.deepEqual(readRetroState(file), {})
+    assert.deepEqual(readRetroState(join(d, 'no-dir', 'epic-retro.json')), {})
+    mkdirSync(file) // 있지만 읽을 수 없다(폴더) — 없음으로 읽으면 상한이 풀린다
+    assert.throws(() => readRetroState(file))
+    rmSync(file, { recursive: true })
+    const D = '2026-12-21'
+    for (const ok of [{}, { 1: { attempts: 0, last: D } }, { 16: { attempts: 2, last: D, doneAt: D, sha: 'abc' }, daily: { date: D, runs: 1 } }]) {
+      writeFileSync(file, JSON.stringify(ok)); assert.deepEqual(readRetroState(file), ok)
+    }
+    const bads = [
+      { daily: null }, { daily: [] }, { daily: { runs: 1 } }, { daily: { date: D } }, { daily: { date: 20261221, runs: 1 } },
+      { daily: { date: D, runs: '1' } }, { daily: { date: D, runs: -1 } }, { daily: { date: D, runs: 1.5 } },
+      { 1: null }, { 1: 3 }, { 1: [] }, { 1: {} }, { 1: { attempts: 1 } }, { 1: { last: D } },
+      { 1: { attempts: '1', last: D } }, { 1: { attempts: -1, last: D } }, { 1: { attempts: 1, last: 5 } },
+    ]
+    for (const bad of bads) { writeFileSync(file, JSON.stringify(bad)); assert.throws(() => readRetroState(file), JSON.stringify(bad)) }
+    // 형식이 이상한 기록이면 회고만 건너뛴다(작업자를 띄우지 않는다)
+    writeFileSync(file, JSON.stringify({ daily: { date: D, runs: 'x' } }))
+    let runs = 0
+    const res = await runEpicRetro({ cfg: { retro: { daily: { enabled: true } } }, today: D, trigger: 'daily', deps: { readSprint: () => SPRINT, now: () => new Date(2026, 11, 21, 10, 0), readState: () => readRetroState(file), writeState: () => { throw new Error('쓰면 안 된다') }, run: () => { runs++; return { ok: true } } } })
+    assert.equal(res.ran, false); assert.match(res.why, /^state-unreadable/); assert.equal(runs, 0)
+  })
+})
+
 describe('retroSkillReady — 실제 git', () => {
   it('HEAD 에 실린 스킬만 인정(임시 워크트리는 추적 파일만 담는다) · 사용자 폴더 스킬 인정 · 확인 실패는 통과', async (t) => {
     const r = repo(t)
