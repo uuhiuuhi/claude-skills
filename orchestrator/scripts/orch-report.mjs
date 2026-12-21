@@ -29,7 +29,7 @@ export const MAX_TURNS = 3
 export const LOOP_STALE_MIN = 5 // 루프 심박은 1분마다(PLAN 4절) — 5분 넘게 없으면 저하 구간(보험 경로만)
 export const MERGE_FAIL_TURN = 3 // main 반영 연속 실패가 이 횟수 이상이면 👤 차례에 올린다
 export const SCAN_FRESH_MIN = 30 // 수집 결과가 이보다 오래됐으면 「바닥」·완료 단계 같은 긍정 판정을 보류한다(보고 시각 기준으로 다시 본다)
-export const HANDOVER_FRESH_MIN = 5 // 「인계 가능 후보」(last-check 을 물을 재료)는 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
+export const HANDOVER_FRESH_MIN = 5 // 「인계 가능 후보」(last-check 을 물을 재료)는 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 수집 때 직접 읽은 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
 export const LOG_RECOVERED_SHOW_MS = 24 * 3600000 // 경보 기록 복구(격리·순환)를 보고에 싣는 기간
 // 유효기간(orch-scan 과 같은 값 — 시험이 대조한다 · 이 파일은 자식 프로세스를 쓰는 orch-scan 을 불러오지 않는다)
 export const OBS_STALE_MS = 24 * 3600000 // 편성 관측
@@ -54,7 +54,7 @@ const utc = (day) => { const [y, m, d] = ymd(day); return Date.UTC(y, m - 1, d) 
 export const addDays = (day, n) => { const t = new Date(utc(day) + n * 86400000); return `${t.getUTCFullYear()}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}` }
 export const diffDays = (from, to) => Math.round((utc(to) - utc(from)) / 86400000)
 const DOW = ['일', '월', '화', '수', '목', '금', '토']
-const dowOf = (day) => new Date(utc(day)).getUTCDay()
+export const dowOf = (day) => new Date(utc(day)).getUTCDay()
 const md = (day) => day.slice(5)
 const isoMs = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null)
 const localMs = (v) => { const t = typeof v === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v) ? new Date(v.replace(' ', 'T')).getTime() : NaN; return Number.isFinite(t) ? t : null } // 감시자 일지 시각 = 이 PC 지역 시각
@@ -138,13 +138,29 @@ export function loadMetrics(dir, today, back = 14) {
       const raw = readFileSync(join(dir, `${day}.json`), 'utf8')
       if (raw.length > MAX_READ) return null
       const doc = JSON.parse(raw.replace(/^\uFEFF/, ''))
-      return obj(doc) && doc.schema === METRICS_SCHEMA && doc.day === day && obj(doc.p6) ? doc.p6 : null
+      return obj(doc) && doc.schema === METRICS_SCHEMA && doc.day === day && obj(doc.p6) ? { ...doc.p6, signal: obj(doc.returnSignal) && doc.returnSignal.signal === true } : null
     } catch { return null } // 그날 기록 못 읽음 = 빠진 날
   }
   const records = []
-  for (const day of days.filter((d) => d >= addDays(today, -back) && d <= today)) { const p6 = readDay(day); if (p6) records.push({ day, userTurns: cnt(p6.userTurns), realStopPushes: cnt(p6.realStopPushes), testPushes: cnt(p6.testPushes), decisionsWaiting: cnt(p6.decisionsWaiting) }) }
+  // returnSignal = 주 1회 모드의 보험 집계가 그날 남긴 「매일 복귀 신호」(있을 때만 칸이 생긴다 — 월요일에 주간 합계가 새로 시작해도 지난주 신호가 보고에서 사라지지 않게 · O5 2차)
+  for (const day of days.filter((d) => d >= addDays(today, -back) && d <= today)) { const p6 = readDay(day); if (p6) records.push({ day, userTurns: cnt(p6.userTurns), realStopPushes: cnt(p6.realStopPushes), testPushes: cnt(p6.testPushes), decisionsWaiting: cnt(p6.decisionsWaiting), ...(p6.signal ? { returnSignal: true } : {}) }) }
   const firstDay = days.filter((d) => d <= today).find((d) => (records.some((r) => r.day === d) ? true : readDay(d) !== null)) ?? null
   return { given: true, readable: true, firstDay, days, records }
+}
+
+/**
+ * 날짜별 기록의 푸시 칸을 **경보 기록에서 날짜별로 다시 센 값**(alert-lib pushesByDay)으로 바꾼다(O5 2차 — 아침 보고 때 적힌 수에는 그 뒤에 나간 푸시가 빠진다).
+ * byDay = { 'YYYY-MM-DD': { real, test } | null }. 그 표에 있는 날은 표의 값이 이긴다 — **null(경보 기록이 그 날을 덮지 못함)이면 그날 푸시 수는 모름**(적혀 있던 수로 채우지 않는다).
+ * 표에는 있는데 기록이 없는 날은 푸시 칸만 든 줄을 보탠다(나머지 칸은 모름 그대로). byDay 가 없으면(옛 수집 결과·경보 길 모름) records 그대로.
+ */
+export function overlayPushes(records, byDay) {
+  const list = Array.isArray(records) ? records : []
+  if (!obj(byDay)) return list
+  const cnt = (v) => (Number.isInteger(v) && v >= 0 ? v : null)
+  const days = Object.keys(byDay).filter((d) => DAY_RE.test(d))
+  const push = (d) => ({ realStopPushes: cnt(byDay[d]?.real), testPushes: cnt(byDay[d]?.test) })
+  const have = new Set(list.map((r) => r?.day))
+  return [...list.map((r) => (r && days.includes(r.day) ? { ...r, ...push(r.day) } : r)), ...days.filter((d) => !have.has(d)).map((d) => ({ day: d, userTurns: null, decisionsWaiting: null, ...push(d) }))]
 }
 
 // ── P6 집계(03-party P6 · DECISIONS D6) ───────────────────────────────────────
@@ -158,10 +174,11 @@ export function p6Tally(records, { today, decisionsNow = null, firstDay = null }
   const by = new Map((Array.isArray(records) ? records : []).filter((r) => r && DAY_RE.test(r.day ?? '')).map((r) => [r.day, r]))
   const win = Array.from({ length: 7 }, (_, i) => addDays(today, i - 7)) // 오늘-7 … 어제
   const cell = (day, k) => { const v = by.get(day)?.[k]; return Number.isInteger(v) && v >= 0 ? v : null }
-  let talkedDays = 0; let realStopPushes = 0; let testPushes = 0; let decisionZeroDays = 0; let decisionBusyDays = 0; const missing = new Set()
+  let talkedDays = 0; let realStopPushes = 0; let testPushes = 0; let decisionZeroDays = 0; let decisionBusyDays = 0; const missing = new Set(); const pushUnknownDays = []
   for (const d of win) {
     const t = cell(d, 'userTurns'); const p = cell(d, 'realStopPushes'); const w = cell(d, 'decisionsWaiting')
     if (t === null || p === null || w === null) missing.add(d)
+    if (p === null) pushUnknownDays.push(d)
     if (t !== null && t >= 1) talkedDays++
     if (p !== null) realStopPushes += p
     testPushes += cell(d, 'testPushes') ?? 0
@@ -183,9 +200,11 @@ export function p6Tally(records, { today, decisionsNow = null, firstDay = null }
   for (let d = monday; d <= today; d = addDays(d, 1)) { const p = cell(d, 'realStopPushes'); if (p === null) weekMissing++; else weekPushes += p } // 오늘 푸시를 모르면 그것도 모름(0 으로 안 셈)
   const dn = Number.isInteger(decisionsNow) && decisionsNow >= 0 ? decisionsNow : null
   const returnSignal = weekPushes >= 2 || (dn !== null && dn >= 3) ? true : weekMissing > 0 || dn === null ? U('이번 주 기록 일부 없음') : false
+  // 지난주(지난 월요일~어제·이번 주 월요일 전)에 보험 집계가 남긴 복귀 신호 — 월요일에 주간 합계가 0 에서 다시 시작해도 사라지지 않는다(가장 늦은 날)
+  const lastWeekSignal = [...by.values()].filter((r) => r.returnSignal === true && r.day < monday && r.day >= addDays(monday, -7)).map((r) => r.day).sort().at(-1) ?? null
   return {
-    window: { from: win[0], to: win[6] }, talkedDays, realStopPushes, testPushes, decisionZeroDays, missingDays: [...missing], operatedDays,
-    weeklyEligible, notEligibleWhy: no, returnSignal, weekPushes, decisionsNow: dn,
+    window: { from: win[0], to: win[6] }, talkedDays, realStopPushes, testPushes, decisionZeroDays, missingDays: [...missing], pushUnknownDays, operatedDays,
+    weeklyEligible, notEligibleWhy: no, returnSignal, weekPushes, decisionsNow: dn, lastWeekSignal,
   }
 }
 
@@ -226,8 +245,16 @@ export function entryConditions(p) {
   else if (rel.mode !== 'ops-line') c.c2 = tri(rel.mode === 'main-merge' || rel.mode === 'gitrunner-window' ? true : U('반영 방식 모름'), '개발선 없음(해당 없음)')
   else c.c2 = tri(all3([g ? zero(g.queue) : U(''), g ? zero(g.running) : U(''), g ? zero(g.held) : U(''), rel.lastSuccessMatchesRemote?.match === true ? true : rel.lastSuccessMatchesRemote?.match === false ? false : U('')]), '운영선 깃러너 대기 0 · 마지막 성공 = 원격 main')
   // ③ 러너 정지(lock 없음 ∧ 예약 꺼짐) — lock 조회 오류·예약 상태 조회 실패(task=?)·감시자 진단이 낡음(옛 Disabled)은 정지가 아니라 「모름」
+  //   예약은 **수집 때 직접 조회한 값**(orch-scan schedule.runner — schtasks 조회만)도 꺼짐이어야 한다(5차 sol high): 예약을 다시 켠 직후엔 lock 이 아직 없고
+  //   감시자 진단엔 옛 Disabled 가 남는다. 직접 조회가 켜짐·실행 중이면 미충족 · 조회 실패·시간 초과·없음·칸 없음(옛 수집 결과)은 「모름」.
   const lock = p.liveness?.lock; const task = token(p.watchdog?.task); const wdFresh = p.watchdog?.status === 'reporting'
-  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled']), 'lock 없음 · 예약 꺼짐(최신 감시자 진단)')
+  const sch = obj(p.schedule) && !isUnknown(p.schedule) && obj(p.schedule.runner) && !isUnknown(p.schedule.runner) ? p.schedule.runner : null
+  const schOff = !sch ? U('') : sch.enabled === true || sch.running === true ? false : sch.enabled === false && sch.running === false ? true : U('')
+  //   틈 적용(gap-apply)이 걸려 있는 동안의 「사용 안 함」은 정지가 아니다 — 틈 적용은 예약을 잠깐 끄고 도는 회차가 끝나면 고친 뒤 다시 켠다(12-21 세 러너 실측: 사용 안 함 + 실행 중 + 틈 적용 waiting).
+  const gap = p.liveness?.gapApply; const gapNone = obj(gap) && !isUnknown(gap) && typeof gap.phase === 'string' ? gap.phase === 'none' : U('')
+  //   유지보수 잠금(O5 3차 — orch-scan liveness.maintLock: 틈 적용·감시자가 예약·끔 표식을 만지는 동안 쥐는 잠금)이 있으면 정지가 아니다 · 조회 오류·칸 없음(옛 수집 결과)은 「모름」.
+  const ml = p.liveness?.maintLock; const maintNone = obj(ml) && !isUnknown(ml) && typeof ml.present === 'boolean' ? !ml.present : U('')
+  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled', schOff, gapNone, maintNone]), 'lock 없음 · 예약 꺼짐(직접 조회 + 최신 감시자 진단) · 틈 적용 대기 없음 · 유지보수 잠금 없음')
   // ④ 작업 트리 깨끗 · origin 과 같음(현황판 지표 — 안 돌렸으면 모름 · 운영선 방식은 개발선 origin 대조 재료가 없어 모름)
   const git = obj(p.devStatus) && !isUnknown(p.devStatus) ? p.devStatus.git : null
   if (!obj(git)) c.c4 = tri(U('현황판 안 돌림'), '현황판 안 돌림')
@@ -341,10 +368,10 @@ const alertStopText = (codes) => (codes.length ? `⚠ 경보 길 저하(${codes.
 
 // ── 프로젝트 한 줄 + 👤 차례 ──────────────────────────────────────────────────
 const SEV = ['low', 'medium', 'high', 'critical']
-const UNKNOWN_GROUP = { watchdog: '감시자', liveness: '살아 있음', devStatus: '현황판', stories: '상태표', doneByDay: 'done 집계', handoffs: '손 넘김', planner: '편성 관측', needsHuman: 'needs-human', feedQueues: '일감 대기열', retro: '회고', release: '반영' }
-/** 객체 안 「모름」 위치(경로 마디 배열) — 일부러 끈 것(--no-devstatus · --no-network)은 세지 않는다. */
+const UNKNOWN_GROUP = { watchdog: '감시자', liveness: '살아 있음', schedule: '러너 예약', devStatus: '현황판', stories: '상태표', doneByDay: 'done 집계', handoffs: '손 넘김', planner: '편성 관측', needsHuman: 'needs-human', feedQueues: '일감 대기열', retro: '회고', release: '반영' }
+/** 객체 안 「모름」 위치(경로 마디 배열) — 일부러 끈 것(--no-devstatus · --no-network · --no-schtasks)은 세지 않는다. */
 function unknownPaths(v, path = [], acc = []) {
-  if (isUnknown(v)) { if (v.why !== '--no-devstatus' && v.why !== '--no-network') acc.push(path); return acc }
+  if (isUnknown(v)) { if (v.why !== '--no-devstatus' && v.why !== '--no-network' && v.why !== '--no-schtasks') acc.push(path); return acc }
   if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) unknownPaths(x, [...path, k], acc)
   return acc
 }
@@ -534,13 +561,17 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const alert = alertView(scan, views, nowMs, metrics, today)
   // P6 — 재료는 검증한 날짜별 기록(metrics)뿐(인수인계 글의 숫자로 빈 날을 채우지 않는다)
   const prev = handover && typeof handover === 'object' ? handover : null
-  const p6 = p6Tally(metrics?.records ?? [], { today, decisionsNow: turns.length, firstDay: metrics?.firstDay ?? null })
+  // 푸시 수는 수집기가 경보 기록에서 날짜별로 다시 센 값(alertPath.pushesByDay)이 있으면 그것으로 — 없으면(옛 수집 결과) 날짜별 기록에 적힌 값 그대로.
+  //   전환을 **확정**하는 것은 orch-mode `set weekly` 다(그때 경보 기록으로 한 번 더 센다) — 여기는 제안만.
+  const byDay = obj(scan.alertPath) && !isUnknown(scan.alertPath) ? scan.alertPath.pushesByDay : null
+  const p6 = p6Tally(overlayPushes(metrics?.records ?? [], byDay), { today, decisionsNow: turns.length, firstDay: metrics?.firstDay ?? null })
   let p6Line
   const p6Nums = `최근 7일(${md(p6.window.from)}~${md(p6.window.to)}) 말 건 날 ${p6.talkedDays} · 실제 정지 푸시 ${p6.realStopPushes}(시험 ${p6.testPushes} 제외) · 결정 대기 0인 날 ${p6.decisionZeroDays}/7`
   if (p6.weeklyEligible === true) p6Line = `보고 주기(P6): ${p6Nums} → 주 1회 전환 조건 충족 — 제안만(바꾸는 것은 👤)`
   else if (p6.weeklyEligible === false) p6Line = `보고 주기(P6): 매일 유지 — ${p6.notEligibleWhy.join(' · ')}`
   else p6Line = `보고 주기(P6): 판단 보류(${p6.weeklyEligible.why}) — 모르는 날은 0 으로 세지 않음`
   if (p6.returnSignal === true) p6Line += ` · 복귀 신호(이번 주 정지 푸시 ${p6.weekPushes} · 결정 대기 ${turns.length}) — 주 1회 모드면 매일 복귀 제안`
+  else if (p6.lastWeekSignal) p6Line += ` · 지난주 복귀 신호(${md(p6.lastWeekSignal)} 보험 집계) — 주 1회 모드면 매일 복귀 제안`
   // 이전 창
   let prevLine
   if (!prev || !prev.date) prevLine = '이전 창: 인수인계 기록 없음(첫 보고이거나 못 읽음)'
@@ -570,7 +601,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const kept = clampLines(rows)
   // 15줄에 밀려 빠진 「모름」·「복귀 신호」는 첫 줄(늘 남는 줄)에 짧게 남긴다 — 줄 수 상한이 자료 부족을 숨기지 않게
   const dropped = (kind) => rows.some((r) => r?.kind === kind) && !kept.some((r) => r.kind === kind)
-  const tail = [dropped('unknown') ? `모름 ${unknownCount}곳` : null, dropped('p6') && p6.returnSignal === true ? '매일 복귀 신호' : null].filter(Boolean)
+  const tail = [dropped('unknown') ? `모름 ${unknownCount}곳` : null, dropped('p6') && (p6.returnSignal === true || p6.lastWeekSignal) ? '매일 복귀 신호' : null].filter(Boolean)
   if (tail.length) kept[0] = { ...kept[0], text: cut(`${kept[0].text} · ${tail.join(' · ')}`) }
   const lines = kept.map((r) => r.text)
   const text = lines.join('\n')

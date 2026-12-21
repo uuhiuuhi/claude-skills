@@ -406,7 +406,7 @@ function sendLog(ctx) {
   return log
 }
 /**
- * 발송 기록 재생: sendId → { at(보낸 시각), status, pending, mode, test, stop(실제 정지 사건이 실림), events, keys, actor(시작한 주인), round(보험 회차), attempt(지금 시도 토큰), resumes }. 보낸 순서로 정렬.
+ * 발송 기록 재생: sendId → { at(보내기 시작한 시각 = send-begin), doneAt(결과 확정 시각 = send-finish 줄의 시각 · 모르면 null), receivedAt(👤 수신 확인 시각), status, pending, mode, test, stop(실제 정지 사건이 실림), events, keys, actor(시작한 주인), round(보험 회차), attempt(지금 시도 토큰), resumes }. 보낸 순서로 정렬.
  * 사건·중복 방지 연결(events·keys)은 시작 줄과 확정 줄 양쪽에 적혀 있다. **확정된 결과는 뒤의 줄로 바뀌지 않는다** — 예외는 requested → received(👤 확인)뿐.
  */
 export function replaySends(log) {
@@ -414,10 +414,12 @@ export function replaySends(log) {
   for (const l of log) {
     if (l.type !== 'send' || typeof l.sendId !== 'string') continue
     let s = m.get(l.sendId)
-    if (!s) { s = { sendId: l.sendId, at: Date.parse(l.at), status: l.status, pending: !!l.pending, mode: l.mode ?? 'single', test: !!l.test, stop: !!l.stop, notice: !!l.recoveryNotice, events: [], keys: [], actor: l.actor ?? null, round: l.round ?? null, attempt: l.attempt ?? null, resumes: 0, orphan: l.note === 'no-finish' }; m.set(l.sendId, s) }
+    // doneAt = **결과가 확정된 시각**(확정 줄을 적은 때 — requested 면 휴대폰 요청이 실제로 나간 때) · received 줄은 at 이 보낸 시각이라 확정 시각을 알려 주지 않는다(doneAt 모름 · receivedAt = 👤 확인 시각)
+    const done = (x) => (x.status === 'received' ? null : Date.parse(x.at)); const seen = (x) => (x.status === 'received' && Number.isFinite(Date.parse(x.confirmedAt)) ? Date.parse(x.confirmedAt) : null)
+    if (!s) { s = { sendId: l.sendId, at: Date.parse(l.at), doneAt: l.pending ? null : done(l), receivedAt: seen(l), status: l.status, pending: !!l.pending, mode: l.mode ?? 'single', test: !!l.test, stop: !!l.stop, notice: !!l.recoveryNotice, events: [], keys: [], actor: l.actor ?? null, round: l.round ?? null, attempt: l.attempt ?? null, resumes: 0, orphan: l.note === 'no-finish' }; m.set(l.sendId, s) }
     else if (s.pending && l.resumed) { s.resumes++; s.attempt = l.attempt ?? null }
-    else if (s.pending) { s.status = l.status; s.pending = false; s.orphan = l.note === 'no-finish' }
-    else if (s.status === 'requested' && l.status === 'received') s.status = 'received'
+    else if (s.pending) { s.status = l.status; s.pending = false; s.doneAt = done(l); s.receivedAt = seen(l); s.orphan = l.note === 'no-finish' }
+    else if (s.status === 'requested' && l.status === 'received') { s.status = 'received'; s.receivedAt = seen(l) }
     if (!s.events.length && Array.isArray(l.events)) s.events = l.events
     if (!s.keys.length && Array.isArray(l.keys)) s.keys = l.keys
   }
@@ -666,12 +668,37 @@ export function loopStop(ctx, actor, token) {
   return withLoopLock(ctx, () => { if (readState(ctx, 'loop.run')?.token === token) removeFile(ctx, 'loop.run'); return { exit: EXIT.OK, ok: true } }, actor)
 }
 
-/** mode.json(읽기만 · 쓰는 쪽 = O5·👤). 없거나 모르는 값 = 매일 모드(loop). 주 1회 모드 = alert:"direct". */
+/**
+ * mode.json(읽기만 · 쓰는 쪽 = 👤 이 터미널에서 돌리는 orch-mode.mjs — 총괄 창·보험은 쓰지 않는다).
+ * 모양 = { schema:"orch-mode/1", report:"daily"|"weekly", alert:"loop"|"direct", changedAt, by }.
+ * **유효한 조합은 둘뿐**(O5 2차): 매일 = daily·loop / 주 1회 = weekly·direct.
+ * 없음 = 매일 모드. 있는데 못 읽음·JSON 아님·schema 다름·모르는 값·**조합이 틀림**(weekly·loop · daily·direct · 칸 빠짐) = 매일 모드로 읽되 「무효」(broken)로 알린다 —
+ *   status 의 degraded 에 `mode-invalid` 가 실리고(보고 맨 위) 보험 끝줄에도 저하로 보인다(조용히 매일 모드로 돌아가지 않게).
+ * 판독기는 이 하나다 — orch-mode.mjs 도 readModeFile 을 그대로 쓴다(두 곳의 검증이 달라지지 않게).
+ */
+export const MODE_SCHEMA = 'orch-mode/1'
+export const MODE_PAIRS = Object.freeze({ daily: 'loop', weekly: 'direct' })
+/** mode.json 의 글 → { state: absent|ok|broken, report, alert, changedAt, why }. raw 가 null = 파일 없음. */
+export function parseMode(raw) {
+  const daily = (state, why = null) => ({ state, report: 'daily', alert: 'loop', changedAt: null, why })
+  if (raw === null || raw === undefined) return daily('absent')
+  let m = null
+  try { m = JSON.parse(String(raw).replace(/^\uFEFF/, '')) } catch { m = null }
+  if (!m || typeof m !== 'object' || Array.isArray(m)) return daily('broken', 'JSON 으로 읽히지 않음')
+  if (m.schema !== MODE_SCHEMA) return daily('broken', 'schema 다름')
+  if (typeof m.report !== 'string' || !Object.hasOwn(MODE_PAIRS, m.report) || MODE_PAIRS[m.report] !== m.alert) return daily('broken', 'report·alert 조합이 유효하지 않음(매일 = daily·loop / 주 1회 = weekly·direct 둘뿐)')
+  return { state: 'ok', report: m.report, alert: m.alert, changedAt: typeof m.changedAt === 'string' && Number.isFinite(Date.parse(m.changedAt)) ? m.changedAt : null, why: null }
+}
+/** 총괄 폴더의 mode.json 읽기(읽기만) — 없음(ENOENT)만 absent · 그 밖 읽기 오류는 broken. */
+export function readModeFile(dir) {
+  let raw
+  try { raw = retryBusy(() => readFileSync(join(dir, 'mode.json'), 'utf8')) } catch (e) { return e?.code === 'ENOENT' ? parseMode(null) : { ...parseMode(null), state: 'broken', why: `못 읽음(${oneLine(e?.code, 20) || '오류'})` } }
+  return parseMode(raw)
+}
+/** 이 문맥의 모드 → { report, alert } (+ 무효면 invalid: 까닭). */
 export function readMode(ctx) {
-  const m = readState(ctx, 'mode.json')
-  const report = m?.report === 'weekly' ? 'weekly' : 'daily'
-  const alert = m?.alert === 'direct' ? 'direct' : 'loop'
-  return { report, alert }
+  const m = readModeFile(ctx.dir)
+  return { report: m.report, alert: m.alert, ...(m.state === 'broken' ? { invalid: m.why } : {}) }
 }
 
 // ── 사건 ─────────────────────────────────────────────────────────────────────
@@ -1033,6 +1060,45 @@ export function alertStats(ctx, { sinceMs = ctx.now() - DEDUPE_MS, sends = sends
   return out
 }
 
+/**
+ * **날짜별 확정 푸시 수**(읽기만 · O5 2차) — P6 「실제 정지 푸시」의 정본. 아침 보고 때의 status 값이 아니라 **경보 기록에서 날짜별로 다시 센다**
+ *   (아침 보고 뒤에 루프·보험이 보낸 푸시가 그날 수에서 빠지지 않게). read = readAlertLog 결과 · fromDay~toDay = 현지 날짜(양 끝 포함 · 62일까지).
+ * 반환 { 'YYYY-MM-DD': { real, test } | null }. 세는 규칙 = alertStats 의 pushes 와 같다(확정된 requested·received ∧ real = 정지 사건이 실린 발송 · test = 시험 발송).
+ * **날짜 = 휴대폰 요청이 실제로 확정된 시각**(send-finish 가 requested 결과를 적은 시각 = replaySends 의 doneAt)의 현지 날짜(O5 3차) —
+ *   보내기 시작한 시각(send-begin)이 아니다: 23:59 에 시작해 00:01 에 요청이 나간 푸시는 **다음 날** 것이다(7일 경계에서 빠지지 않게).
+ *   확정 시각을 모르는 확정 발송(확정 줄 없이 received 만 읽히는 기록 등)은 어느 날 것인지 모른다 → **시작한 날부터 늦어도 확정됐을 날(수신 확인 시각 · 그것도 모르면 지금)까지를 모름(null)** 으로 낸다(전환 보류).
+ * **null = 모름**(0 이 아니다) — 기록이 그 날 0시부터를 덮지 못할 때:
+ *   기록 없음·손상·크기 초과·못 읽음 / 기록의 첫 줄이 그 날 시작보다 늦음 / 그 날 시작 뒤에 격리·복구(log-recovered)가 있었음(깨진 줄·순환으로 빠진 줄에 발송이 있었을 수 있다) / 아직 오지 않은 날
+ *   / 확정 시각을 모르는 발송이 걸친 날.
+ *   (되살린 인계 줄(repaired)은 옛 시각을 달고 뒤늦게 붙으므로 「첫 줄」로 치지 않는다.)
+ */
+export function pushesByDay(read, fromDay, toDay, nowMs) {
+  const DAY = /^(\d{4})-(\d{2})-(\d{2})$/
+  const a = DAY.exec(String(fromDay)); const b = DAY.exec(String(toDay))
+  if (!a || !b) fail(EXIT.USAGE, '날짜는 YYYY-MM-DD')
+  const start = (m, plus = 0) => new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + plus).getTime()
+  const out = {}
+  const first = read?.state === 'ok' ? read.lines.find((l) => !(l.type === 'takeover' && l.repaired)) : null
+  const coverFrom = first ? Math.max(Date.parse(first.at), ...read.lines.filter((l) => l.type === 'log-recovered').map((l) => Date.parse(l.at))) : null
+  for (let i = 0; i < 62; i++) {
+    const at = start(a, i)
+    if (at > start(b)) break
+    out[localDay(at)] = coverFrom !== null && coverFrom <= at && at <= nowMs ? { real: 0, test: 0 } : null
+  }
+  if (!first) return out
+  const blind = new Set() // 확정 시각을 모르는 발송이 걸친 날
+  for (const s of replaySends(read.lines)) {
+    if (!COUNTED.has(s.status) || s.pending || !(s.test || s.stop)) continue
+    if (Number.isFinite(s.doneAt)) { const cell = out[localDay(s.doneAt)]; if (cell) { if (s.test) cell.test++; else cell.real++ } continue }
+    const end = localDay(Number.isFinite(s.receivedAt) ? Math.max(s.receivedAt, s.at) : Math.max(nowMs, s.at))
+    for (let i = 0, d = new Date(s.at); i < 400; i++) { const day = localDay(new Date(d.getFullYear(), d.getMonth(), d.getDate() + i).getTime()); blind.add(day); if (day >= end) break }
+  }
+  for (const day of blind) if (Object.hasOwn(out, day)) out[day] = null
+  return out
+}
+/** 이 문맥의 경보 기록으로 pushesByDay — 쓰기 0(손상 기록을 고치지 않는다 · 그때는 전부 null). orch-mode `set weekly` · orch-tally 가 쓴다. */
+export function dailyPushes(ctx, fromDay, toDay) { return pushesByDay(readAlertLog(join(ctx.dir, 'alerts.log')), fromDay, toDay, ctx.now()) }
+
 // ── 시험 경보 · 보험 · 요약 ───────────────────────────────────────────────────
 /** 시험 경보 사건(하루 1개 · 시험 표시 · 상한·실제 집계에 안 섞임). */
 export function testAlert(ctx, actor) {
@@ -1086,21 +1152,30 @@ function insuranceRun(ctx) {
   const per = checked?.projects ? Object.values(checked.projects) : []
   const staleHold = per.filter((p) => p.holdUntil).length; const notInstalled = per.filter((p) => p.status === 'not-installed').length
   const degraded = ctx.logCorrupt ? [`발송 기록 깨진 줄 ${ctx.logCorrupt}`] : []
+  if (mode.invalid) degraded.push('모드 파일(mode.json) 무효 — 매일 모드로 읽음') // 끝줄이 「이상 없음」으로 나가지 않게(주 1회 모드에는 이 줄을 볼 매일 보고가 없다)
   const quiet = !heldAny(held) && !staleHold && !notInstalled && !degraded.length && !recovered
   return {
     exit: EXIT.OK, ok: true, action: c.pick ? 'send' : 'none', round: me.round, direct: reasons.length > 0, reasons, mode,
     loop: loop ? { gen: loop.gen, hbAgeMin } : null, unackedOver15: unacked, checked: checked?.projects ?? null,
     needsHumanActive: checked?.projects ? per.reduce((n, p) => n + p.active, 0) : null, capped: c.capped.map((e) => e.id), gaveUp: c.gaveUp.map((e) => e.id),
     held, staleHold, notInstalled, degraded, logRecovered: recovered ? { at: recovered.at, from: recovered.from, quarantine: recovered.quarantine } : null,
+    // degradedText = **발송이 있는 회차**(line 이 null)에도 끝줄에 남길 저하 사유(모드 파일 무효 · 깨진 줄) — 보험이 마지막 한 줄 끝에 글자 그대로 붙인다(O5 3차 · 발송이 없으면 line 에 이미 들어 있다)
+    degradedText: degraded.length ? `저하(${degraded.join(' · ')})` : null,
     line: c.pick ? null : quiet ? '총괄 경보 보험: 이상 없음' : `총괄 경보 보험: 발송 없음 · ${heldText(held)} · 낡음 보류 ${staleHold} · 생산자 미설치 ${notInstalled}${degraded.length ? ` · 저하(${degraded.join(' · ')})` : ''}${recovered ? ' · 경보 기록 복구됨(중복 알림 가능)' : ''}`,
   }
 }
 
-/** 사건 목록(창이 깨어났을 때 읽는다). 기본 = 안 끝난 것(ack 없음 또는 아직 요청이 안 나감). quote = 러너가 남긴 글의 인용(자료 · 로컬 보고용 — 푸시에 넣지 않는다). */
+/**
+ * 사건 목록(창이 깨어났을 때 읽는다). 기본 = 안 끝난 것(ack 없음 또는 아직 요청이 안 나감). quote = 러너가 남긴 글의 인용(자료 · 로컬 보고용 — 푸시에 넣지 않는다).
+ * 읽기 칸(O5 3차 — 정상 경로 수신 시험의 네 가지를 한 사건에서 대조하게 · schedules.md 「👤 확인 3건」 1번):
+ *   by = 그 사건을 **잡은(만든) 주체**(사건 파일의 by 칸): `owner:<세션>:<세대>` = 그 세대 루프(매일 보고 창이 띄운 루프) · `insurance…` = 보험의 직접 검사
+ *   sends[] = 그 사건이 실린 발송들 { sendId, actor(보낸 주체 — by 와 같은 표기), at(보내기 시작), status, receivedAt(👤 「받음」 확인 시각), minutesToReceived(사건을 잡은 때 → 받음 확인 · 분) }
+ */
 export function events(ctx, { all = false } = {}) {
   const sends = sendsNow(ctx)
   const sent = new Set(sends.filter((s) => COUNTED.has(s.status)).flatMap((s) => s.events))
-  const list = listEvents(ctx).map((e) => (e.broken ? e : { id: e.id, kind: e.kind, project: e.project, at: e.at, notify: e.notify, test: e.test, acked: !!e.ack, sent: sent.has(e.id), text: textOf(e), quote: e.quote ?? {} }))
+  const carried = (e) => sends.filter((s) => s.events.includes(e.id)).map((s) => ({ sendId: s.sendId, actor: s.actor, at: iso(s.at), status: s.pending ? 'pending' : s.status, ...(s.status === 'received' && Number.isFinite(s.receivedAt) ? { receivedAt: iso(s.receivedAt), minutesToReceived: Math.round((s.receivedAt - Date.parse(e.at)) / 60000) } : {}) }))
+  const list = listEvents(ctx).map((e) => (e.broken ? e : { id: e.id, kind: e.kind, project: e.project, at: e.at, by: typeof e.by === 'string' ? e.by : null, notify: e.notify, test: e.test, acked: !!e.ack, sent: sent.has(e.id), sends: carried(e), text: textOf(e), quote: e.quote ?? {} }))
   return { exit: EXIT.OK, ok: true, events: all ? list : list.filter((e) => e.broken || !e.acked || (e.notify && !e.sent)) }
 }
 
@@ -1110,6 +1185,10 @@ export function events(ctx, { all = false } = {}) {
  * 기록 상태는 공통 판독기(readAlertLog) 그대로 — damaged·too-big·unreadable 이면 `log-<상태>`(orch-scan alertPath.degraded 와 같은 낱말)가 실리고
  *   발송에서 나오는 칸(미전송·확인 대기·마지막 수신·집계)은 모두 null 이다(빠진 이력으로 세지 않는다 — orch-scan 과 같은 결과 · 3차 sol high).
  *   읽기만 하므로 여기서 고치지 않는다 — 손상·초과는 다음 쓰는 명령(takeover·tick·send-begin·insurance …)이 격리·복구한다.
+ * undelivered·awaitingConfirm 의 actor = 그 발송을 **시작한 주체**(기록 send 줄의 actor 칸): `owner:<세션>:<세대>` = 총괄 창(루프가 깨운 창) · `insurance:<회차>` = 보험.
+ *   정상 경로 수신 시험(schedules.md 「👤 확인 3건」 1번)은 이 칸만으로 통과시키지 않는다(O5 3차) — 사건을 **잡은 주체**(by)·러너 신호(kind new)·60분 안 수신까지
+ *   `events` 출력의 한 사건 줄에서 네 칸을 함께 본다(창이 직접 만든 시험 사건도 actor 는 owner 다 — 그것은 간이 시험).
+ * at = 이 요약을 읽은 시각 — 푸시 수(statsToday)의 관측 시각으로 orch-record `--pushes-at` 에 넘긴다.
  * loop = 세대 파일. 인계 기록에 더 큰 세대가 있으면(세대 파일을 못 바꾸고 끊긴 인계) 그 줄의 세대·주인을 싣고 unsynced:true — 다음 쓰는 명령이 세대 파일을 맞춘다.
  */
 export function status(ctx) {
@@ -1128,11 +1207,13 @@ export function status(ctx) {
   const hbAgeMin = Number.isFinite(hb) ? Math.round((nowMs - hb) / 600) / 100 : null
   const byId = new Map((evs ?? []).map((e) => [e.id, e]))
   const sentIds = new Set((sends ?? []).filter((s) => COUNTED.has(s.status)).flatMap((s) => s.events))
-  const brief = (s) => { const list = s.events.map((id) => byId.get(id)); return { sendId: s.sendId, at: iso(s.at), status: s.status, mode: s.mode, test: s.test, events: s.events, text: list.length && list.every((e) => e && !e.broken) ? composeSend({ mode: s.mode, events: list }, s.notice).text : null } }
+  const brief = (s) => { const list = s.events.map((id) => byId.get(id)); return { sendId: s.sendId, at: iso(s.at), status: s.status, mode: s.mode, test: s.test, actor: s.actor, events: s.events, text: list.length && list.every((e) => e && !e.broken) ? composeSend({ mode: s.mode, events: list }, s.notice).text : null } }
   const today = new Date(nowMs); today.setHours(0, 0, 0, 0)
   const both = sends && evs
+  const mode = readMode(ctx)
+  if (mode.invalid) degraded.push('mode-invalid') // 모드 파일이 있는데 무효(조합 틀림 포함) — 매일 모드로 읽는다 · 보고 맨 위에 싣는다
   return {
-    exit: EXIT.OK, ok: true, dir: ctx.dir, mode: readMode(ctx), degraded,
+    exit: EXIT.OK, ok: true, at: iso(nowMs), dir: ctx.dir, mode, degraded, // at = 이 요약을 읽은 시각(경보 기록을 읽은 때) — orch-record `--pushes-at` 에 그대로 넣는다(푸시 수의 관측 시각 · O5 3차)
     currentGen: seen ? genNow(loop, seen) : read.state === 'too-big' && loop ? loop.gen : null, // takeover --expect-gen 에 넣는 값(기록을 못 읽으면 null · 크기 초과면 세대 파일 값 — 인계가 순환한 뒤 다시 대조한다)
     loop: loop ? { gen: loop.gen, owner: loop.owner, startedAt: loop.startedAt, hbAgeMin, stale: hbAgeMin === null || hbAgeMin > LOOP_STALE_MIN, running: !!readState(ctx, 'loop.run'), ...(drift ? { unsynced: true } : {}) } : null,
     unacked: evs && evs.filter((e) => !e.broken && !e.ack).map((e) => e.id),

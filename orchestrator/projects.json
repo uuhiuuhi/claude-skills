@@ -1,6 +1,6 @@
 {
   "schema": "orch-projects/1",
-  "_readme": "총괄(orchestrator) 이 읽는 세 프로젝트의 명시 경로. orch-scan.mjs 는 환경변수(AUTO_RUNNER_DIR·AUTO_BATCH_STATE_DIR 등)를 보지 않고 이 파일만 믿는다. clone ↔ state 짝은 clone 의 tools/auto/auto.config.json 의 stateDir·project 와 origin 주소로 매번 검증한다(어긋나면 그 프로젝트는 전부 「모름」). 경로는 이 PC 기준 절대 경로.",
+  "_readme": "총괄(orchestrator) 이 읽는 세 프로젝트의 명시 경로. orch-scan.mjs 는 환경변수(AUTO_RUNNER_DIR·AUTO_BATCH_STATE_DIR 등)를 보지 않고 이 파일만 믿는다. clone ↔ state 짝은 clone 의 tools/auto/auto.config.json 의 stateDir·project 와 origin 주소로 매번 검증한다(어긋나면 그 프로젝트는 전부 「모름」). 경로는 이 PC 기준 절대 경로. tasks.runner = 러너를 30분마다 띄우는 Windows 예약 작업 이름(orch-scan 이 `schtasks /query` 로 읽기만 한다 — 「러너 정지」 판정 재료 · 러너 설정의 watchdog.runnerTask 또는 <project>-auto-slots 와 같아야 한다) · tasks.watchdog = 감시자 예약 이름(구분용 — 조회하지 않는다).",
   "orchestratorDir": "C:/Users/user/.orchestrator",
   "projects": [
     {
@@ -10,6 +10,7 @@
       "state": "C:/Users/user/.baroos-auto",
       "configProject": "BaroOS",
       "remote": "jngsystem-corp/baro",
+      "tasks": { "runner": "BaroOS-auto-slots", "watchdog": "BaroOS-watchdog" },
       "gapLogs": ["gap-push.log", "gap-apply.log"],
       "release": { "mode": "ops-line", "gitrunnerDir": "C:/Users/user/.baroos-auto/gitrunner", "gitrunnerDirs": ["queue", "running", "held"] }
     },
@@ -20,6 +21,7 @@
       "state": "C:/Users/user/.baroone-auto",
       "configProject": "baroone",
       "remote": "jngsystem-corp/baroone",
+      "tasks": { "runner": "baroone-nonstop", "watchdog": "baroone-watchdog" },
       "gapLogs": ["gap-apply.log"],
       "release": { "mode": "main-merge", "mainMergeLog": "C:/Users/user/.baroone-auto/main-merge.log" }
     },
@@ -30,6 +32,7 @@
       "state": "C:/Users/user/.barosbid-auto",
       "configProject": "barosbid",
       "remote": "jngsystem-corp/barosbid",
+      "tasks": { "runner": "barosbid-auto-slots", "watchdog": "barosbid-watchdog" },
       "gapLogs": ["gap-apply.log"],
       "release": { "mode": "gitrunner-window", "gitrunnerDir": "C:/Users/user/.barosbid-auto/gitrunner", "gitrunnerDirs": ["queue", "waiting", "running", "held"] }
     }
