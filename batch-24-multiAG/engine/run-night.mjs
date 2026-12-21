@@ -50,7 +50,7 @@ import { assignHistoryPath, assignWorkers, parseHistory, recordAssignResult, ser
 import { parallelHazardsCompat } from './conflicts.mjs'
 import { appendJsonl, metricsHistoryPath, parseCodexUsage, parseEngineLog, renderMetricsTable, summarizeTimeline, writeJsonAtomic } from './metrics.mjs'
 import { makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
-import { retroInWorktree, runEpicRetro } from './epic-retro.mjs'
+import { retroInWorktree, retroSkillReady, runEpicRetro } from './epic-retro.mjs'
 import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
 import { spawnSafe } from './runtime/providers/spawn-safe.mjs'
@@ -2166,6 +2166,8 @@ const headSha = () => {
 }
 
 // 에픽 회고(👤 2026-12-11 「회고는 러너로」) — 편성 0 인 라운드에서만 · 슬롯당 1건 · 고르기·판정·임시 워크트리는 epic-retro.mjs 몫.
+// E6(2026-12-21): `retro.daily.enabled`(기본 꺼짐)면 편성이 있는 라운드에서도 편성 직전에 하루 1건(trigger 'daily') —
+// 두 경로가 epic-retro.json 의 같은 일일 기록으로 하루 상한을 함께 지킨다.
 // 작업자는 임시 워크트리에서 깃 차단막(스토리 워커와 같은 shim + 원격 자격 제거) 아래 돈다. 본 트리는 검증된 커밋의
 // fast-forward 외에는 건드리지 않는다.
 function retroWorkerEnv(guard) {
@@ -2180,17 +2182,18 @@ function retroWorkerEnv(guard) {
   }
   return env
 }
-function runRetroStep() {
+function runRetroStep(trigger = 'idle') {
   const stateFile = join(STATE_DIR, 'epic-retro.json')
   let res
   try {
     res = runEpicRetro({
-      cfg: CFG, today: today(), dryRun,
+      cfg: CFG, today: today(), dryRun, trigger,
       deps: {
         readSprint: () => readFileSync(join(ART, 'sprint-status.yaml'), 'utf8'),
         readState: () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} } },
         writeState: (st) => { mkdirSync(STATE_DIR, { recursive: true }); writeFileSync(stateFile, JSON.stringify(st, null, 2)) },
         preflight: () => { assertOperationalRuntime() }, // 고정판과 다른 도구면 시도 소모 없이 중단
+        skillReady: () => retroSkillReady({ cwd: process.cwd(), userDirs: [process.env.CLAUDE_CONFIG_DIR, join(homedir(), '.claude')] }),
         run: (n, prompt, rc) => retroInWorktree({
           cwd: process.cwd(), n, today: today(), prompt, wtRoot: join(STATE_DIR, 'retro-wt'),
           message: `chore(retro): 에픽 ${n} 회고 — 러너 비대화형 (${rc.model} · ${today()})`,
@@ -2211,7 +2214,12 @@ function runRetroStep() {
     console.log(`⚠ 에픽 회고 단계 예외 — ${e?.message ?? e} (스토리 작업과 무관 · 다음 슬롯이 다시 판단)`)
     return
   }
-  if (!res.ran) { if (res.why !== 'none-due' && res.why !== 'disabled') console.log(`· 에픽 회고 건너뜀 — ${res.why}`); return }
+  if (!res.ran) {
+    if (res.why === 'skill-missing') console.log('⚠ 에픽 회고 건너뜀 — bmad-retrospective 스킬을 찾을 수 없다(러너 갈래 HEAD 의 .claude/skills/bmad-retrospective 또는 사용자 스킬 폴더 · 설치는 러너 창) · 시도 소모 없음')
+    else if (res.why === 'daily-off' || (trigger === 'daily' && res.why === 'daily-cap')) { /* 꺼짐·오늘 몫 끝 = 평소 상태 — 라운드마다 찍지 않는다 */ }
+    else if (res.why !== 'none-due' && res.why !== 'disabled') console.log(`· 에픽 회고 건너뜀 — ${res.why}`)
+    return
+  }
   if (res.ok) {
     console.log(`✔ 에픽 ${res.epic} 회고 커밋 ${String(res.sha).slice(0, 12)} — 조치 항목은 러너일감이 일감 후보로 만든다`)
     notify(`에픽 ${res.epic} 회고 완료`, '러너가 회고 문서·상태표·결정 인박스를 갱신했다')
@@ -2239,6 +2247,9 @@ for (let round = 1; ; round++) {
   if (ds.note) console.log(`· ${ds.note}`)
   if (!ds.ok) break // 코드 충돌 — 이 라운드 휴면(다음 슬롯이 재판정 · 같은 지문 2회면 오늘 동기 중단)
   await accountBoundary() // 편성 전 — 편성기·오케스트레이터가 바뀐 계정의 model-health 를 본다
+  // E6 하루 1회 틈 회고 — 하향 동기 뒤·편성 전(스토리 작업자가 아직 없는 틈). retro.daily 가 꺼져 있으면 아무것도 안 한다.
+  // 예외는 회고 단계만 건너뛴다(편성을 멈추지 않는다).
+  try { runRetroStep('daily') } catch (e) { console.log(`⚠ 하루 1회 회고 단계 예외 — ${e?.message ?? e} (편성은 계속)`) }
   const sel = await selectQueue()
   if (!sel) runRetroStep() // 편성 0 = 쉬는 틈 — 에픽 회고 1건(없으면 아무것도 안 함)
   if (!sel) break // 오늘 몫 소진(편성 0) — 다음 정시 슬롯이 새로 판단한다

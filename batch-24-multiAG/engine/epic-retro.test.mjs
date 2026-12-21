@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildRetroPrompt, deadlineOk, epicsDueForRetro, judgeRetroChanges, pickRetro, retroConfig, retroInWorktree, runEpicRetro, sprintOnlyRetroChanged } from './epic-retro.mjs'
+import { buildRetroPrompt, dailyRuns, deadlineOk, epicsDueForRetro, judgeRetroChanges, pickRetro, retroConfig, retroInWorktree, retroSkillReady, runEpicRetro, sprintOnlyRetroChanged } from './epic-retro.mjs'
 
 const ART = '_bmad-output/implementation-artifacts'
 const SPRINT = [
@@ -195,5 +195,183 @@ describe('retroInWorktree — 실제 git', () => {
     assert.equal(retroInWorktree(args(r, () => ({ code: 1 }))).reason, 'worker-exit-1')
     git(r.cwd, 'switch', '-q', '-c', 'main')
     assert.match(retroInWorktree(args(r, good)).reason, /^not-on-runner-branch/)
+  })
+})
+
+// ── E6(2026-12-21) 하루 1회 틈 회고 — 편성이 있어도 · 유휴 경로와 같은 일일 기록 ──────────────
+// 러너 라운드 루프를 흉내 낸다: 라운드마다 'daily' 를 먼저 부르고, 편성 0 이면 'idle' 도 부른다(run-night 와 같은 순서).
+describe('E6 하루 1회 틈 회고 — retro.daily', () => {
+  const D1 = '2026-12-21'; const D2 = '2026-12-22'
+  const ON = { retro: { daily: { enabled: true } } }
+  // 회고 대기 에픽 5개(1·2·3·4·5) — 상한이 없으면 라운드마다 다른 에픽이 돈다.
+  const MANY = ['development_status:', ...[1, 2, 3, 4, 5].flatMap((n) => [`  epic-${n}: done`, `  ${n}-1-a: done`, `  epic-${n}-retrospective: optional`]), ''].join('\n')
+  const sim = (over = {}) => {
+    const w = { state: {}, writes: 0, runs: [], hour: 10, done: new Set() }
+    w.deps = {
+      // 성공한 회고는 실제처럼 상태표의 그 에픽 회고 줄이 done 이 된다
+      readSprint: () => MANY.replace(/epic-(\d+)-retrospective: optional/g, (m, n) => (w.done.has(Number(n)) ? `epic-${n}-retrospective: done` : m)), readState: () => JSON.parse(JSON.stringify(w.state)), now: () => new Date(2026, 11, 21, w.hour, 0),
+      writeState: (s) => { w.state = JSON.parse(JSON.stringify(s)); w.writes++ },
+      run: (n) => { w.runs.push(n); w.done.add(n); return { ok: true, sha: `sha${n}` } },
+      ...over,
+    }
+    w.call = (trigger, today = D1, extra = {}) => runEpicRetro({ cfg: ON, today, trigger, deps: w.deps, ...extra })
+    return w
+  }
+
+  it('설정 — 기본 꺼짐 · enabled:true 만 켬 · 상한 기본 1 · 잘못된 상한은 1', () => {
+    assert.deepEqual(retroConfig({}).daily, { enabled: false, max: 1 })
+    assert.deepEqual(retroConfig({ retro: { daily: {} } }).daily, { enabled: false, max: 1 })
+    assert.deepEqual(retroConfig({ retro: { daily: { enabled: 'yes' } } }).daily, { enabled: false, max: 1 })
+    assert.deepEqual(retroConfig({ retro: { daily: { enabled: true, max: 3 } } }).daily, { enabled: true, max: 3 })
+    assert.equal(retroConfig({ retro: { daily: { enabled: true, max: 0 } } }).daily.max, 1)
+    assert.equal(retroConfig({ retro: { daily: { enabled: true, max: 'x' } } }).daily.max, 1)
+  })
+
+  it('꺼짐 = 종전 그대로 — 편성 있는 라운드(daily)는 아무것도 읽지도 쓰지도 않고, 유휴 경로는 일일 기록 없이 슬롯마다 1건', () => {
+    const w = sim({ readSprint: () => { w.reads = (w.reads ?? 0) + 1; return MANY } })
+    for (const cfg of [{}, { retro: { daily: { enabled: false } } }]) {
+      const r = runEpicRetro({ cfg, today: D1, trigger: 'daily', deps: w.deps })
+      assert.deepEqual(r, { ran: false, why: 'daily-off' })
+    }
+    assert.deepEqual([w.reads ?? 0, w.writes, w.runs.length], [0, 0, 0])
+    // 유휴 경로 — 같은 날 세 번 불러도 세 에픽이 돈다(종전: 하루 상한 없음) · 기록 파일에 daily 칸이 생기지 않는다
+    for (let i = 0; i < 3; i++) assert.equal(runEpicRetro({ cfg: {}, today: D1, deps: w.deps }).ran, true)
+    assert.deepEqual(w.runs, [1, 2, 3])
+    assert.equal('daily' in w.state, false)
+    assert.deepEqual(Object.keys(w.state), ['1', '2', '3'])
+  })
+
+  it('켜짐 + 편성 있음 = 하루 1건 · 같은 날 여러 라운드(같은 프로세스·다른 슬롯)에서도 상한 준수', () => {
+    const w = sim()
+    const first = w.call('daily')
+    assert.deepEqual([first.ran, first.ok, first.epic], [true, true, 1])
+    assert.deepEqual(w.state.daily, { date: D1, runs: 1 })
+    for (let round = 2; round <= 6; round++) assert.deepEqual(w.call('daily'), { ran: false, why: 'daily-cap' })
+    assert.deepEqual(w.runs, [1])
+    assert.equal(w.state['2'], undefined) // 상한에 걸린 라운드는 다른 에픽의 시도를 소모하지 않는다
+  })
+
+  it('두 경로가 같은 기록을 쓴다 — 하루 1회 경로가 돌았으면 유휴 경로는 안 돌고, 그 반대도', () => {
+    const a = sim()
+    assert.equal(a.call('daily').ran, true)
+    assert.deepEqual(a.call('idle'), { ran: false, why: 'daily-cap' })
+    const b = sim()
+    assert.equal(b.call('idle').ran, true)
+    assert.deepEqual(b.state.daily, { date: D1, runs: 1 })
+    assert.deepEqual(b.call('daily'), { ran: false, why: 'daily-cap' })
+    assert.deepEqual(b.call('idle'), { ran: false, why: 'daily-cap' })
+    assert.deepEqual([a.runs, b.runs], [[1], [1]])
+  })
+
+  it('날짜가 바뀌면 다시 1건 — 다음 에픽으로', () => {
+    const w = sim()
+    w.call('daily', D1); w.call('daily', D1)
+    const r = w.call('daily', D2)
+    assert.deepEqual([r.ran, r.epic], [true, 2])
+    assert.deepEqual(w.state.daily, { date: D2, runs: 1 })
+    assert.deepEqual(w.call('idle', D2), { ran: false, why: 'daily-cap' })
+    assert.deepEqual(w.runs, [1, 2])
+  })
+
+  it('상한은 설정으로 늘린다(max 2) — 두 경로 합쳐 2건', () => {
+    const w = sim()
+    const cfg = { retro: { daily: { enabled: true, max: 2 } } }
+    assert.equal(runEpicRetro({ cfg, today: D1, trigger: 'daily', deps: w.deps }).epic, 1)
+    assert.equal(runEpicRetro({ cfg, today: D1, trigger: 'idle', deps: w.deps }).epic, 2)
+    assert.equal(runEpicRetro({ cfg, today: D1, trigger: 'daily', deps: w.deps }).why, 'daily-cap')
+    assert.deepEqual(w.state.daily, { date: D1, runs: 2 })
+  })
+
+  it('실패한 실행도 오늘 몫 1건 — 같은 날 다른 에픽으로 넘어가 작업자를 또 띄우지 않는다', () => {
+    const w = sim({ run: (n) => { w.runs.push(n); return { ok: false, reason: 'worker-exit-1' } } })
+    assert.equal(w.call('daily').reason, 'worker-exit-1')
+    assert.equal(w.call('daily').why, 'daily-cap')
+    assert.equal(w.call('idle').why, 'daily-cap')
+    assert.deepEqual(w.runs, [1])
+  })
+
+  it('자정 제한 — 하루 1회 경로도 자정 근처엔 안 돌고 기록·시도를 쓰지 않는다', () => {
+    const w = sim({ now: () => new Date(2026, 11, 21, 23, 40) })
+    assert.deepEqual(w.call('daily'), { ran: false, why: 'near-midnight' })
+    assert.deepEqual([w.writes, w.runs.length], [0, 0])
+  })
+
+  it('시도 상한·같은 날 같은 에픽 재시도 금지 유지', () => {
+    const w = sim()
+    w.state = Object.fromEntries([1, 2, 3, 4, 5].map((n) => [n, { attempts: 2, last: '2026-12-01' }]))
+    assert.deepEqual(w.call('daily'), { ran: false, why: 'all-attempted' })
+    // 에픽 1 을 오늘 이미 시도(일일 기록은 어제 것) → 같은 에픽을 다시 고르지 않고 2 로
+    const v = sim()
+    v.state = { 1: { attempts: 1, last: D1 }, daily: { date: '2026-12-20', runs: 1 } }
+    assert.equal(v.call('daily').epic, 2)
+    assert.equal(v.state['1'].attempts, 1)
+  })
+
+  it('리허설(dry-run) 제외 — 기록도 쓰지 않는다 · retro.enabled:false 가 우선', () => {
+    const w = sim()
+    assert.deepEqual(w.call('daily', D1, { dryRun: true }), { ran: false, why: 'dry-run' })
+    assert.deepEqual(w.call('idle', D1, { dryRun: true }), { ran: false, why: 'dry-run' })
+    assert.deepEqual(runEpicRetro({ cfg: { retro: { enabled: false, daily: { enabled: true } } }, today: D1, trigger: 'daily', deps: w.deps }), { ran: false, why: 'disabled' })
+    assert.deepEqual([w.writes, w.runs.length], [0, 0])
+  })
+
+  it('고정판 확인(preflight)이 막으면 시도·일일 기록 모두 소모하지 않는다', () => {
+    const w = sim({ preflight: () => { throw new Error('pin differs') } })
+    assert.match(w.call('daily').why, /^preflight/)
+    assert.deepEqual([w.writes, w.runs.length], [0, 0])
+  })
+
+  it('스킬 없음 = 시도·일일 기록 비소모 · 스킬이 생기면 그날 바로 돈다 · 확인이 던지면 막지 않는다', () => {
+    let ready = false
+    const w = sim({ skillReady: () => ready })
+    for (let i = 0; i < 5; i++) assert.deepEqual(w.call(i % 2 ? 'idle' : 'daily'), { ran: false, why: 'skill-missing' })
+    assert.deepEqual([w.writes, w.runs.length, Object.keys(w.state).length], [0, 0, 0])
+    ready = true
+    assert.deepEqual([w.call('daily').epic, w.state['1'].attempts], [1, 1])
+    const t = sim({ skillReady: () => { throw new Error('git 없음') } })
+    assert.equal(t.call('daily').ran, true)
+    // 꺼진 프로젝트의 유휴 경로도 같은 보호를 받는다(스킬 없이 시도만 소모하던 구조 수리)
+    const off = sim({ skillReady: () => false })
+    assert.deepEqual(runEpicRetro({ cfg: {}, today: D1, deps: off.deps }), { ran: false, why: 'skill-missing' })
+    assert.equal(off.writes, 0)
+  })
+
+  it('깨진 일일 기록은 0건으로 본다', () => {
+    assert.equal(dailyRuns({ daily: { date: D1, runs: 1 } }, D1), 1)
+    assert.equal(dailyRuns({ daily: { date: D1, runs: 1 } }, D2), 0)
+    for (const bad of [undefined, null, 'x', 3, { date: D1 }, { date: D1, runs: 'x' }, { date: D1, runs: -1 }]) assert.equal(dailyRuns({ daily: bad }, D1), 0)
+  })
+
+  it('작업자·실행부 예외는 호출부(runRetroStep)가 삼킨다 — 라운드를 멈추지 않는 배선(소스 대조)', () => {
+    const src = readFileSync(new URL('./run-night.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+    // 하루 1회 호출은 try 안 · accountBoundary 뒤 · selectQueue 앞(스토리 작업자가 아직 없는 틈) · 유휴 호출은 그대로
+    assert.match(src, /await accountBoundary\(\)[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*try \{ runRetroStep\('daily'\) \} catch \(e\) \{[^\n]*\}\n\s*const sel = await selectQueue\(\)\n\s*if \(!sel\) runRetroStep\(\) /)
+    const step = src.slice(src.indexOf('function runRetroStep('), src.indexOf('// ⑥ 실행'))
+    assert.match(step, /try \{\n\s*res = runEpicRetro\(\{\n\s*cfg: CFG, today: today\(\), dryRun, trigger,/)
+    assert.match(step, /\} catch \(e\) \{\n\s*console\.log\(`⚠ 에픽 회고 단계 예외[^\n]*\n\s*return\n/)
+    assert.match(step, /skillReady: \(\) => retroSkillReady\(/)
+    assert.match(step, /res\.why === 'daily-off'/) // 꺼진 프로젝트는 라운드마다 한 글자도 더 찍지 않는다
+    // 실행부(run)가 던져도 runEpicRetro 밖으로 나온 예외는 위 catch 가 받는다 — 시도는 이미 1회 기록
+    const w = sim({ run: () => { throw new Error('boom') } })
+    assert.throws(() => w.call('daily'), /boom/)
+    assert.deepEqual([w.state['1'].attempts, w.state.daily.runs], [1, 1])
+    assert.equal(w.call('daily').why, 'daily-cap')
+  })
+})
+
+describe('retroSkillReady — 실제 git', () => {
+  it('HEAD 에 실린 스킬만 인정(임시 워크트리는 추적 파일만 담는다) · 사용자 폴더 스킬 인정 · 확인 실패는 통과', (t) => {
+    const r = repo(t)
+    assert.equal(retroSkillReady({ cwd: r.cwd }), false)
+    const dir = join(r.cwd, '.claude', 'skills', 'bmad-retrospective')
+    mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'SKILL.md'), '# s\n')
+    assert.equal(retroSkillReady({ cwd: r.cwd }), false, '미추적 스킬은 작업자 워크트리에 안 보인다')
+    git(r.cwd, 'add', '-A'); git(r.cwd, 'commit', '-q', '-m', 'skill')
+    assert.equal(retroSkillReady({ cwd: r.cwd }), true)
+    const s = repo(t)
+    const home = join(s.cwd, '..', 'home-claude')
+    mkdirSync(join(home, 'skills', 'bmad-retrospective'), { recursive: true }); writeFileSync(join(home, 'skills', 'bmad-retrospective', 'SKILL.md'), '# s\n')
+    assert.equal(retroSkillReady({ cwd: s.cwd, userDirs: [undefined, home] }), true)
+    assert.equal(retroSkillReady({ cwd: join(s.cwd, '..', 'no-such-repo') }), true, 'git 이 실패하면 모름 = 막지 않는다')
   })
 })

@@ -9,6 +9,15 @@
 //           ③ DECISIONS-INBOX.md(수정). 삭제·그 밖의 파일·다른 상태 줄 변경이 하나라도 있으면 커밋하지 않는다.
 // 하지 않는 것: 스토리 만들기(조치 항목 → 일감 후보는 러너일감 몫) · 코드 · push.
 // 끄기: auto.config.json `"retro": { "enabled": false }`.
+//
+// 하루 1회 틈 회고(E6 · 2026-12-21 · **기본 꺼짐**): `"retro": { "daily": { "enabled": true } }` 를 켜면 편성이 있는
+//   라운드에서도(하향 동기 뒤 · 편성 전 = 스토리 작업자가 아직 없는 틈) 그날 회고를 아직 안 돌렸을 때 1건을 돌린다 —
+//   편성 0 틈이 오지 않는 프로젝트(BarosOne)의 회고 막힘을 푼다. 유휴 경로(편성 0)와 이 경로는 **같은 일일 기록**
+//   (epic-retro.json 의 `daily: { date, runs }` · 작업자를 띄운 횟수 — 실패도 1회)을 보고 써서 하루 상한
+//   (`retro.daily.max` · 기본 1)을 함께 지킨다 — 켜면 유휴 경로도 이 상한을 따른다. 끄면 일일 기록을 읽지도 쓰지도
+//   않는다(종전 동작 그대로). 자정 제한·에픽별 시도 상한·같은 날 같은 에픽 재시도 금지·리허설 제외·고정판 확인은 두 경로 공통.
+// 스킬 없음: 작업자가 `bmad-retrospective` 스킬을 찾을 수 없으면(retroSkillReady) 시도·일일 기록을 소모하지 않고
+//   경고 한 줄로 건너뛴다 — 스킬 없이 돌리면 실패만 쌓여 시도 상한(2)에 걸려 영영 안 돈다.
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -25,7 +34,24 @@ export function retroConfig(cfg = {}) {
     model: typeof r.model === 'string' && r.model ? r.model : RETRO_DEFAULTS.model,
     timeoutMin: Number(r.timeoutMin) > 0 ? Number(r.timeoutMin) : RETRO_DEFAULTS.timeoutMin,
     maxAttempts: Number(r.maxAttempts) > 0 ? Number(r.maxAttempts) : RETRO_DEFAULTS.maxAttempts,
+    daily: { enabled: r.daily?.enabled === true, max: Number(r.daily?.max) >= 1 ? Math.floor(Number(r.daily.max)) : 1 },
   }
+}
+
+/** 오늘 회고 작업자를 띄운 횟수 — 일일 기록(state.daily)이 오늘 것이 아니거나 깨졌으면 0. */
+export function dailyRuns(state = {}, today) {
+  const d = state?.daily
+  return d && d.date === today && Number.isFinite(d.runs) && d.runs > 0 ? d.runs : 0
+}
+
+export const RETRO_SKILL_REL = '.claude/skills/bmad-retrospective/SKILL.md'
+/** 작업자가 /bmad-retrospective 를 찾을 수 있나. 작업자는 임시 워크트리(= HEAD 에 실린 파일만)에서 돌므로
+ *  프로젝트 스킬은 **HEAD 에 커밋돼 있어야** 보인다(본 트리에만 있는 미추적 폴더는 안 보인다). 사용자 폴더 스킬도 인정.
+ *  확인 자체가 실패하면 true — 모르면 막지 않는다(종전 동작). */
+export function retroSkillReady({ cwd, userDirs = [], git = spawnSync } = {}) {
+  if (userDirs.some((d) => d && existsSync(join(d, 'skills', 'bmad-retrospective', 'SKILL.md')))) return true
+  const r = git('git', ['-C', cwd, 'ls-tree', '--name-only', 'HEAD', '--', RETRO_SKILL_REL], { encoding: 'utf8' })
+  return r.status !== 0 || String(r.stdout ?? '').trim() !== ''
 }
 
 /** 회고 대기 에픽 번호(오름차순) — 그 에픽 스토리 줄이 1개 이상이고 **모든 줄의 값이 정확히 done**
@@ -170,21 +196,29 @@ export function retroInWorktree({ cwd, n, today, art = ART_DEFAULT, prompt, runW
   }
 }
 
-/** 고르기 → 사전 점검 → 시도 기록 → 실행. 부수효과는 deps 로 받는다.
+/** 고르기 → 일일 상한 → 사전 점검 → 스킬 확인 → 시도·일일 기록 → 실행. 부수효과는 deps 로 받는다.
+ *  trigger: 'idle'(편성 0 라운드 · 종전 경로) | 'daily'(편성이 있어도 하루 1회 · retro.daily.enabled 일 때만).
  *  deps: readSprint() · readState() · writeState(s) · preflight() (던지면 시도 소모 없이 중단) · now() · run(n, prompt, rc) → {ok, reason?, sha?}
+ *        · skillReady() (false 면 시도 소모 없이 중단 · 없거나 던지면 통과)
  *  반환: { ran:false, why } | { ran:true, epic, ok, reason?, sha? } */
-export function runEpicRetro({ cfg = {}, today, art = ART_DEFAULT, dryRun = false, deps }) {
+export function runEpicRetro({ cfg = {}, today, art = ART_DEFAULT, dryRun = false, trigger = 'idle', deps }) {
   const rc = retroConfig(cfg)
   if (!rc.enabled) return { ran: false, why: 'disabled' }
+  if (trigger === 'daily' && !rc.daily.enabled) return { ran: false, why: 'daily-off' }
   if (dryRun) return { ran: false, why: 'dry-run' }
   const due = epicsDueForRetro(deps.readSprint())
   const state = deps.readState() ?? {}
   const n = pickRetro(due, state, { today, maxAttempts: rc.maxAttempts })
   if (n == null) return { ran: false, why: due.length ? 'all-attempted' : 'none-due' }
+  if (rc.daily.enabled && dailyRuns(state, today) >= rc.daily.max) return { ran: false, why: 'daily-cap' }
   if (!deadlineOk(deps.now?.() ?? new Date(), rc.timeoutMin)) return { ran: false, why: 'near-midnight' }
   try { deps.preflight?.() } catch (e) { return { ran: false, why: `preflight: ${e?.message ?? e}` } }
+  let skill = true
+  try { skill = deps.skillReady?.() !== false } catch { /* 확인 실패 = 모름 — 막지 않는다 */ }
+  if (!skill) return { ran: false, why: 'skill-missing' }
   const s = state[String(n)] ?? {}
   state[String(n)] = { attempts: (s.attempts ?? 0) + 1, last: today }
+  if (rc.daily.enabled) state.daily = { date: today, runs: dailyRuns(state, today) + 1 }
   deps.writeState(state)
   const r = deps.run(n, buildRetroPrompt(n, { today, art }), rc)
   if (r.ok) { state[String(n)] = { ...state[String(n)], doneAt: today, sha: r.sha }; deps.writeState(state) }
