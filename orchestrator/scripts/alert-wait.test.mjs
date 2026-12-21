@@ -32,14 +32,15 @@ function box() {
   mkdirSync(b.state); mkdirSync(join(root, 'cl-pa'))
   writeFileSync(b.config, JSON.stringify({ schema: 'orch-projects/1', projects: [{ id: 'pa', name: 'Alpha', clone: join(root, 'cl-pa'), state: b.state, configProject: 'cfg-pa' }] }))
   b.nh = (items = []) => writeFileSync(join(b.state, 'needs-human.json'), JSON.stringify({ schema: 'needs-human/1', producer: 'watchdog', version: 't', writtenAt: iso(Date.now()), items }))
-  b.ctx = () => A.openContext({ dir: b.dir, configPath: b.config })
+  b.ctx = () => A.openContext({ testDir: b.dir, configPath: b.config })
+  b.take = (owner) => A.takeover(b.ctx(), owner, A.status(b.ctx()).currentGen)
   b.loop = () => JSON.parse(readFileSync(join(b.dir, 'loop.json'), 'utf8'))
   b.nh()
   return b
 }
 /** 루프 띄우기 → { done: Promise<{code, out}> } */
 function start(b, owner, gen, env = {}) {
-  const p = spawn(BASH, [SCRIPT, owner, String(gen)], { env: { ...process.env, ORCH_DIR: b.dir, ALERT_WAIT_CONFIG: b.config, ALERT_WAIT_INTERVAL_SEC: '1', ...env } })
+  const p = spawn(BASH, [SCRIPT, owner, String(gen)], { env: { ...process.env, ORCH_TEST_DIR: b.dir, ALERT_WAIT_CONFIG: b.config, ALERT_WAIT_INTERVAL_SEC: '1', ...env } })
   let out = ''
   p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { out += d })
   const done = new Promise((res) => p.on('close', (code) => res({ code, out: out.trim() })))
@@ -51,7 +52,7 @@ const item = () => { const since = iso(Date.now() - 60000); return { id: `cfg-pa
 
 test('실제 루프 — 심박이 가다가 새 항목이 생기면 사건 파일을 쓰고 한 줄 찍고 끝난다(창을 깨우는 신호)', { skip, timeout: 60000 }, async () => {
   const b = box()
-  assert.equal(A.takeover(b.ctx(), 'w1').gen, 1)
+  assert.equal(b.take('w1').gen, 1)
   const run = start(b, 'w1', 1)
   assert.ok(await until(() => existsSync(join(b.dir, 'loop.run'))), '루프 표식')
   const hb1 = b.loop().heartbeatAt
@@ -74,12 +75,12 @@ test('실제 루프 — 심박이 가다가 새 항목이 생기면 사건 파�
 
 test('실제 루프 — 새 창이 인계하면 옛 루프는 다음 회차에 스스로 끝난다(아무것도 안 씀) · 옛 세대로는 다시 못 켠다 · 같은 세대 중복 기동 거부', { skip, timeout: 60000 }, async () => {
   const b = box()
-  A.takeover(b.ctx(), 'w1')
+  b.take('w1')
   const old = start(b, 'w1', 1)
   assert.ok(await until(() => existsSync(join(b.dir, 'loop.run'))))
   const dup = await start(b, 'w1', 1).done // 같은 세대 두 번째 루프
   assert.equal(dup.code, 4); assert.match(dup.out, /^ALERT-WAIT-DUPLICATE gen=1/)
-  assert.equal(A.takeover(b.ctx(), 'w2').gen, 2) // 다음 날 창
+  assert.equal(b.take('w2').gen, 2) // 다음 날 창
   const t0 = Date.now()
   const r = await old.done
   assert.equal(r.code, 3); assert.match(r.out, /^ALERT-WAIT-RETIRED gen=1/)
@@ -96,11 +97,22 @@ test('실제 루프 — 최대 수명 뒤 끝난다 · 주 1회 모드는 mode.j
   mkdirSync(b.dir, { recursive: true })
   const mode = JSON.stringify({ schema: 'orch-mode/1', report: 'weekly', alert: 'direct' })
   writeFileSync(join(b.dir, 'mode.json'), mode)
-  A.takeover(b.ctx(), 'mon')
+  b.take('mon')
   const r = await start(b, 'mon', 1, { ALERT_WAIT_MAX_SEC: '2' }).done
   assert.equal(r.code, 0); assert.match(r.out, /^ALERT-WAIT-EXPIRED gen=1 mode=weekly/)
   assert.equal(existsSync(join(b.dir, 'loop.run')), false)
   assert.equal(readFileSync(join(b.dir, 'mode.json'), 'utf8'), mode)
   const bad = spawnSync(BASH, [SCRIPT], { encoding: 'utf8' })
   assert.equal(bad.status, 2); assert.match(bad.stdout, /^ALERT-WAIT-USAGE/)
+})
+
+test('실제 루프 — 주 1회 모드에서 세대 수명(인계 뒤 26시간)이 끝났으면 다시 켜도 바로 끝난다(final=1 · 재기동 없음)', { skip, timeout: 60000 }, async () => {
+  const b = box()
+  mkdirSync(b.dir, { recursive: true })
+  writeFileSync(join(b.dir, 'mode.json'), JSON.stringify({ schema: 'orch-mode/1', report: 'weekly', alert: 'direct' }))
+  b.take('mon')
+  writeFileSync(join(b.dir, 'loop.json'), JSON.stringify({ ...b.loop(), startedAt: iso(Date.now() - 27 * 3600000) })) // 27시간 전에 인계한 세대
+  const r = await start(b, 'mon', 1).done
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /^ALERT-WAIT-EXPIRED gen=1 mode=weekly final=1/)
+  assert.equal(existsSync(join(b.dir, 'loop.run')), false)
 })
