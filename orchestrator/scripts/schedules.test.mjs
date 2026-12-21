@@ -64,8 +64,8 @@ test('4 정상 경로 수신 시험(2차 astra high · 3차 둘 다 high) — �
   const cell = (mark) => how.split('\n').find((l) => l.startsWith(`| ${mark} |`)) ?? ''
   assert.match(cell('ⓐ'), /러너가 낸 신호다/); assert.match(cell('ⓐ'), /`kind` 가 `new` · `project` 가 그 러너 · `quote\.id` 가 러너 창이 알려 준 시험 항목 id/)
   assert.match(cell('ⓑ'), /루프가 잡았다/); assert.match(cell('ⓑ'), /`by` 가 `owner:<창 번호>:<세대>`/)
-  assert.match(cell('ⓒ'), /그 창이 보냈다/); assert.match(cell('ⓒ'), /`sends\[\]\.actor` 가 ⓑ 의 `by` 와 \*\*같은\*\* `owner:<창 번호>:<세대>`/)
-  assert.match(cell('ⓓ'), /60분 안에 받았다/); assert.match(cell('ⓓ'), /`sends\[\]\.status` 가 `received` 이고 `minutesToReceived`.*60 이하/)
+  assert.match(cell('ⓒ'), /그 창이 보냈다/); assert.match(cell('ⓒ'), /`sends\[\]` 안의 같은 항목 하나\(같은 `sendId`\)에서 함께 본다/); assert.match(cell('ⓒ'), /그 항목의 `actor` 가 ⓑ 의 `by` 와 \*\*같은\*\* `owner:<창 번호>:<세대>`/)
+  assert.match(cell('ⓓ'), /60분 안에 받았다/); assert.match(cell('ⓓ'), /ⓒ 와 \*\*같은 항목\*\*의 `status` 가 `received` 이고 `minutesToReceived`.*60 이하/)
   assert.match(how, /\*\*러너 창에 부탁한다\*\*: 「총괄 경보 길 수신 시험용으로 사람 필요 항목 1건 넣어 줘/); assert.match(how, /needs-human 계약\(O1\)의 시험 항목/); assert.match(how, /총괄 창은 러너 폴더에 쓰지 않는다/)
   assert.match(how, /통과 = ⓐ ∧ ⓑ ∧ ⓒ ∧ ⓓ/); assert.match(how, /1번은 \*\*미확인\*\*으로 남긴다 — 아래 간이 시험으로 대신 통과시키지 않는다/); assert.match(how, /시험한 날은 \*\*실제 정지 푸시 1건으로 세어진다\*\*/)
   assert.match(how, /`"actor"` 칸\(ⓒ — `owner:…` 총괄 창 \/ `insurance:…` 보험\)/)

@@ -44,7 +44,7 @@ main 푸시 · 배포 · 운영 DB · 외부 발송 · 결제 · 비밀값 · **
 ① **경보 루프 기동(O4)** — 창의 첫 동작(새 창에서 한 번만). 명령·끝줄별 할 일·발송 덩어리의 정본 = `references/alert-path.md` 「창이 부르는 명령」 — 여기엔 요약만 둔다(`LIB` = `node <skill>/scripts/alert-lib.mjs` · `S` = 이 창의 번호 = Bash `echo "$CLAUDE_CODE_SESSION_ID"` 의 출력. **비었거나 영문·숫자·`_.:-` 밖의 글자가 있으면 값을 지어내지 않는다** — 인계·루프 기동·발송을 하지 않고 보고 맨 위에 「경보 길 저하 — 창 번호를 못 읽음」):
 1. `LIB status` → `currentGen` 을 `N` 으로(`null` 이거나 `degraded` 에 `config-error` 가 있으면 인계·루프 기동을 하지 않고 보고 맨 위에 「경보 길 저하」 — 설정 오류면 경보 길은 쓰기·발송을 전부 멈춘다 · `log-damaged`·`log-too-big` 는 그대로 진행한다 — 인계가 손상된 기록을 격리하고 최근 7일 기록으로 잇는다).
 2. `LIB takeover --owner S --expect-gen N` → 출력 `gen` = `G`(종료 코드 3 = 다른 새 창이 먼저 인계 → 루프를 켜지 않는다).
-3. Bash 백그라운드(`timeout: 7200000`)로 `ALERT_WAIT_MAX_MIN=110 bash <skill>/scripts/alert-wait.sh S G`.
+3. Bash 백그라운드로 `bash <skill>/scripts/alert-wait.sh S G`(수명 기본 26시간 · O5 실측으로 110분 제한 뺌).
 4. 루프가 끝나 깨어나면 끝줄대로 — 사건이면 `send-begin`(출력의 `sendId`·`attempt` = 시도 토큰을 기억) → `send-check <sendId> --attempt <attempt>`(`go:true` 일 때만) → 푸시 도구에 `text` 글자 그대로 → `send-finish <sendId> <결과> --attempt <attempt>` → 반복 → `ack --all` → 3 으로 다시 켜기(명령마다 `--owner S --gen G`). `ALERT-WAIT-RETIRED` 면 아무것도 하지 않는다 · `ALERT-WAIT-LOCKED`(종료 코드 8 = 루프가 안 켜짐)면 1분 뒤 3 으로 다시 켠다 · 명령이 종료 코드 6(설정 오류·발송 기록 손상)이면 멈추고 보고 맨 위에 「경보 길 저하」.
 `<skill>/scripts/alert-wait.sh` 가 없는 설치본이면 건너뛴다(보고의 경보 줄이 「모름」으로 나온다).
 

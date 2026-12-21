@@ -191,9 +191,9 @@ const stagingName = (prefix, d) => `${prefix}${stampOf(d)}-${randomBytes(4).toSt
 function makeStaging(path) { try { mkdirSync(path, { recursive: false }) } catch (e) { throw new InstallError(4, `임시 폴더를 새로 만들지 못함 — 아무것도 안 바꿈(이미 있는 폴더는 건드리지 않는다): ${String(e?.code ?? e?.message ?? e).slice(0, 80)}`) } }
 /** 이번 실행이 만든 임시 폴더 정리 — 그 자리가 여전히 진짜 폴더일 때만(링크·정션으로 바뀌었으면 건드리지 않는다). */
 function dropStaging(path) { try { if (plainDir(path)) rmSync(path, { recursive: true, force: true }) } catch { /* 남은 임시 폴더(점으로 시작)는 무해 */ } }
-/** 폴더 이름 바꾸기 — Windows 에서 잠깐 잡힌 파일(백신·색인) 때문에 나는 일시 오류는 몇 번 다시 한다. */
-function move(from, to) {
-  for (let i = 0; ; i++) { try { return renameSync(from, to) } catch (e) { if (i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; sleep(200 * (i + 1)) } }
+/** 폴더 이름 바꾸기 — Windows 에서 잠깐 잡힌 파일(백신·색인) 때문에 나는 일시 오류는 몇 번 다시 한다. check = 재시도마다 그 직전에 다시 부르는 실제 경로 확인(O5 3차 확인 sol — 기다리는 사이 링크·정션으로 바뀌면 던진다). */
+function move(from, to, check = null) {
+  for (let i = 0; ; i++) { if (i > 0) check?.(); try { return renameSync(from, to) } catch (e) { if (i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; sleep(200 * (i + 1)) } }
 }
 const nodeRun = (args) => execFileSync(process.execPath, args, { encoding: 'utf8', windowsHide: true, timeout: 60000, stdio: ['ignore', 'pipe', 'pipe'] })
 /** 새 판·되돌릴 판 확인 — 링크·특수 파일 없음 · 필수 파일 · 파일 목록·크기·내용 지문 · `.sh` 줄바꿈 · `.mjs` 문법 · (imports 면) 시험 아닌 `.mjs` 가져오기. 문제 목록을 돌려준다(빈 배열 = 통과). */
@@ -261,13 +261,13 @@ function swap(pl, staging, hook = null) {
       hook?.('before-backup')
       places({ backup: true }) // 옛 판을 옮기기 직전 — 스킬 폴더·임시 폴더·백업 자리를 한 번 더(O5 3차)
       if (lst(pl.backup.path)) stop('백업 자리가 이미 차 있음')
-      move(pl.target, pl.backup.path); moved = true
+      move(pl.target, pl.backup.path, () => places({ backup: true })); moved = true
     }
     failPoint(pl, 'swap')
     hook?.('before-swap-in')
     places()
     if (lst(pl.target)) stop('대상 자리가 비어 있지 않음')
-    move(staging, pl.target)
+    move(staging, pl.target, () => places())
   } catch (e) {
     const why = String(e?.message ?? e).split('\n')[0].slice(0, 160)
     if (!moved) { if (madeBak && plainDir(pl.backup.dir)) { try { rmdirSync(pl.backup.dir) } catch { /* 비어 있지 않음 — 그대로 둔다 */ } } throw new InstallError(4, `바꿔치기 실패 — 대상은 그대로: ${why}`) } // 이번 실행이 만든 빈 백업 폴더만 치운다
@@ -275,7 +275,7 @@ function swap(pl, staging, hook = null) {
     hook?.('before-restore')
     const lost = placeProblem(pl, { backup: true }) ?? (lst(pl.target) ? '대상 자리가 비어 있지 않음' : !plainDir(pl.backup.path) ? '백업으로 옮긴 옛 판이 진짜 폴더가 아님(링크·없음)' : null)
     if (lost) throw new InstallError(5, `바꿔치기 실패 + 되돌리지 않음(${lost} — 옮기지 않았다) — 옛 판은 ${slash(pl.backup.path)} 에 그대로 있다(경로를 확인한 뒤 손으로 ${slash(pl.target)} 로 되돌린다): ${why}`)
-    try { move(pl.backup.path, pl.target); try { rmdirSync(pl.backup.dir) } catch { /* 빈 폴더가 남아도 무해 */ } } catch (e2) { throw new InstallError(5, `바꿔치기 실패 + 되돌리기도 실패 — 옛 판은 ${slash(pl.backup.path)} 에 있다(손으로 ${slash(pl.target)} 로 되돌린다): ${why} / ${String(e2?.message ?? e2).split('\n')[0].slice(0, 120)}`) }
+    try { move(pl.backup.path, pl.target, () => { const b = placeProblem(pl, { backup: true }); if (b) throw new Error(`${b} — 재시도 중 옮기지 않음`) }); try { rmdirSync(pl.backup.dir) } catch { /* 빈 폴더가 남아도 무해 */ } } catch (e2) { throw new InstallError(5, `바꿔치기 실패 + 되돌리기도 실패 — 옛 판은 ${slash(pl.backup.path)} 에 있다(손으로 ${slash(pl.target)} 로 되돌린다): ${why} / ${String(e2?.message ?? e2).split('\n')[0].slice(0, 120)}`) }
     throw new InstallError(4, `바꿔치기 실패 — 옛 판을 제자리로 되돌림: ${why}`)
   }
 }
@@ -302,6 +302,7 @@ export function apply(pl, { hook = null } = {}) {
     failPoint(pl, 'check')
     const bad = verifyTree(pl.staging, { files: src.files, from: SRC, imports: true })
     if (bad.length) throw new InstallError(4, `새 판 확인 실패 — 대상은 그대로: ${bad.slice(0, 5).join(' / ')}`)
+    guardPlaces(pl, pl.staging) // 설치 기록 파일을 쓰기 직전에도(O5 3차 확인 sol)
     writeFileSync(join(pl.staging, 'INSTALLED.json'), `${JSON.stringify({ schema: INSTALL_SCHEMA, commit: src.commit, at: pl.now.toISOString(), from: slash(SRC) }, null, 2)}\n`, { flag: 'wx' })
     swap(pl, pl.staging, hook) // 직전에 루프·실제 경로를 다시 확인한다
   } catch (e) {
