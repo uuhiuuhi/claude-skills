@@ -323,7 +323,7 @@ test('두 파일 중 하나만 바뀐 실패(sol·astra medium) — 실제로 �
 })
 
 test('소스 —자식 프로세스·eval·네트워크 없음 · 쓰기는 원자적 쓰기 한 곳뿐', () => {
-  const src = readFileSync(RECORD, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  const src = readFileSync(RECORD, 'utf8').replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
   for (const bad of [/child_process/, /\beval\s*\(/, /new\s+Function\b/, /\bimport\s*\(/, /\brequire\s*\(/, /appendFile|unlink|copyFile|createWriteStream|truncate|utimes|symlinkSync|chmod/, /node:(http|https|net|dgram|tls|dns|worker_threads|vm)\b/, /\bfetch\s*\(|WebSocket|XMLHttpRequest/]) assert.equal(bad.test(src), false, `금지 패턴 ${bad}`)
   for (const fn of ['writeFileSync(', 'renameSync(', 'mkdirSync(', 'rmSync(']) assert.equal(src.split(fn).length - 1, 1, `${fn} 는 한 번만(원자적 쓰기 안)`)
   const body = /export function writeAtomic[\s\S]*?\n}\n/.exec(src)[0]
