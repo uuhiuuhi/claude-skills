@@ -78,8 +78,11 @@ function makeProject(root, s) {
     for (let i = 0; i < (s.held ?? 0); i++) writeFileSync(join(release.gitrunnerDir, 'held', `20261220-rel-${i}.json`), '{}')
     writeFileSync(join(release.gitrunnerDir, 'STATUS.log'), ['2026-12-19 10:00 · 20261219-rel · done · main 1234567ab', s.statusLast ?? '2026-12-20 10:00 · 20261220-rel · done · main 89abcdef0'].join('\n') + '\n')
   }
-  return { cfg: { id: s.id, name: s.name, clone, state, configProject: s.id, remote: `test/${s.id}`, gapLogs: ['gap-apply.log'], release }, level: join(state, 'orch-level.json') }
+  return { cfg: { id: s.id, name: s.name, clone, state, configProject: s.id, remote: `test/${s.id}`, tasks: { runner: `${s.id}-auto-slots`, watchdog: `${s.id}-watchdog` }, gapLogs: ['gap-apply.log'], release }, level: join(state, 'orch-level.json') }
 }
+/** 가짜 예약 조회 결과(schtasks /query /fo csv /v 모양 · 한글 Windows 낱말) — 진짜 schtasks 는 시험에서 부르지 않는다. */
+const TASK_HEAD = ['호스트 이름', '작업 이름', '다음 실행 시간', '상태', '로그온 모드', '마지막 실행 시간', '마지막 결과', '만든 이', '실행할 작업', '시작 위치', '설명', '예약된 작업 상태', '유휴 시간', '전원 관리']
+const taskCsv = (name, state = '사용', status = '준비') => [TASK_HEAD, ['PC', `\\${name}`, '2026-12-21 오전 9:05:00', status, '대화형/백그라운드', '2026-12-21 오전 8:35:01', '0', 'user', 'cmd /c run', 'N/A', 'N/A', state, '사용 안 함', '']].map((r) => r.map((c) => `"${c}"`).join(',')).join('\r\n') + '\r\n'
 
 const HANDOVER = (conclusion, remaining, junk = []) => ['# 총괄 인수인계', '> orch-handover/1', '', '- 날짜: 2026-12-20', '- 기록 시각: 2026-12-20T00:10:00.000Z', `- 결론: ${conclusion}`, '- 👤 말 건 횟수: 2', '- 실제 정지 푸시: 1 · 시험 푸시: 0', '- 결정 대기: 3', '- 남은 일:', ...remaining.map((t) => `  - ${t}`), ...junk, ''].join('\n')
 
@@ -94,7 +97,7 @@ async function makeScenario(name, specs, x = {}) {
   if (x.handover) writeFileSync(handoverPath, x.handover)
   const config = join(root, 'projects.json')
   writeFileSync(config, JSON.stringify({ schema: 'orch-projects/1', orchestratorDir: orchDir, projects: made.map((m) => m.cfg) }))
-  const { res } = await scan({ configPath: config, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: orchDir })
+  const { res } = await scan({ configPath: config, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: orchDir, taskQuery: (name) => taskCsv(name) })
   const scanFile = join(root, 'scan.json'); writeFileSync(scanFile, JSON.stringify(res))
   const args = ['--scan', scanFile, '--now', iso(NOW), ...(x.levels === false ? [] : made.flatMap((m) => ['--level', m.level])), ...(x.handover ? ['--handover', handoverPath] : []), ...(x.metrics ? ['--metrics', join(orchDir, 'metrics')] : [])]
   return { name, root, res, args, levels: x.levels === false ? [] : made.map((m) => readLevelFile(m.level)), handover: x.handover ? parseHandover(x.handover) : null, metrics: x.metrics ? loadMetrics(join(orchDir, 'metrics'), '2026-12-21') : null }
@@ -297,7 +300,7 @@ function proj(days = three({ 3: 2 }), set = {}) {
   return {
     id: 'x', name: 'X', pairOk: true,
     watchdog: { status: 'reporting', verdict: 'ok', verdictAt: '2026-12-21 08:25:00', task: 'Disabled' },
-    liveness: { lock: { present: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: SHA_A } },
+    liveness: { lock: { present: false }, gapApply: { phase: 'none' } }, schedule: { runner: { task: 'x-auto-slots', enabled: false, running: false } }, devStatus: { git: { dirty: 0, ahead: 0, behind: 0, originMain: SHA_A } },
     stories: { done: 12 }, doneByDay: { diff: {}, avgFullDays: 1 },
     planner: { status: 'ok', damaged: OK_DMG, last: { ...days.at(-1), stale24h: false }, recent: days.slice(-2), lastByDay: days, consecutivePickedZero: days.length },
     needsHuman: { status: 'empty', stale: false, writtenAt: iso(NOW - 10 * M), items: [] }, feedQueues: { pending: 0 }, retro: { waitingTotal: 0, capped: [], missingRow: [] },
@@ -771,4 +774,40 @@ test('시험 경보 수신은 따로(2차 sol·astra high) — 실제 경보 수
   assert.equal(t.json.alertPath.lastReceivedAt, null); assert.equal(t.json.alertPath.lastTestReceivedAt, '2026-12-20T23:20:00.000Z')
   const both = build(S.normal) // 실제 수신(12-20 14:03)과 그 뒤의 시험 수신(12-21 08:20)이 함께 있는 기록
   assert.match(both.text, /\n경보 경로: 마지막 received 12-20 14:03\(18시간 전\)/, '뒤에 온 시험 수신에 끌려가지 않는다'); assert.equal(both.json.alertPath.lastTestReceivedAt, '2026-12-20T23:20:00.000Z')
+})
+
+// ── O5: 「인계 가능 후보」는 직접 조회한 러너 예약이 꺼져 있을 때만(5차 sol high) ──────────────────────────
+test('러너 예약 직접 조회(O5 · 5차 sol high) — 예약을 다시 켰는데 lock 이 아직 없고 감시자 진단엔 옛 Disabled 가 남아도 인계 가능 후보가 나오지 않는다 · 조회 실패·시간 초과·없음 = 모름', async () => {
+  const d = three({})
+  const run = (runner) => ({ schedule: runner === undefined ? undefined : { runner } })
+  const st = (set) => completionStage(proj(d, set))
+  assert.equal(st({}).stage, 'handover-ready', '기준: lock 없음 · 감시자 진단 Disabled · 직접 조회 사용 안 함')
+  // 지적 재현 — 예약이 켜짐(다음 회차 대기 중 · lock 없음 · 감시자 진단은 옛 Disabled)
+  const on = st(run({ task: 'x-auto-slots', enabled: true, running: false, nextRun: '2026-12-21 오전 9:05:00' }))
+  assert.equal(on.stage, 'exhausted'); assert.deepEqual(on.entry.unmet, ['③러너 정지'])
+  assert.deepEqual(st(run({ task: 'x-auto-slots', enabled: false, running: true })).entry.unmet, ['③러너 정지'], '꺼졌다고 나와도 실행 중이면 정지가 아니다')
+  // 조회 실패·시간 초과·없음·칸 없음(옛 수집 결과)·모르는 낱말·이상한 값 = 모름 → 후보 아님
+  for (const runner of [U('예약 조회 시간 초과(15초)'), U('예약 조회 실패(없는 작업·권한 · exit 1)'), U('projects.json 에 러너 예약 이름(tasks.runner) 없음·모양 다름'), undefined, null, {}, { enabled: U('모르는 낱말'), running: false }, { enabled: 'no', running: false }, { enabled: false }, { enabled: false, running: U('x') }]) {
+    const s = st(run(runner))
+    assert.equal(s.stage, 'exhausted', JSON.stringify(runner)); assert.deepEqual(s.entry.unknown, ['③러너 정지'], JSON.stringify(runner))
+  }
+  assert.ok(isUnknown(entryConditions(proj(d, { schedule: U('수집 실패') })).c3.ok))
+  // 틈 적용(gap-apply)이 예약을 잠깐 꺼 둔 동안은 정지가 아니다(12-21 실측: 세 러너 모두 「사용 안 함 + 실행 중 + 틈 적용 waiting」) — 도는 회차가 끝나 lock 이 사라진 짧은 틈에도 후보가 나오지 않는다
+  for (const phase of ['waiting', 'applying', 'disabled']) { const s = st({ liveness: { lock: { present: false }, gapApply: { phase, deadline: '2026-12-21T22:38:54+0900', overdue: false } } }); assert.equal(s.stage, 'exhausted', phase); assert.deepEqual(s.entry.unmet, ['③러너 정지'], phase) }
+  for (const gapApply of [undefined, null, U('gap-apply.disabled.json 읽기 실패'), {}, { phase: null }]) assert.deepEqual(st({ liveness: { lock: { present: false }, gapApply } }).entry.unknown, ['③러너 정지'], JSON.stringify(gapApply))
+  assert.equal(entryConditions(proj(d, { schedule: run({ task: 'x-auto-slots', enabled: false, running: true }).schedule, liveness: { lock: { present: true }, gapApply: { phase: 'waiting' } } })).c3.ok, false, '실측 모양 그대로 = 정지 아님')
+  // 직접 조회가 꺼짐이어도 lock 이 있거나 감시자 진단이 Disabled 가 아니면 그대로 미충족(조건을 줄이지 않았다)
+  assert.equal(entryConditions(proj(d, { liveness: { lock: { present: true } } })).c3.ok, false)
+  assert.equal(entryConditions(proj(d, { watchdog: { status: 'reporting', verdict: 'ok', verdictAt: '2026-12-21 08:25:00', task: 'Ready' } })).c3.ok, false)
+  // 보고 — 예약이 켜져 있으면 👤 차례에 last-check 재료가 없다 · 꺼져 있을 때만 「후보」
+  const kinds = (set) => buildReport(fresh1([proj(d, set)]), { nowMs: NOW }).json.humanTurns.all.map((t) => t.kind)
+  assert.deepEqual(kinds({}), ['last-check']); assert.deepEqual(kinds(run({ task: 'x-auto-slots', enabled: true, running: false })), []); assert.deepEqual(kinds(run(U('예약 조회 시간 초과(15초)'))), [])
+  // 수집 → 보고 한 바퀴: 가짜 조회가 「사용」이면 입장 조건 ③ 미충족 · 「사용 안 함」이면 그 칸은 통과(감시자 진단·lock 은 따로 본다)
+  const root = join(ROOT, 'sched'); const made = makeProject(root, { id: 'solo', name: 'Solo', mode: 'main-merge', done: [3, 3, 3, 3], total: 3, retroDone: true, task: 'Disabled', lock: 'none', obs: zero3([]) })
+  const config = join(root, 'projects.json'); const orchDir = join(root, '.orchestrator'); mkdirSync(orchDir, { recursive: true })
+  writeFileSync(config, JSON.stringify({ schema: 'orch-projects/1', projects: [made.cfg] }))
+  const scanWith = async (state) => (await scan({ configPath: config, nowMs: NOW, days: 7, network: false, devstatus: false, testDir: orchDir, taskQuery: (name) => taskCsv(name, state, state === '사용' ? '준비' : '사용 안 함') })).res.projects[0]
+  const pOn = await scanWith('사용'); const pOff = await scanWith('사용 안 함')
+  assert.equal(pOn.liveness.lock.present, false); assert.equal(pOn.watchdog.task, 'Disabled'); assert.equal(pOn.schedule.runner.enabled, true)
+  assert.equal(entryConditions(pOn).c3.ok, false, '옛 Disabled 진단 + lock 없음이어도 직접 조회가 켜짐이면 정지가 아니다'); assert.equal(entryConditions(pOff).c3.ok, true)
 })

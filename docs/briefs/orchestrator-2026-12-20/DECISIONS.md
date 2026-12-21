@@ -162,3 +162,46 @@
 - 편성기 선행 파서 수리(plan-dag·plan-queue) → 👤 승인 → main 2c34712 → 세 러너 설치 요청.
 - BarosOne main 반영 32회 실패 = PC 부하 시간 초과(코드 결함 아님 · BarosOne 창 진단) → 👤 「BarosOne 검사 재실행 허용」(실패 파일만 1회 재실행 · 재실패면 올리지 않음 · 기록).
 - 👤 「멈춤 방지 규칙 넣어」 → 전역 CLAUDE.md G§10 「codex exec 는 항상 < /dev/null」.
+
+## O5 결과 — 설치 · 예약 2개 문안 · 주 1회 모드(mode.json · 보험 집계) · 넘어온 4건 (12-21 · 갈래 auto/2026-12-21-orch-o5 · 위험 7 · **초안 — 지휘 창이 확정**)
+- **만든 것**(`orchestrator/`):
+  - `scripts/install-orch.mjs` — 스킬 설치 「바꿔치기」. 대상 `~/.claude/skills/orchestrator` 고정 · 기본 미리 보기(쓰기 0) · `--apply`: 미커밋 원본 거부 → 경보 루프 도는 중 거부(`~/.orchestrator/loop.json` 심박 5분 이내 ∧ `loop.run`) → 대상 옆 `.orchestrator.new-<시각>` 에 복사 → 목록·크기·지문 대조 + `.sh` LF + `.mjs` `node --check` + 시험 아닌 `.mjs` 가져오기 확인 → `INSTALLED.json {schema, commit, at, from}` → 옛 판을 스킬 폴더 밖 `~/.claude/skills.bak-<날짜>-orchestrator-<커밋>/orchestrator` 로 이름 바꾸기 → 새 판을 대상 이름으로 · 도중 실패면 되돌림(코드 4) · `--rollback <백업> [--apply]`.
+  - `references/schedules.md` — 예약 2개 값 표 · 「총괄 매일 보고」 자족 지시문 · 👤 등록 절차 ①~⑥(직접 붙여 넣을 한 덩어리 · auto 저장 확인 · 「지금 실행」 · 도구 승인 목록 확인 · 첫 3일 · 되돌리는 법) · 보고 주기 바꾸기 · 👤 확인 3건(휴대폰 수신 2 · Duet) · 설치. `insurance-prompt.md` = 확정본(제목의 「초안」 제거 + 5번 집계 단계 + 부를 수 있는 명령·금지 목록 맞춤).
+  - `scripts/orch-mode.mjs` — `mode.json {schema:"orch-mode/1", report, alert, changedAt, by}` 보기·바꾸기(👤 터미널 전용 · 경로 고정). `show` · `set weekly`(= `p6Tally` 「전환 조건 충족」일 때만 · 아니면 까닭과 함께 거부) · `set daily`(언제나) · 출력 끝에 앱 예약 주기 안내. 읽는 쪽 `alert-lib readMode` 는 `schema` 가 다르면 매일 모드로 읽게 맞춤.
+  - `scripts/orch-tally.mjs` — 주 1회 모드 보험 집계(N9). 보험이 부르는 명령 **1개**(인수 없음) · 원격 조회·현황판·예약 조회를 끄고 수집(네트워크 0) · `orch-record recordTally` 로 그날 기록 파일 하나만(보고 창 칸 보존 · 깨진 파일이면 거부) · 실패면 `line` = 「집계 기록 실패 — <사유>」.
+  - `orch-scan.mjs` — 러너 예약 직접 조회(`schtasks /query /tn <이름> /fo csv /v` · 읽기 전용 · 15초 기한) → 프로젝트마다 `schedule.runner {task, enabled, running, status, nextRun, lastRun, lastResult}`. `projects.json` 에 `tasks.runner`·`tasks.watchdog`.
+- **시험**: 154 → **185/185**(+31 = 예약 조회 1 · 보고 판정 1 · 기록 병합 1 · 보험 집계 병합 1 · `orch-mode.test.mjs` 11 · `orch-tally.test.mjs` 7 · `install-orch.test.mjs` 9). 전부 임시 폴더(가짜 홈·가짜 저장소) — 진짜 `schtasks`·진짜 `~/.orchestrator`·스킬 폴더·러너 폴더는 시험에서 건드리지 않는다.
+- **실제 PC 확인(읽기 전용 · 12-21 13시)**: 설치 미리 보기(대상 없음 = 첫 설치 · 미커밋이라 거부 표시) · `orch-scan --no-devstatus --no-network` 로 세 러너 예약 직접 조회 = **셋 다 「사용 안 함 + 실행 중」**(틈 적용 `waiting` — 틈 적용이 예약을 잠깐 끈 채 도는 회차가 끝나기를 기다리는 중) · 수집 → 보고 한 바퀴 정상 · `orch-mode show`·`orch-tally`(매일 모드라 「건너뜀」 · 쓰기 0) · 설치 자리 모양의 임시 폴더에서 실제 스크립트 전부 문법·가져오기 통과(이웃 `batch-24-multiAG` 가 없으면 2건 실패 = 의도대로).
+- **넘어온 4건 결론**:
+  - ⓐ 단일 인계 커밋 = **이미 닫힘(코드 변경 없음)** — 인계는 「기록 줄 먼저(`alert-lib.mjs:616`) → 세대 파일(617)」이고 쓰는 명령 첫머리 `prepare`(581)·`syncLoop`(513)가 둘을 맞춘다. 「기록 줄만 쓰고 끊김 → 다음 호출이 복구」 시험이 이미 있다(`alert-lib.test.mjs:1363` ①②).
+  - ⓑ 기록 최댓값 병합 = **고침** — 말 건 횟수(누적값)는 큰 쪽 유지, 푸시 수·결정 대기(하루 전체를 다시 센 값)는 준 값이 있으면 최신값으로 덮음 · 안 준 값(모름)은 앞 값 유지(`orch-record.mjs:177`). 시험 `orch-record.test.mjs:367`.
+  - ⓒ 인계 직전 정지 상태 재확인 = **이미 반영(근거만)** — 기록은 기록 시각으로 다시 판정(`orch-record.mjs:272`) · 보고는 보고 시각으로 유효기간 재판정(`orch-report.mjs:319`) + 수집 5분 넘으면 「후보 — 다시 수집」(374) + 창은 묻기 직전 재수집(SKILL 3절 ④). 시험 `orch-record.test.mjs:349` · `orch-report.test.mjs:622`·`698`. 여기에 ⓓ 가 「재수집 때 예약을 직접 읽기」를 더했다.
+  - ⓓ 재수집 때 예약 직접 조회 = **고침**(5차 sol high) — `orch-scan.mjs:270~340`(조회·판독) · `orch-report.mjs:228~236`(입장 조건 ③ = lock 없음 ∧ 최신 감시자 진단 Disabled ∧ **직접 조회 「사용 안 함」·실행 중 아님** ∧ 틈 적용 대기 없음). 예약이 켜져 있거나 실행 중이면 미충족 · 조회 실패·15초 초과·없는 작업·모르는 낱말·이름 없음은 모름 → 어느 쪽이든 「인계 가능 후보」가 안 나온다. 시험 `orch-scan.test.mjs:425` · `orch-report.test.mjs:780`(가짜 조회 주입 · 쓰기 0 지문 유지).
+- 🔵 **작업 창이 정한 것**(되돌리는 법 = 해당 줄 되돌림):
+  - 설치 스크립트는 `.mjs`(시험하기 쉬움) · 복사 대상 = git 이 추적하는 파일만 · 「가져오기 확인」 추가(이웃 스킬 `batch-24-multiAG` 가 없으면 설치본이 안 열리는 것을 바꿔치기 전에 잡음) · `--rollback` 도 `--apply` 없이는 미리 보기 · 롤백은 문법 확인까지만(백업 자리에서는 이웃 스킬 경로가 달라 가져오기 확인 불가).
+  - 보험 집계는 새 스크립트 `orch-tally.mjs` + `orch-record` 의 좁은 함수(`recordTally`)로 — `orch-record` 의 「자식 프로세스 0·쓰기 한 곳」과 `alert-lib` 의 쓰기 허용 목록을 건드리지 않으려고. 결정 대기 수 = **원격 조회 없이 낸 보고의 👤 차례 총수**(평소 흐름 `--no-devstatus` 와 같은 수 · 현황판·원격이 있어야 나오는 last-check 권유 1건만 빠짐).
+  - 보험은 보고 창이 그날 이미 적은 프로젝트 요약·결론은 그대로 두고(보고 창 기록이 없던 날만 `summaryFrom:"insurance"` 로 요약을 새로 씀) 제 칸(`p6` 푸시·결정 대기 · 관측 누적 · `insurance{at,runs,needsHumanActive}`)만 고친다. 주 1회 모드가 아니면 쓰지 않는다.
+  - 집계 끝줄에 「매일 복귀 신호(…)」를 붙임(이번 주 실제 정지 푸시 ≥2 · 결정 대기 ≥3 — `p6Tally` 그대로). 푸시는 보내지 않는다.
+  - `orch-mode set daily --alert direct`(매일 보고 + 보험 직접 확인) 한 조합을 더 받음 — PLAN 4절 「보고 주기와 경보 운용을 따로」 + alert-path 「알려진 한계 1」(루프 2시간 상한 비용이 크면 쓰는 대안). 빼려면 `--alert` 처리 3줄.
+  - `readMode` 를 `schema:"orch-mode/1"` 일 때만 주 1회로 읽게 좁힘(손으로 만든 모양 다른 파일 = 매일 모드).
+  - 입장 조건 ③ 에 「틈 적용 대기 없음」을 더함 — 실측에서 틈 적용이 예약을 잠깐 「사용 안 함」으로 두는 것을 확인(도는 회차가 끝나 lock 이 사라진 짧은 틈에 정지로 보일 수 있음). 지시 범위(예약 직접 조회)의 같은 종류 구멍이라 함께 막음.
+  - 러너 예약 이름은 러너 설정이 가리키는 이름(`watchdog.runnerTask` 또는 `<project>-auto-slots`)과 같을 때만 조회(다른 프로젝트의 꺼진 예약을 이 러너 것으로 읽지 않게) · 일부러 끈 조회(`--no-schtasks`)는 보고의 「모름」 수에 안 셈.
+  - 매일 보고 지시문의 세션 id 는 `get_session self` 를 못 읽으면 `sched-<날짜-시각>` 으로 정해 쓰게 함(인계 주인 id 는 창마다 달라지기만 하면 된다).
+- **찾은 예약 작업 이름**(실제 조회로 확인 — 셋 다 있음):
+
+  | 프로젝트 | 러너 예약(`tasks.runner` · 조회함) | 감시자 예약(`tasks.watchdog` · 구분용) | 그 밖(참고 · 설정에 안 넣음) |
+  |---|---|---|---|
+  | Baroos | `BaroOS-auto-slots` | `BaroOS-watchdog` | `BaroOS-gitrunner`(깃러너) |
+  | BarosOne | `baroone-nonstop` | `baroone-watchdog` | — |
+  | BarosBid | `barosbid-auto-slots` | `barosbid-watchdog` | `barosbid-gitrunner`(문서에만 — 예약화는 Q4 대기) |
+
+  찾은 길: 작업 창에서 `schtasks /query /fo csv` 를 직접 치는 것은 권한 확인에 막혀, 러너 설정(`auto.config.json` 의 `watchdog.runnerTask`)·상태 폴더의 실행 스크립트·틈 적용 일지에서 이름을 읽고, 완성된 `orch-scan` 의 조회(같은 읽기 전용 명령)로 세 이름이 실제로 있음을 확인했다. 상태 폴더의 `*-nonstop.xml`(Baroos·BarosBid)은 등록 안 된 초안이다.
+- **받아들인 위험·남은 것**:
+  - 설치 바꿔치기의 두 이름 바꾸기 사이(아주 짧은 틈)에는 대상이 없다 · 그 틈에 프로세스가 죽으면 옛 판은 백업 폴더에 남는다(출력·코드 5 가 위치를 알림).
+  - 루프 「도는 중」 판정은 심박 5분 — 루프가 막 죽은 직후 5분은 설치가 거부된다(기다리면 됨) · 매일 보고 창이 루프 없이 스크립트를 돌리는 몇 초 사이의 설치는 막지 않는다(Windows 는 열린 파일이 있으면 이름 바꾸기가 실패 → 되돌림).
+  - 예약 조회 출력은 한글·영문 Windows 낱말만 안다(그 밖 언어 = 모름 = 후보 안 나옴 · 안전한 쪽).
+  - 주 1회 모드의 평일 `userTurns` 는 모름으로 남는다(보험이 모름) — 주 1회 → 매일 → 다시 주 1회 전환은 매일 모드 기록 7일이 다시 쌓여야 된다.
+  - 주 1회 모드의 복귀 신호는 보험 끝줄·월요일 보고에만 보인다(휴대폰 알림 아님 — 실제 정지 푸시 자체는 이미 갔다).
+  - 예약 2개 지시문은 실제 예약 창에서 아직 한 번도 돌지 않았다(👤 등록 뒤 「지금 실행」이 첫 실행) · 앱 예약 화면의 「도구 승인 목록」 위치는 화면을 보지 못하고 적었다(못 찾으면 그 창에 물어보는 길을 함께 적음).
+- **대기 루프 2시간 상한 실측**: (지휘 창이 채움)
+- **👤 몫**: 지휘 창이 main 에 합치고 설치(`install-orch.mjs --apply`)한 뒤 → `references/schedules.md` 「👤 등록 절차」 ①~⑥ + 「👤 확인 3건」.

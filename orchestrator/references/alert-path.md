@@ -1,7 +1,7 @@
 # 경보 길 (O4) — 러너 정지를 👤 휴대폰까지
 
 > 계획 = `docs/briefs/orchestrator-2026-12-20/PLAN.md` 4절 · 5절 O4 · 10절 N5·N6. 코드 = `orchestrator/scripts/alert-lib.mjs`(LLM 0) · `alert-wait.sh`(토큰 0). 시험 = `alert-lib.test.mjs` · `alert-wait.test.mjs`.
-> 아래에서 `LIB` = `node ~/.claude/skills/orchestrator/scripts/alert-lib.mjs` · `WAIT` = `bash ~/.claude/skills/orchestrator/scripts/alert-wait.sh`(설치 경로는 O5 에서 확정) · `S` = 이 창의 세션 id(`get_session self` 의 id · 영문·숫자·`_.:-` 만) · `G` = `takeover` 가 돌려준 `gen`.
+> 아래에서 `LIB` = `node ~/.claude/skills/orchestrator/scripts/alert-lib.mjs` · `WAIT` = `bash ~/.claude/skills/orchestrator/scripts/alert-wait.sh`(설치 경로 확정 = `~/.claude/skills/orchestrator` · 설치는 `scripts/install-orch.mjs` 바꿔치기 — **루프가 도는 중에는 설치가 거부된다**) · `S` = 이 창의 세션 id(`get_session self` 의 id · 영문·숫자·`_.:-` 만) · `G` = `takeover` 가 돌려준 `gen`.
 > 총괄 폴더는 `~/.orchestrator` **고정**이다 — `--dir`·환경변수로 바꾸지 못한다(시험만 `ORCH_TEST_DIR` — 임시 폴더 아래 시험 폴더 안의 `.orchestrator` · alert-lib·orch-record·orch-scan 이 같은 규칙 하나(`testRoot`)를 쓴다).
 
 ## 창이 부르는 명령
@@ -120,13 +120,14 @@
 - **종료 코드**: 0 정상 · 2 사용법(보험 발송 명령에 `--round` 없음 · 결과 확정에 `--attempt` 없음 포함) · 3 내 세대 아님 · 4 발송 잠금 사용 중·**중복 기동**·발송권 없음·시도 불일치·이미 확정된 결과 · 5 경로 거부 · 6 저하(설정 오류 · 기록 복구 실패 · 기록·사건 폴더를 못 읽음) · 7 주 1회 모드 루프 수명 끝 · **8 잠금 시간 초과**(`loop.lock` 을 10초 안에 못 잡음 · 쓰기 직전에 잠금을 잃음 — 잠시 뒤 다시 하면 된다) · 10 새 사건(`tick`·`check`).
 
 ## 주 1회 모드
-- `~/.orchestrator/mode.json`(쓰는 쪽 = O5·👤 · 총괄은 **제안만** · 이 모듈은 읽기만): `{ "schema":"orch-mode/1", "report":"daily"|"weekly", "alert":"loop"|"direct" }`. 파일이 없거나 못 읽으면 매일 모드(`daily`·`loop`).
+- `~/.orchestrator/mode.json`(쓰는 쪽 = **👤 이 터미널에서 돌리는 `scripts/orch-mode.mjs`** · 총괄 창·보험은 **제안만** · 이 모듈은 읽기만): `{ "schema":"orch-mode/1", "report":"daily"|"weekly", "alert":"loop"|"direct", "changedAt":<ISO>, "by":"user-cli" }`. 파일이 없거나 못 읽거나 `schema` 가 다르면 매일 모드(`daily`·`loop`). `set weekly` = `weekly`·`direct`(P6 전환 조건이 맞을 때만) · `set daily` = `daily`·`loop`(언제나) · `set daily --alert direct` = 매일 보고는 두고 경보만 직접 확인(아래 「알려진 한계」 1 의 대안).
 - `alert:"direct"`(주 1회 모드): 매일 창이 없으므로 루프에 기대지 않는다. 보험(1시간)이 **심박과 무관하게 매번** 직접 검사하고, 루프가 없어도 이상으로 치지 않는다(루프 사망 사건 없음).
+- 주 1회 모드(`report:"weekly"`)의 그날 기록(P6 재료 — 실제 정지 푸시·결정 대기·활성 사람 필요 수)은 보험이 회차마다 `scripts/orch-tally.mjs`(인수 없음 · 네트워크 0 · 쓰는 곳 = `metrics/YYYY-MM-DD.json` 한 파일)로 남긴다 — `insurance-prompt.md` 5번.
 - 월요일 창이 켠 루프는 **그 세대의 인계 뒤 26시간까지만** 돈다. 110분마다 다시 켜는 것은 그 안에서만 되고, 26시간이 지나면 `loop-start`·`tick` 이 코드 7 로 끝낸다(`ALERT-WAIT-EXPIRED … final=1` — 다시 켜지 않는다).
 - Duet 규칙은 두 모드 공통(보험 세션 기준).
 
-## 알려진 한계 (O5 전에 확인)
-1. **백그라운드 Bash 2시간 상한**: 도구 설명상 백그라운드 명령은 길어도 2시간(기본 10분) 뒤 끊기고 창이 깨어난다. O0 실측은 3분 30초 생존만 확인했다. 상한이 예약 창에도 그대로면 루프는 110분마다 창을 한 번 깨워 다시 켜야 한다(하루 약 13번 · 창 모델 비용 — 이 비용은 아직 안 쟀다). 비용이 보험보다 크면 매일 모드도 `alert:"direct"` + 보험 1시간(= PLAN O0 「ⓐ 실패」 대안)으로 바꾸는 것을 👤 에게 제안한다 — 코드는 두 방식 모두 지원. 110분 방식의 「끝남 → 창 깨어남 → 다시 켜기」는 예약 창의 Windows Git Bash 에서 O5 때 실제로 확인한다.
+## 알려진 한계
+1. **백그라운드 Bash 2시간 상한**: 도구 설명상 백그라운드 명령은 길어도 2시간(기본 10분) 뒤 끊기고 창이 깨어난다. O0 실측은 3분 30초 생존만 확인했다. 상한이 예약 창에도 그대로면 루프는 110분마다 창을 한 번 깨워 다시 켜야 한다(하루 약 13번 · 창 모델 비용 — 이 비용은 아직 안 쟀다). 비용이 보험보다 크면 매일 모드도 `alert:"direct"` + 보험 1시간(= PLAN O0 「ⓐ 실패」 대안 · 👤 이 `orch-mode.mjs set daily --alert direct` + 앱에서 보험 1시간)으로 바꾸는 것을 👤 에게 제안한다 — 코드는 두 방식 모두 지원. 110분 방식의 「끝남 → 창 깨어남 → 다시 켜기」 실측 결과는 `DECISIONS.md` 「O5 결과」에 적는다.
 2. 사건 파일·`alerts.log` 는 지우지 않는다(하루 몇 줄). 정리는 후속 과제.
 3. `received` 는 👤 답이 있어야 기록된다 — 답이 없으면 `requested` 로 남는다(거짓 성공을 만들지 않기 위한 선택).
 4. `send-check` 와 실제 푸시 사이(몇 초)에는 여전히 틈이 있다 — 창이 그 몇 초 사이에 2분 넘게 멈추면 옛 문장이 한 번 더 나갈 수 있다(문장은 고정 문장이라 내용 위험은 없다 · 2차 검토에서 받아들인 위험).

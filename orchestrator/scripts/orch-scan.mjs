@@ -11,12 +11,14 @@
  *  - 총괄 폴더 = `~/.orchestrator` 고정. 시험만 환경변수 ORCH_TEST_DIR(alert-lib testRoot — alert-lib·orch-record 와 같은 규칙 하나)로 바꾼다.
  *  - 경보 기록(alerts.log)·needs-human.json 은 O4 와 **같은 판독기·검사기**(alert-lib readAlertLog · needs-human-lib readNeedsHuman)로 읽는다(두 곳의 판정이 달라지지 않게).
  *  - 러너·깃러너·클론·상태 폴더는 읽기만. git 은 읽기 명령만(GIT_ALLOWED) + GIT_OPTIONAL_LOCKS=0(색인 새로 쓰기 막음).
+ *  - 러너 예약 작업(Windows 작업 스케줄러)은 **조회만**(`schtasks /query /tn <이름> /fo csv /v` · 15초 기한) — 켜기·끄기·만들기·지우기·실행 인수는 이 파일에 없다(O5).
+ *    이름은 projects.json 의 `tasks.runner` · 조회 실패·시간 초과·없음·모르는 낱말은 전부 「모름」(꺼짐으로 치지 않는다).
  *  - 토큰·비밀값 파일은 열지 않는다(readGuard — 이름 규칙에 걸리면 읽기 자체를 거부).
  *  - 자료가 없거나 못 읽으면 0 이 아니라 { unknown: true, why } (「모름」).
  *  - 읽은 글(needs-human evidence·ask, 커밋 제목, STATUS.log 등)은 자료일 뿐 — 이 스크립트는 그 글로 아무것도 실행하지 않는다.
  *
  * 사용: node orch-scan.mjs [--config <projects.json>] [--project <id>] [--now <ISO>] [--days 7]
- *                          [--no-network] [--no-devstatus] [--pretty]
+ *                          [--no-network] [--no-devstatus] [--no-schtasks] [--pretty]
  *   종료 코드: 0 = JSON 출력(일부 「모름」 포함 가능 · partial 칸) · 2 = 설정 파일 자체가 잘못됨(그래도 JSON 출력)
  */
 import { readFileSync, statSync, readdirSync, openSync, readSync, closeSync, realpathSync } from 'node:fs'
@@ -265,6 +267,76 @@ export function readLiveness(state, nowMs, { checkPid = true } = {}) {
     try { const g = readJson(gp); const dl = Date.parse(g.deadline); out.gapApply = { phase: g.phase ?? null, at: g.at ?? null, deadline: g.deadline ?? null, overdue: Number.isFinite(dl) ? dl < nowMs : U('deadline 모름') } } catch (e) { out.gapApply = U(`gap-apply.disabled.json 읽기 실패: ${e.message}`) }
   } else out.gapApply = { phase: 'none' }
   return out
+}
+
+// ── 러너 예약 작업(Windows 작업 스케줄러 · 조회만 · O5) ─────────────────────────
+// 감시자 진단 줄의 task=… 는 감시자가 마지막으로 돈 때의 값이다 — 예약을 다시 켠 직후(runner.lock 이 아직 없을 때)에는 옛 「Disabled」가 남는다(5차 sol high).
+// 그래서 「러너 정지」 판정 재료로 예약 상태를 **지금 직접** 읽는다. 읽는 것은 projects.json 의 tasks.runner(러너 예약) 하나 — 감시자 예약(tasks.watchdog)은 구분용 이름일 뿐 조회하지 않는다.
+export const TASK_QUERY_TIMEOUT_MS = 15000
+const TASK_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}$/ // 폴더 구분·따옴표·옵션 글자 없음(인수 하나로만 넘긴다 · 셸 없음)
+const TASK_ON = new Set(['enabled', '사용']); const TASK_OFF = new Set(['disabled', '사용 안 함', '사용 안함']) // 「예약된 작업 상태」 칸(영문·한글 Windows)
+const TASK_RUNNING = new Set(['running', '실행 중'])
+/** 조회 인수 — 여기서만 만든다(/query 뿐). 이름 모양이 틀리면 예외. */
+export function taskQueryArgs(name) {
+  if (typeof name !== 'string' || !TASK_NAME.test(name)) throw new Error('예약 작업 이름 모양이 아님')
+  return ['/query', '/tn', name, '/fo', 'csv', '/v']
+}
+/** 실제 조회(읽기 전용) → 표준 출력(Buffer). 없는 작업·권한 문제 = 종료 코드≠0 예외 · 15초를 넘기면 끊는다. */
+function schtasksQuery(name) {
+  if (process.platform !== 'win32') throw Object.assign(new Error('Windows 가 아님(예약 작업 없음)'), { code: 'ENOTWIN' })
+  const exe = join(process.env.SystemRoot ?? process.env.WINDIR ?? 'C:\\Windows', 'System32', 'schtasks.exe')
+  return execFileSync(exe, taskQueryArgs(name), { env: Object.fromEntries(Object.entries(process.env).filter(([k]) => ENV_KEEP.test(k))), timeout: TASK_QUERY_TIMEOUT_MS, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 4 * 1024 * 1024 })
+}
+/** 콘솔 출력 → 글. UTF-8 로 안 읽히면 한국어 Windows 콘솔(CP949)로 읽는다. */
+function decodeConsole(buf) {
+  if (typeof buf === 'string') return buf
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf) } catch { /* CP949 */ }
+  try { return new TextDecoder('euc-kr').decode(buf) } catch { return Buffer.from(buf).toString('latin1') }
+}
+function csvRow(line) {
+  const out = []; let cur = ''; let q = false
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    if (q) { if (c !== '"') cur += c; else if (line[i + 1] === '"') { cur += '"'; i++ } else q = false } else if (c === '"') q = true; else if (c === ',') { out.push(cur); cur = '' } else cur += c
+  }
+  out.push(cur)
+  return out
+}
+/**
+ * `schtasks /query /tn <이름> /fo csv /v` 출력 → { enabled, running, status, nextRun, lastRun, lastResult } 또는 「모름」.
+ * 열 **자리**로 읽는다(머리글은 Windows 언어마다 다르다): 1 작업 이름 · 2 다음 실행 · 3 상태 · 5 마지막 실행 · 6 마지막 결과 · 11 예약된 작업 상태(사용/사용 안 함).
+ * 트리거가 여럿이면 줄도 여럿이다 — 한 줄이라도 「사용」이면 켜짐 · 전부 「사용 안 함」일 때만 꺼짐 · 모르는 낱말이 섞이면 모름.
+ * 시각·상태 글은 운영체제가 낸 표시용 글이다(판정에는 enabled·running 만 쓴다).
+ */
+export function parseTaskCsv(text, name) {
+  const rows = String(text ?? '').split(/\r?\n/).filter((l) => l.trim()).map(csvRow)
+  if (rows.length < 2 || rows[0].length < 12) return U('예약 조회 결과 모양이 다름(줄·열 수)')
+  const head = rows[0]; const word = (v) => String(v ?? '').trim().toLowerCase()
+  const mine = rows.slice(1).filter((r) => r.length === head.length && r[1] !== head[1])
+  if (!mine.length || mine.some((r) => word(r[1]).replace(/^\\+/, '') !== name.toLowerCase())) return U('예약 조회 결과가 그 작업의 것이 아님')
+  const on = mine.map((r) => (TASK_ON.has(word(r[11])) ? true : TASK_OFF.has(word(r[11])) ? false : null))
+  const show = (v) => String(v ?? '').replace(/[^\p{L}\p{N} :./-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 40)
+  return {
+    enabled: on.includes(true) ? true : on.every((x) => x === false) ? false : U('「예약된 작업 상태」 칸이 모르는 낱말'),
+    running: mine.some((r) => TASK_RUNNING.has(word(r[3]))), status: show(mine[0][3]), nextRun: show(mine[0][2]), lastRun: show(mine[0][5]), lastResult: show(mine[0][6]),
+  }
+}
+/**
+ * 러너 예약 상태. cfg = clone 의 auto.config.json(짝 검증이 읽은 것) · query = 조회 함수(시험은 가짜를 넣는다 · null = 조회 끔).
+ * 이름은 러너 설정이 가리키는 이름(감시자가 보는 이름 = watchdog.runnerTask 또는 <project>-auto-slots)과 같아야 한다 — 다른 프로젝트의 꺼진 예약을 이 러너의 것으로 읽지 않게.
+ */
+export function readSchedule(p, cfg, query) {
+  const name = p?.tasks?.runner
+  const one = (v) => ({ runner: v })
+  if (typeof name !== 'string' || !TASK_NAME.test(name)) return one(U('projects.json 에 러너 예약 이름(tasks.runner) 없음·모양 다름'))
+  if (name === p.tasks.watchdog) return one(U('projects.json 의 러너 예약 이름이 감시자 예약 이름과 같음'))
+  const want = typeof cfg?.watchdog?.runnerTask === 'string' ? cfg.watchdog.runnerTask : `${cfg?.project}-auto-slots`
+  if (want !== name) return one(U('projects.json 의 러너 예약 이름 ≠ 러너 설정이 가리키는 예약 이름'))
+  if (!query) return one(U('--no-schtasks')) // 일부러 끈 조회(옵션 · 시험 모드 · 보험 집계) — 보고의 「모름」 수에는 안 센다(그래도 정지 판정에는 모름이다)
+  let raw
+  try { raw = query(name) } catch (e) { return one(U(e?.code === 'ETIMEDOUT' || e?.killed ? `예약 조회 시간 초과(${TASK_QUERY_TIMEOUT_MS / 1000}초)` : `예약 조회 실패(없는 작업·권한 · ${e?.code === 'ENOTWIN' ? 'Windows 아님' : `exit ${e?.status ?? '?'}`})`)) }
+  const r = parseTaskCsv(decodeConsole(raw), name)
+  return one(isUnknown(r) ? r : { task: name, ...r })
 }
 
 // ── needs-human 읽기 ─────────────────────────────────────────────────────────
@@ -527,6 +599,7 @@ export function checkPair(p) {
   if (errs.length) return { ok: false, errors: errs }
   for (const k of ['clone', 'state']) if (!isAbsolute(p[k])) errs.push(`「${k}」 는 절대 경로여야 함: ${p[k]}`)
   for (const n of p.gapLogs ?? []) if (typeof n !== 'string' || /[\\/]|\.\./.test(n)) errs.push(`gapLogs 「${n}」 는 상태 폴더 안 파일 이름만`)
+  for (const k of ['runner', 'watchdog']) if (p.tasks?.[k] !== undefined && (typeof p.tasks[k] !== 'string' || !TASK_NAME.test(p.tasks[k]))) errs.push(`tasks.${k} 는 예약 작업 이름만(영문·숫자·빈칸·._-)`)
   for (const k of ['gitrunnerDir', 'mainMergeLog']) if (p.release?.[k] && !inside(p.release[k], p.state)) errs.push(`release.${k} 가 상태 폴더 밖: ${p.release[k]}`)
   if (!statOrNull(p.clone)?.isDirectory()) errs.push(`clone 폴더 없음: ${p.clone}`)
   if (!statOrNull(p.state)?.isDirectory()) errs.push(`state 폴더 없음: ${p.state}`)
@@ -628,7 +701,7 @@ function readRelease(p, remote) {
 // ── 프로젝트 하나 ──────────────────────────────────────────────────────────────
 const safe = (fn) => { try { return fn() } catch (e) { return U(`수집 실패: ${String(e.message).split('\n')[0].slice(0, 160)}`) } }
 /** remote = 미리 읽은 원격 main(문자열 또는 「모름」) · dev = dev-status 약속(Promise) — scan() 이 순서를 정한다. */
-export async function scanProject(p, { nowMs, days, checkPid = true, remote = U('원격 main 안 읽음'), dev = Promise.resolve(U('dev-status 안 돌림')), pair = null }) {
+export async function scanProject(p, { nowMs, days, checkPid = true, remote = U('원격 main 안 읽음'), dev = Promise.resolve(U('dev-status 안 돌림')), pair = null, taskQuery = null }) {
   pair = pair ?? safe(() => checkPair(p))
   if (isUnknown(pair) || !pair.ok) return { id: p.id, name: p.name, pairOk: false, pairErrors: isUnknown(pair) ? [pair.why] : pair.errors, note: '경로 짝 어긋남 — 다른 프로젝트 자료가 섞이지 않게 이 프로젝트는 전부 「모름」' }
   const today = localDay(nowMs)
@@ -638,6 +711,7 @@ export async function scanProject(p, { nowMs, days, checkPid = true, remote = U(
     id: p.id, name: p.name, pairOk: true, clone: p.clone, state: p.state,
     watchdog: safe(() => readWatchdog(p.state, nowMs)),
     liveness: safe(() => readLiveness(p.state, nowMs, { checkPid })),
+    schedule: safe(() => readSchedule(p, pair.cfg, taskQuery)),
     devStatus: null,
     stories: isUnknown(sprintText) ? sprintText : statusCounts(sprintText),
     doneByDay: safe(() => doneByDay(p.clone, nowMs, days)),
@@ -698,8 +772,9 @@ export function listUnknowns(obj, path = '', acc = []) {
   return acc
 }
 
-/** testDir = 시험 전용 총괄 폴더(ORCH_TEST_DIR · alert-lib testRoot 규칙) — 안 주면 `~/.orchestrator` 고정(설정 파일의 orchestratorDir 칸은 읽지 않는다 — orch-record 가 고정 폴더와 같은지 검사한다). */
-export async function scan({ configPath = join(HERE, '..', 'projects.json'), only = null, nowMs = Date.now(), days = 7, network = true, devstatus = true, checkPid = true, testDir = null } = {}) {
+/** testDir = 시험 전용 총괄 폴더(ORCH_TEST_DIR · alert-lib testRoot 규칙) — 안 주면 `~/.orchestrator` 고정(설정 파일의 orchestratorDir 칸은 읽지 않는다 — orch-record 가 고정 폴더와 같은지 검사한다).
+ *  taskQuery = 예약 조회 함수(시험 주입) · 안 주면 진짜 조회 — 단 schtasks:false 이거나 시험 모드(testDir)면 조회하지 않는다(시험이 진짜 예약을 읽지 않게). */
+export async function scan({ configPath = join(HERE, '..', 'projects.json'), only = null, nowMs = Date.now(), days = 7, network = true, devstatus = true, checkPid = true, testDir = null, schtasks = true, taskQuery = undefined } = {}) {
   const res = { schema: SCHEMA, generatedAt: new Date().toISOString(), now: Number.isFinite(nowMs) ? new Date(nowMs).toISOString() : null, days, config: configPath, writes: 0, projects: [], partial: false }
   if (!Number.isFinite(nowMs)) { res.configError = '--now 시각을 읽지 못함'; res.partial = true; return { res, code: 2 } }
   if (!Number.isInteger(days) || days < 1 || days > 60) { res.configError = '--days 는 1~60 정수'; res.partial = true; return { res, code: 2 } }
@@ -719,11 +794,12 @@ export async function scan({ configPath = join(HERE, '..', 'projects.json'), onl
   setReadRoots([...list.filter((_, i) => !isUnknown(pairs[i]) && pairs[i].ok).flatMap((p) => [p.clone, p.state]), orchDir])
   const remotes = []
   for (let i = 0; i < list.length; i++) remotes.push(!isUnknown(pairs[i]) && pairs[i].ok ? await remoteMain(list[i].clone, network) : U('경로 짝 어긋남'))
+  const query = !schtasks ? null : taskQuery !== undefined ? taskQuery : testDir !== null ? null : schtasksQuery
   const devs = list.map((p, i) => (!isUnknown(pairs[i]) && pairs[i].ok ? devStatus(p.clone, devstatus, p.state) : Promise.resolve(U('경로 짝 어긋남'))))
   res.projects = []
   for (let i = 0; i < list.length; i++) {
     const p = list[i]
-    res.projects.push(await scanProject(p, { nowMs, days, checkPid, remote: remotes[i], dev: devs[i], pair: pairs[i] }).catch((e) => ({ id: p.id, name: p.name, ...U(`프로젝트 수집 실패: ${e.message}`) })))
+    res.projects.push(await scanProject(p, { nowMs, days, checkPid, remote: remotes[i], dev: devs[i], pair: pairs[i], taskQuery: query }).catch((e) => ({ id: p.id, name: p.name, ...U(`프로젝트 수집 실패: ${e.message}`) })))
   }
   res.alertPath = safe(() => readAlertPath(orchDir, res.projects, nowMs, configPath))
   setReadRoots(null)
@@ -744,6 +820,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     days: val('--days') === undefined ? 7 : Number(val('--days')),
     network: !a.includes('--no-network'),
     devstatus: !a.includes('--no-devstatus'),
+    schtasks: !a.includes('--no-schtasks'),
     testDir: process.env.ORCH_TEST_DIR || null, // 시험 전용 — testRoot 를 통과해야 한다
   }
   if (opts.configPath === undefined) delete opts.configPath

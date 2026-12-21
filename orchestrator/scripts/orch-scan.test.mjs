@@ -414,3 +414,70 @@ test('시험 폴더 규칙 통일(2차 sol·astra medium) — 수집기도 ORCH_
   assert.equal(JSON.parse(out).alertPath.loop.gen, 7)
   assert.match(SRC, /import \{[^}]*\btestRoot\b[^}]*\} from '\.\/alert-lib\.mjs'/); assert.doesNotMatch(SRC, /cfg\.orchestratorDir/)
 })
+
+// ── O5: 러너 예약 직접 조회(5차 sol high) — 진짜 schtasks 는 부르지 않는다(가짜 조회 결과 주입) ─────────────
+const TASK_HEAD_KO = ['호스트 이름', '작업 이름', '다음 실행 시간', '상태', '로그온 모드', '마지막 실행 시간', '마지막 결과', '만든 이', '실행할 작업', '시작 위치', '설명', '예약된 작업 상태', '유휴 시간', '전원 관리']
+const TASK_HEAD_EN = ['HostName', 'TaskName', 'Next Run Time', 'Status', 'Logon Mode', 'Last Run Time', 'Last Result', 'Author', 'Task To Run', 'Start In', 'Comment', 'Scheduled Task State', 'Idle Time', 'Power Management']
+const csvLine = (r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')
+const taskRow = (name, state, status = '준비', next = '2026-12-21 오전 9:05:00') => ['PC', `\\${name}`, next, status, '대화형/백그라운드', '2026-12-21 오전 8:35:01', '0', 'user', 'cmd /c "run, now"', 'N/A', 'N/A', state, '사용 안 함', '']
+const taskCsv = (rows, head = TASK_HEAD_KO) => [head, ...rows].map(csvLine).join('\r\n') + '\r\n'
+
+test('러너 예약 직접 조회(O5 · 5차 sol high) — 조회 인수는 /query 뿐 · 사용/사용 안 함·다음 실행·마지막 실행 · 실패·시간 초과·없음·모르는 낱말 = 모름', async () => {
+  // 조회 인수 — 여기서만 만든다
+  assert.deepEqual(SC.taskQueryArgs('baroone-nonstop'), ['/query', '/tn', 'baroone-nonstop', '/fo', 'csv', '/v'])
+  for (const bad of ['', '\\x', 'a/b', 'a"b', '/change', 'a\nb', null, 'x'.repeat(81)]) assert.throws(() => SC.taskQueryArgs(bad), /이름 모양/, String(bad))
+  const code = SRC.replace(/\r\n/g, '\n').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  for (const verb of ['/change', '/create', '/delete', '/run', '/end']) assert.equal(code.toLowerCase().includes(`'${verb}'`), false, `조회 말고는 없음: ${verb}`)
+  assert.equal(code.split('schtasks.exe').length - 1, 1); assert.match(code, /execFileSync\(exe, taskQueryArgs\(name\)/)
+  // 출력 읽기 — 한글·영문 Windows · 열 자리로 읽는다
+  const on = SC.parseTaskCsv(taskCsv([taskRow('fake-auto-slots', '사용')]), 'fake-auto-slots')
+  assert.deepEqual(on, { enabled: true, running: false, status: '준비', nextRun: '2026-12-21 오전 9:05:00', lastRun: '2026-12-21 오전 8:35:01', lastResult: '0' })
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('fake-auto-slots', '사용 안 함', '사용 안 함', 'N/A')]), 'fake-auto-slots').enabled, false)
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('Fake-Auto-Slots', 'Enabled', 'Running')], TASK_HEAD_EN), 'fake-auto-slots').running, true)
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('fake-auto-slots', 'Disabled', 'Disabled')], TASK_HEAD_EN), 'fake-auto-slots').enabled, false)
+  // 트리거가 여럿(줄 여럿): 하나라도 사용이면 켜짐 · 전부 사용 안 함일 때만 꺼짐 · 모르는 낱말이 섞이면 모름
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함'), taskRow('t', '사용')]), 't').enabled, true)
+  assert.equal(SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함'), taskRow('t', '사용 안 함')]), 't').enabled, false)
+  assert.ok(isUnknown(SC.parseTaskCsv(taskCsv([taskRow('t', '사용 안 함'), taskRow('t', '???')]), 't').enabled), '모르는 낱말을 꺼짐으로 읽지 않는다')
+  assert.ok(isUnknown(SC.parseTaskCsv(taskCsv([taskRow('t', '')]), 't').enabled))
+  // 모양이 다르면 통째로 모름: 빈 출력 · 머리글만 · 열 모자람 · 다른 작업의 줄
+  for (const text of ['', csvLine(TASK_HEAD_KO), '"a","b"\r\n"1","2"\r\n', taskCsv([taskRow('other-task', '사용 안 함')]), taskCsv([taskRow('t', '사용 안 함'), taskRow('other', '사용 안 함')])]) assert.ok(isUnknown(SC.parseTaskCsv(text, 't')), JSON.stringify(text.slice(0, 40)))
+  // readSchedule — 이름 검사 → 조회 → 판독. 조회 함수는 주입(가짜)
+  const P = { id: 'n', tasks: { runner: 'fake-auto-slots', watchdog: 'fake-watchdog' } }; const CFG = { project: 'fake' }
+  const asked = []
+  const ok = SC.readSchedule(P, CFG, (name) => { asked.push(name); return taskCsv([taskRow(name, '사용 안 함', '사용 안 함', 'N/A')]) })
+  assert.deepEqual(asked, ['fake-auto-slots']); assert.equal(ok.runner.task, 'fake-auto-slots'); assert.equal(ok.runner.enabled, false); assert.equal(ok.runner.nextRun, 'N/A')
+  // 한국어 Windows 콘솔(CP949) 바이트도 읽는다: 「사용 안 함」 = BB E7 BF EB 20 BE C8 20 C7 D4
+  const cp949 = Buffer.concat([Buffer.from(`${csvLine(TASK_HEAD_EN)}\r\n"PC","\\fake-auto-slots","N/A","x","x","N/A","0","u","c","N/A","N/A","`, 'latin1'), Buffer.from([0xBB, 0xE7, 0xBF, 0xEB, 0x20, 0xBE, 0xC8, 0x20, 0xC7, 0xD4]), Buffer.from('","x",""\r\n', 'latin1')])
+  assert.equal(SC.readSchedule(P, CFG, () => cp949).runner.enabled, false)
+  const why = (v) => { assert.ok(isUnknown(v.runner), JSON.stringify(v)); return v.runner.why }
+  assert.match(why(SC.readSchedule({ id: 'n' }, CFG, () => assert.fail('이름이 없으면 조회하지 않는다'))), /tasks\.runner/)
+  assert.match(why(SC.readSchedule({ id: 'n', tasks: { runner: 'a/b' } }, CFG, () => assert.fail('조회 안 함'))), /tasks\.runner/)
+  assert.match(why(SC.readSchedule({ id: 'n', tasks: { runner: 'other-auto-slots' } }, CFG, () => assert.fail('러너 설정과 다른 이름은 조회하지 않는다'))), /러너 설정/)
+  assert.match(why(SC.readSchedule({ id: 'n', tasks: { runner: 'fake-nonstop' } }, { project: 'fake', watchdog: { runnerTask: 'fake-auto-slots' } }, () => assert.fail('조회 안 함'))), /러너 설정/)
+  assert.equal(SC.readSchedule({ id: 'n', tasks: { runner: 'fake-nonstop' } }, { project: 'fake', watchdog: { runnerTask: 'fake-nonstop' } }, (n) => taskCsv([taskRow(n, '사용')])).runner.enabled, true, '러너 설정의 watchdog.runnerTask 와 같으면 통과')
+  assert.match(why(SC.readSchedule({ id: 'n', tasks: { runner: 'fake-auto-slots', watchdog: 'fake-auto-slots' } }, CFG, () => assert.fail('조회 안 함'))), /감시자 예약 이름과 같음/)
+  assert.equal(why(SC.readSchedule(P, CFG, null)), '--no-schtasks')
+  assert.match(why(SC.readSchedule(P, CFG, () => { throw Object.assign(new Error('spawnSync schtasks ETIMEDOUT'), { code: 'ETIMEDOUT' }) })), /시간 초과\(15초\)/)
+  assert.match(why(SC.readSchedule(P, CFG, () => { throw Object.assign(new Error('Command failed'), { status: 1 }) })), /조회 실패\(없는 작업·권한 · exit 1\)/)
+  assert.match(why(SC.readSchedule(P, CFG, () => 'ERROR: 지정된 파일을 찾을 수 없습니다.')), /모양이 다름/)
+  assert.equal(SC.TASK_QUERY_TIMEOUT_MS, 15000)
+  // 수집 전체 — 설정에 tasks 가 있고 조회를 주입하면 프로젝트마다 schedule 칸 · 쓰기 0 · 시험 모드에서 주입이 없으면 진짜 조회를 하지 않는다
+  const cfg2 = join(ROOT, 'projects-tasks.json')
+  writeFileSync(cfg2, JSON.stringify({ schema: 'orch-projects/1', projects: [{ id: 'normal', name: 'normal', clone: PROJECTS.normal.clone, state: PROJECTS.normal.state, configProject: 'fake', remote: 'test/fake', tasks: { runner: 'fake-auto-slots', watchdog: 'fake-watchdog' }, gapLogs: ['gap-apply.log'], release: { mode: 'main-merge', mainMergeLog: join(PROJECTS.normal.state, 'main-merge.log') } }] }))
+  const b = fingerprint(ROOT); const calls = []
+  const opts = { configPath: cfg2, nowMs: NOW, network: false, devstatus: false, testDir: ORCH }
+  const { res: r1 } = await scan({ ...opts, taskQuery: (name) => { calls.push(name); return taskCsv([taskRow(name, '사용', '실행 중')]) } })
+  assert.deepEqual(calls, ['fake-auto-slots']); assert.equal(r1.projects[0].schedule.runner.enabled, true); assert.equal(r1.projects[0].schedule.runner.running, true); assert.equal(r1.writes, 0)
+  const { res: r2 } = await scan(opts)
+  assert.equal(r2.projects[0].schedule.runner.why, '--no-schtasks', '시험 모드(testDir)에서는 진짜 schtasks 를 부르지 않는다')
+  const { res: r3 } = await scan({ ...opts, schtasks: false, taskQuery: () => assert.fail('--no-schtasks 면 조회하지 않는다') })
+  assert.equal(r3.projects[0].schedule.runner.why, '--no-schtasks')
+  assert.ok(r2.unknowns.some((u) => /schedule\.runner/.test(u)), '모름 목록에 실린다')
+  assert.equal(fingerprint(ROOT), b, '예약 조회를 넣어도 쓰기 0')
+  assert.match(checkPair({ id: 'n', clone: PROJECTS.normal.clone, state: PROJECTS.normal.state, configProject: 'fake', remote: 'test/fake', tasks: { runner: 'a\\b' } }).errors.join(), /tasks\.runner/)
+  // 이 저장소의 정본 설정 — 세 프로젝트 모두 러너 예약·감시자 예약 이름이 따로 적혀 있다
+  const real = JSON.parse(readFileSync(join(HERE, '..', 'projects.json'), 'utf8'))
+  assert.deepEqual(real.projects.map((p) => [p.id, p.tasks.runner, p.tasks.watchdog]), [['baroos', 'BaroOS-auto-slots', 'BaroOS-watchdog'], ['barosone', 'baroone-nonstop', 'baroone-watchdog'], ['barosbid', 'barosbid-auto-slots', 'barosbid-watchdog']])
+  for (const p of real.projects) assert.doesNotThrow(() => SC.taskQueryArgs(p.tasks.runner))
+})

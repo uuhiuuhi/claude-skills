@@ -666,12 +666,16 @@ export function loopStop(ctx, actor, token) {
   return withLoopLock(ctx, () => { if (readState(ctx, 'loop.run')?.token === token) removeFile(ctx, 'loop.run'); return { exit: EXIT.OK, ok: true } }, actor)
 }
 
-/** mode.json(읽기만 · 쓰는 쪽 = O5·👤). 없거나 모르는 값 = 매일 모드(loop). 주 1회 모드 = alert:"direct". */
+/**
+ * mode.json(읽기만 · 쓰는 쪽 = 👤 이 터미널에서 돌리는 orch-mode.mjs — 총괄 창·보험은 쓰지 않는다).
+ * 모양 = { schema:"orch-mode/1", report:"daily"|"weekly", alert:"loop"|"direct", changedAt, by }.
+ * 없음·못 읽음·schema 다름·모르는 값 = 매일 모드(daily·loop). 주 1회 모드 = alert:"direct".
+ */
+export const MODE_SCHEMA = 'orch-mode/1'
 export function readMode(ctx) {
   const m = readState(ctx, 'mode.json')
-  const report = m?.report === 'weekly' ? 'weekly' : 'daily'
-  const alert = m?.alert === 'direct' ? 'direct' : 'loop'
-  return { report, alert }
+  const ok = !!m && typeof m === 'object' && !Array.isArray(m) && m.schema === MODE_SCHEMA
+  return { report: ok && m.report === 'weekly' ? 'weekly' : 'daily', alert: ok && m.alert === 'direct' ? 'direct' : 'loop' }
 }
 
 // ── 사건 ─────────────────────────────────────────────────────────────────────

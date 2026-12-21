@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+/**
+ * orch-tally.mjs — 주 1회 모드 보험 집계 (O5 · 2026-12-21 · PLAN 4절 「주 1회 모드」 · 10절 N9)
+ *
+ * 주 1회 모드에는 매일 보고 창이 없다 — 그래서 「총괄 경보 보험」이 회차마다 이 명령 **하나**로 그날 기록(`~/.orchestrator/metrics/YYYY-MM-DD.json`)에
+ * 보고 주기(P6) 재료를 남긴다: 실제 정지 푸시 수(시험 제외) · 결정 대기 수 · 활성 사람 필요 수. 매일 복귀 신호(이번 주 실제 정지 푸시 ≥2 · 결정 대기 ≥3)는 이 기록으로 센다.
+ *
+ * LLM 0 · 외부 의존성 0 · **네트워크 0**(상태 수집을 원격 조회·현황판·예약 조회 없이 돈다 — 로컬 관측만 · 자식 프로세스는 수집기의 git 읽기 명령뿐).
+ * **인수를 받지 않는다**(자유 글이 명령줄에 실릴 틈이 없다). 시험만 ORCH_TEST_DIR 일 때 `--config <projects.json>` · `--now <ISO>`.
+ * 쓰는 곳 = 총괄 폴더의 그날 기록 파일 하나(orch-record recordTally — 같은 경로 검사·원자적 쓰기 · 보고 창이 적은 칸은 지우지 않고 합친다 · 깨진 파일은 덮어쓰지 않고 거부).
+ * 주 1회 모드(mode.json report=weekly)가 아니면 쓰지 않는다 — 매일 모드의 그날 기록은 보고 창 몫.
+ * 결정 대기 수 = 원격 조회 없이 낸 보고의 👤 차례 총수(현황판·원격이 있어야 나오는 last-check 권유 1건은 여기 안 들어간다).
+ *
+ * 출력 = JSON 한 줄. `line` 칸은 보험이 마지막 한 줄 끝에 **글자 그대로** 붙이는 고정 모양 문장(숫자·정해진 낱말뿐 — 읽은 글 없음):
+ *   성공 「집계 기록(MM-DD): 실제 정지 푸시 N · 결정 대기 N · 사람 필요 N」(+ 복귀 신호면 「· 매일 복귀 신호(…)」)
+ *   실패 「집계 기록 실패 — <사유>」
+ * 종료 코드: 0 = 기록함(또는 매일 모드라 건너뜀) · 2 = 실패(쓰지 않음)
+ */
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { scan } from './orch-scan.mjs'
+import { loadMetrics, p6Tally } from './orch-report.mjs'
+import { recordTally } from './orch-record.mjs'
+import { openContext, readMode, status } from './alert-lib.mjs'
+
+const fail = (why) => Object.assign(new Error(why), { tally: true })
+const flat = (t) => String(t ?? '').replace(/[\u0000-\u001F\u007F「」]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+
+/** 한 번 실행 → { ok, line, … }. testDir·configPath·nowMs 는 시험 전용(운영 = `~/.orchestrator` · 정본 projects.json · 지금). 실패는 예외. */
+export async function tally({ testDir = null, configPath = undefined, nowMs = Date.now() } = {}) {
+  if (!Number.isFinite(nowMs)) throw fail('--now 시각을 읽지 못함')
+  const ctx = openContext({ testDir: testDir ?? undefined, configPath, now: nowMs, env: {} }) // 총괄 폴더 검사(고정 경로 · 러너 폴더와 안 겹침) — 여기서는 읽기만
+  if (ctx.config.error) throw fail('설정(projects.json) 오류 — 러너 경로 목록을 모름')
+  const mode = readMode(ctx)
+  if (mode.report !== 'weekly') return { ok: true, skipped: true, mode, wrote: [], line: '집계 기록 건너뜀 — 주 1회 모드 아님(매일 모드의 그날 기록은 보고 창이 적는다)' }
+  const st = status(ctx) // 읽기만 — 오늘 푸시 집계(기록을 못 읽으면 null = 모름 · 앞서 적힌 값을 지킨다)
+  const n = (v) => (Number.isInteger(v) && v >= 0 ? v : null)
+  const realPushes = n(st.statsToday?.real?.pushes); const testPushes = n(st.statsToday?.test?.pushes)
+  const { res, code } = await scan({ ...(configPath ? { configPath } : {}), nowMs, days: 7, network: false, devstatus: false, schtasks: false, testDir })
+  if (code !== 0) throw fail(`상태 수집 실패 — ${flat(res?.configError) || '설정 오류'}`)
+  const r = recordTally(res, { testDir, nowMs, realPushes, testPushes, ...(configPath ? { configPath } : {}) })
+  const m = loadMetrics(join(r.dir, 'metrics'), r.day)
+  const t = p6Tally(m.records, { today: r.day, decisionsNow: r.p6.decisionsWaiting, firstDay: m.firstDay })
+  const num = (v) => (Number.isInteger(v) ? String(v) : '모름')
+  const line = `집계 기록(${r.day.slice(5)}): 실제 정지 푸시 ${num(r.p6.realStopPushes)} · 결정 대기 ${num(r.p6.decisionsWaiting)} · 사람 필요 ${num(r.insurance.needsHumanActive)}`
+    + (t.returnSignal === true ? ` · 매일 복귀 신호(이번 주 실제 정지 푸시 ${t.weekPushes} · 결정 대기 ${num(t.decisionsNow)}) — 👤 에게 매일 복귀를 제안할 때` : '')
+  return { ok: true, skipped: false, mode, day: r.day, wrote: r.wrote, p6: r.p6, insurance: r.insurance, returnSignal: t.returnSignal === true ? true : t.returnSignal === false ? false : null, weekPushes: t.weekPushes, line }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let out
+  try {
+    const a = process.argv.slice(2); const testDir = process.env.ORCH_TEST_DIR || null
+    const o = {}
+    for (let i = 0; i < a.length; i += 2) {
+      if (testDir === null || !['--config', '--now'].includes(a[i]) || a[i + 1] === undefined || Object.hasOwn(o, a[i])) throw fail('인수를 받지 않음(시험만 ORCH_TEST_DIR 과 함께 --config · --now)')
+      o[a[i]] = a[i + 1]
+    }
+    out = await tally({ testDir, configPath: o['--config'] !== undefined ? resolve(o['--config']) : undefined, nowMs: o['--now'] !== undefined ? Date.parse(o['--now']) : Date.now() })
+  } catch (e) {
+    const why = flat(String(e?.message ?? e).split('\n')[0]) || '오류'
+    out = { ok: false, code: e?.code ?? e?.exit ?? 'EFAIL', why, wrote: Array.isArray(e?.wrote) ? e.wrote : [], line: `집계 기록 실패 — ${why}` }
+  }
+  process.stdout.write(`${JSON.stringify(out)}\n`)
+  process.exitCode = out.ok ? 0 : 2
+}

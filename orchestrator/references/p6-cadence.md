@@ -1,15 +1,18 @@
 # 보고 주기 — 매일 ↔ 주 1회 (03-party P6 · DECISIONS D6)
 
-총괄은 숫자를 세어 **제안만** 한다. 바꾸는 것(`~/.orchestrator/mode.json` · 예약 주기)은 👤 이 앱에서 한다(O5). 바뀌는 것은 「보고 창」뿐 — 경보 길(루프·보험)은 따로 돈다.
+총괄은 숫자를 세어 **제안만** 한다. 바꾸는 것은 👤 — 모드 파일(`~/.orchestrator/mode.json`)은 터미널에서 `scripts/orch-mode.mjs`, 예약 주기는 앱에서(절차 = `schedules.md` 「보고 주기 바꾸기」). 「보고 주기」와 「경보 운용」은 모드 파일에 따로 적힌다(`report` · `alert`).
 
 ## 세는 것 (하루 단위 · `~/.orchestrator/metrics/YYYY-MM-DD.json` 의 `p6`)
 
 | 칸 | 뜻 | 어디서 오나 |
 |---|---|---|
 | `userTurns` | 그날 👤 이 총괄 창에 말 건 횟수 | 그날 창이 `orch-record --user-turns <누적>` 으로 적는다 → 다음 날 창은 **날짜별 기록**에서만 읽는다(인수인계의 「👤 말 건 횟수」는 보고의 「이전 창」 줄에 보일 뿐, 빈 날의 숫자를 채우지 않는다) |
-| `realStopPushes` | 실제 정지 푸시 수 | O4 뒤 `orch-record --real-pushes N` — 그 전에는 모름 |
+| `realStopPushes` | 실제 정지 푸시 수 | `orch-record --real-pushes N`(= `LIB status` 의 `statsToday.real.pushes`) — 안 주면 모름 |
 | `testPushes` | 시험 푸시 수(주 1회 시험 경보 등) | `--test-pushes N` — **전환·복귀 판단에 세지 않는다** |
 | `decisionsWaiting` | 그날 보고의 👤 차례 총수(결정 대기) | 스크립트가 계산 |
+
+- 같은 날 다시 기록하면: `userTurns` 는 누적값이라 **큰 쪽**을 지키고, 푸시 수·결정 대기는 그때마다 하루 전체를 다시 센 값이라 **최신값**으로 덮는다(잘못 센 값이 바로잡힌다). 안 준 값(모름)은 앞 값을 지우지 않는다.
+- **주 1회 모드**에서는 매일 창이 없으므로 「총괄 경보 보험」이 회차마다 `orch-tally.mjs` 로 같은 파일에 `realStopPushes`·`testPushes`·`decisionsWaiting` 과 `insurance { at, runs, needsHumanActive }` 를 남긴다(원격 조회 없이 · 보고 창이 적은 `userTurns`·요약은 그대로 · `userTurns` 는 보험이 모르므로 평일은 모름으로 남는다).
 
 ## 규칙 (`p6Tally()`)
 
@@ -23,6 +26,16 @@
 - `보고 주기(P6): 최근 7일(…) 말 건 날 n · 실제 정지 푸시 n(시험 n 제외) · 결정 대기 0인 날 n/7 → 주 1회 전환 조건 충족 — 제안만(바꾸는 것은 👤)`
 - `보고 주기(P6): 매일 유지 — <아닌 까닭>`
 - `보고 주기(P6): 판단 보류(기록 n/7일) — 모르는 날은 0 으로 세지 않음`
-- 뒤에 붙는 `· 복귀 신호(…) — 주 1회 모드면 매일 복귀 제안` 은 지금 모드가 주 1회일 때만 뜻이 있다(모드 파일은 O5 에서 생긴다).
+- 뒤에 붙는 `· 복귀 신호(…) — 주 1회 모드면 매일 복귀 제안` 은 지금 모드가 주 1회일 때만 뜻이 있다. 주 1회 모드의 평일에는 보험 끝줄의 `집계 기록(…) · 매일 복귀 신호(…)` 로도 보인다.
 
-👤 이 「주 1회로 바꿔」라고 하면: 총괄은 예약·`mode.json` 을 직접 바꾸지 않고, 앱에서 바꾸는 방법을 한 줄로 안내한다.
+## 바꾸는 법 (👤 · 터미널)
+
+```
+node ~/.claude/skills/orchestrator/scripts/orch-mode.mjs show          # 지금 모드 + 위 집계(읽기만)
+node ~/.claude/skills/orchestrator/scripts/orch-mode.mjs set weekly    # 전환 조건이 맞을 때만(아니면 까닭과 함께 거부 · 파일 그대로)
+node ~/.claude/skills/orchestrator/scripts/orch-mode.mjs set daily     # 매일 복귀 — 언제나 됨
+```
+- `set weekly` 는 위 `p6Tally()` 가 「전환 조건 충족」일 때만 된다 — 운영 14일 전 · 7일 중 빠진 날(깨진 기록 파일 포함) · 실제 정지 푸시 칸이 모름인 날 · 말 건 날 2일 이상 · 결정 대기 있던 날은 거부. 시험 푸시는 몇 건이든 상관없다.
+- 출력 끝에 앱에서 바꿀 예약 주기가 나온다(보험 2시간↔1시간 · 매일 보고 매일↔월요일). 스크립트는 예약을 만지지 않는다.
+
+👤 이 「주 1회로 바꿔」라고 하면: 총괄은 예약·`mode.json` 을 직접 바꾸지 않고, 위 명령과 앱에서 바꿀 것을 한 줄로 안내한다.

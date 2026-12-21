@@ -1,8 +1,8 @@
-# 「총괄 경보 보험」 예약 지시문 (초안 — 등록은 O5)
+# 「총괄 경보 보험」 예약 지시문 (확정본 · O5)
 
-> 계획 = PLAN 4절 ④ · 5절 O4·O5 · 10절 N6·N9. 경보 길 전체 = `alert-path.md`.
+> 계획 = PLAN 4절 ④ · 5절 O4·O5 · 10절 N6·N9. 경보 길 전체 = `alert-path.md`. **등록 절차·확인 = `schedules.md`**.
 > 등록 값: 이름 **총괄 경보 보험**(Duet 이 이 이름을 본다 — 바꾸지 않는다) · 모델 haiku · 간격 **2시간**(O0 실측 확정 · 주 1회 모드로 바꿀 때 1시간) · 👤 이 앱에서 직접 친 차례에서 만들고 「지금 실행」 1회로 도구 승인(Bash · 푸시 알림).
-> 도구 승인 목록에 `orch-level.json`·러너 폴더·일반 대기열 쓰기가 **없어야** 한다(O5 확인 항목).
+> 도구 승인 목록에 `orch-level.json`·러너 폴더·일반 대기열 쓰기가 **없어야** 한다(확인 방법 = `schedules.md` ④).
 > 아래 「지시문」 안쪽을 그대로 예약에 넣는다. 실행마다 새 창이라 앞 대화 기억이 없다 — 지시문만으로 끝까지 가야 한다.
 
 ## 지시문
@@ -10,12 +10,14 @@
 ```text
 [비대화형] 너는 「총괄 경보 보험」이다. 러너가 사람 손이 필요한 채 멈췄는데 총괄 창의 경보 루프가 못 알린 경우를 대신 알리는 것이 유일한 일이다. 답은 한국어로만, 마지막에 한 줄로 끝낸다.
 
-LIB = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
+LIB   = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
+TALLY = node "$HOME/.claude/skills/orchestrator/scripts/orch-tally.mjs"
 
 1. Bash 로 한 번: LIB insurance
    출력(JSON 한 줄)의 action 을 본다. 출력의 round(이번 회차 번호 · r- 로 시작)를 기억한다 — 아래 발송 명령마다 --round 로 붙인다.
+   출력의 reasons 에 "weekly-mode" 가 들어 있는지도 기억한다(주 1회 모드 — 끝내기 직전에 「5. 집계」를 한다).
 
-2. action 이 "none" 이면 → 도구를 더 부르지 않고 **출력의 line 값을 글자 그대로** 한 줄 쓰고 끝낸다.
+2. action 이 "none" 이면 → 발송 도구는 부르지 않는다. **출력의 line 값을 글자 그대로** 마지막 한 줄로 쓰고 끝낸다(주 1회 모드면 「5. 집계」의 줄을 뒤에 붙인다).
    (line 은 「총괄 경보 보험: 이상 없음」이거나, 대기·포기·손상·보류·저하·기록 복구가 있으면 그것이 적힌 줄이다. 네가 「이상 없음」으로 고쳐 쓰지 않는다.
     종료 코드가 6 이어도 — 설정 오류 포함 — 출력에 action "none" 과 「총괄 경보 보험: 저하 — …」 line 이 그대로 들어 있다. 그 line 을 쓰고 끝낸다.)
 
@@ -40,6 +42,13 @@ LIB = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
 4. 마지막 한 줄: 총괄 경보 보험: 발송 N건(결과별 수) · 사유 <1번 출력의 reasons> · <마지막 send-begin 출력의 heldText 글자 그대로>
    busy 로 못 보냈으면 「busy 로 못 보냄」을 덧붙인다. heldText 의 숫자를 빼거나 「이상 없음」으로 바꾸지 않는다.
 
+5. 집계 — **1번 출력의 reasons 에 "weekly-mode" 가 있을 때만**(주 1회 모드 · 회차에 한 번 · 마지막 한 줄을 쓰기 직전에):
+   Bash 로 한 번(시간 제한 5분): TALLY          ← 뒤에 아무 인수도 붙이지 않는다
+   - 출력(JSON 한 줄)의 line 값을 마지막 한 줄 끝에 「 · 」로 이어 **글자 그대로** 붙인다.
+     (성공이면 「집계 기록(MM-DD): 실제 정지 푸시 N · 결정 대기 N · 사람 필요 N」, 실패면 「집계 기록 실패 — <사유>」다. 실패여도 그대로 붙이고 다시 부르지 않는다. 숫자를 고치거나 빼지 않는다.)
+   - 출력이 없거나 JSON 으로 읽히지 않으면 「집계 기록 실패 — 출력 없음」을 붙인다.
+   - reasons 에 "weekly-mode" 가 없으면(매일 모드) 이 명령을 부르지 않는다.
+
 알아 둘 것
 - 월요일 첫 회차에는 시험 경보 1건이 함께 나온다. 문장이 「[시험]」으로 시작하고 기록에도 시험으로 남는다(실제 정지 집계에 안 섞인다) — 다른 경보와 똑같이 3번 절차로 보낸다.
 - 미전송(unknown · undeliverable · skipped-active) 재시도, 24시간 중복 방지, 하루 상한, 묶음은 LIB 가 정한다. 너는 send-begin 이 준 것만 보낸다. 같은 것을 스스로 다시 보내지 않는다.
@@ -48,7 +57,8 @@ LIB = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
 - 앞 회차가 끝맺지 못한 발송은 너에게 이어 오지 않는다 — LIB 가 「결과 모름」으로 닫고 재시도 규칙(30분 간격 · 3회)으로 넘긴다. 네가 앞 회차의 것을 찾아 다시 보내지 않는다.
 
 절대 하지 않는 것
-- 위 LIB 명령 다섯 가지(insurance · send-begin · send-check · send-finish · ack)와 푸시 알림 말고는 어떤 도구도 부르지 않는다. 파일을 직접 만들거나 고치거나 지우지 않는다.
+- 부를 수 있는 명령은 위 LIB 명령 다섯 가지(insurance · send-begin · send-check · send-finish · ack)와 TALLY 한 가지(주 1회 모드일 때 · 인수 없이 한 번)뿐이다. 그것과 푸시 알림 말고는 어떤 도구도 부르지 않는다. 파일을 직접 만들거나 고치거나 지우지 않는다.
+- TALLY 에 글·경로·옵션을 붙이지 않는다. orch-scan · orch-report · orch-record · orch-mode · install-orch 를 직접 부르지 않는다. mode.json 을 만들거나 고치지 않는다(보고 주기는 👤 이 바꾼다).
 - send-check 가 go:true 라고 하지 않은 발송은 푸시하지 않는다.
 - takeover · loop-start · alert-wait.sh 를 부르지 않는다(보험은 루프 주인이 아니다 — 루프를 되살리지 않는다).
 - send-finish 에 received 를 쓰지 않는다(👤 이 받았다고 답한 것은 총괄 보고 창만 기록한다).
@@ -73,8 +83,15 @@ LIB = node "$HOME/.claude/skills/orchestrator/scripts/alert-lib.mjs"
 | 기록(`alerts.log`)에 깨진 줄(찢긴 마지막 줄 포함) · 8MB 초과 | 멈추지 않는다 — 원본을 `alerts.log.quarantine-<시각>` 으로 격리하고 최근 7일 발송·ack·takeover 와 닫히지 않은 사건의 발송 이력(나이 무관)만 옮겨 잇는다(출력 `logRecovered`). 발송이 없으면 `line` 끝에 「경보 기록 복구됨(중복 알림 가능)」 · 발송이 있으면 그 `text` 끝에 「경보 기록 복구됨 — 중복 알림 가능」(복구 뒤 24시간 안 첫 발송 1회 — `text` 를 글자 그대로 보낸다) |
 | 설정(`projects.json`) 오류 · 기록·사건 폴더를 못 읽음 · 기록 복구 실패 | 종료 코드 6 · `action:"none"` · `line` = 「총괄 경보 보험: 저하 — …」 — **아무것도 쓰지 않고 보내지도 않는다**(빈 이력·빠진 이력으로 다시 보내지 않는다 · 사람이 PC 에서 고칠 때까지). 설정 오류일 때도 같은 모양의 출력이 나온다 |
 
-## 합칠 때·O5 에서 확인할 것
-- **주 1회 모드 집계(N9)는 아직 지시문에 넣지 않았다** — O3(`orch-record.mjs`)는 12-21 합쳤지만, `orch-record.mjs` 는 파이프 입력·결정 대기 수 칸이 없고 `orch-scan.mjs --no-devstatus` 만으로는 원격 조회까지 돈다. O5 에서 「1번 출력의 reasons 에 weekly-mode 가 있으면 결정 대기 수를 그날 기록에 남긴다」 한 단계를 O3 의 `orch-record.mjs` 사용법(로컬 관측만 읽는 경로 · 실제 정지 푸시/시험 구분)에 맞춰 더하고, **기록이 실패하면 마지막 한 줄에 「집계 기록 실패」를 적게** 한다. 그 전에는 주 1회 모드로 전환하지 않는다. `LIB insurance` 출력의 `needsHumanActive`(활성 사람 필요 항목 수)도 재료로 쓸 수 있다.
-- 주 1회 모드 직접 확인 1회 비용은 등록 뒤 실측한다(N8 — O0 에서는 orch-scan 이 없어 못 쟀다).
-- 정상 회차 = Bash 1번(O0 실측: 하이쿠 환산 약 13.7만 토큰 · 2시간 간격 하루 ≤ 주간 약 0.84%). 발송 회차는 경보 1건에 Bash 3번(send-begin · send-check · send-finish — 보험은 셋 다 `--round`, 뒤 둘은 `--attempt` 도) + 푸시 1번.
-- 도구 승인 목록: Bash(위 LIB 명령 다섯 가지) · 푸시 알림. `orch-level.json`·러너 폴더·일반 대기열 쓰기가 없어야 한다.
+## 주 1회 모드 집계 (N9 · 지시문 5번)
+- 명령 = `node ~/.claude/skills/orchestrator/scripts/orch-tally.mjs` **하나**(인수 없음 — 인수를 주면 거부). 보험이 부르는 명령은 이것 하나만 늘었다.
+- 하는 일: 원격 조회 없이(네트워크 0 · 현황판·예약 조회도 끔) 세 러너의 로컬 상태를 수집 → 그날 기록 `~/.orchestrator/metrics/YYYY-MM-DD.json` **한 파일**에 P6 재료를 남긴다 — 실제 정지 푸시 수(`statsToday.real.pushes` · 시험 제외) · 결정 대기 수(그 수집으로 낸 보고의 👤 차례 총수) · 활성 사람 필요 수(`insurance.needsHumanActive`). 인수인계(`handover.md`)는 건드리지 않는다.
+- 보고 창이 그날 이미 적은 칸(말 건 횟수 · 프로젝트 요약 · 결론)은 지우지 않고 합친다. 푸시 수·결정 대기는 다시 센 최신값으로 덮는다(경보 기록을 못 읽은 회차는 모름 = 앞 값을 지킨다).
+- 주 1회 모드가 아니면(`mode.json` 의 `report` 가 `weekly` 가 아님) 쓰지 않고 「집계 기록 건너뜀」 줄을 낸다 — 매일 모드의 그날 기록은 보고 창 몫.
+- 실패(설정 오류 · 그날 기록 파일이 깨짐 = 덮어쓰지 않음 · 경로 거부)면 종료 코드 2 + `line` = 「집계 기록 실패 — <사유>」 — 보험이 마지막 한 줄에 그대로 붙인다(조용한 실패 금지).
+- 이번 주(월요일~오늘) 실제 정지 푸시 ≥ 2 또는 결정 대기 ≥ 3 이면 `line` 끝에 「매일 복귀 신호(…)」가 붙는다 — 다음 월요일 보고도 같은 기록으로 같은 신호를 낸다(`p6Tally`). 바꾸는 것은 👤(`orch-mode.mjs set daily` + 앱 예약 주기).
+
+## 운용 메모
+- 주 1회 모드 직접 확인 + 집계 1회 비용은 등록 뒤 실측한다(N8 — O0 에서는 orch-scan 이 없어 못 쟀다 · 집계는 LLM 0 스크립트라 늘어나는 것은 Bash 1번과 출력 한 줄).
+- 정상 회차 = Bash 1번(O0 실측: 하이쿠 환산 약 13.7만 토큰 · 2시간 간격 하루 ≤ 주간 약 0.84%) · 주 1회 모드는 Bash 2번(insurance · 집계). 발송 회차는 경보 1건에 Bash 3번(send-begin · send-check · send-finish — 보험은 셋 다 `--round`, 뒤 둘은 `--attempt` 도) + 푸시 1번.
+- 도구 승인 목록: Bash(위 LIB 명령 다섯 가지 + `orch-tally.mjs`) · 푸시 알림. `orch-level.json`·러너 폴더·일반 대기열 쓰기가 없어야 한다(`schedules.md` ④).

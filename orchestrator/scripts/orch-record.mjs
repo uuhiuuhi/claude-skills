@@ -11,6 +11,7 @@
  * 총괄 폴더 = **`~/.orchestrator` 고정**(명령줄 인수로 못 바꾼다). 시험만 환경변수 ORCH_TEST_DIR 로 바꿀 수 있고, 그 값은 이 PC 임시 폴더 아래의 `.orchestrator` 여야 한다.
  * 총괄 폴더나 그 윗폴더가 링크·정션이면 거부 · projects.json(러너 폴더 목록)을 못 읽거나 모양이 틀리면 **쓰지 않는다**.
  * 쓰기 = 같은 폴더의 임시 파일 → 이름 바꾸기(원자적) · 임시 파일을 만들기 직전과 이름을 바꾸기 직전에 폴더의 실제 경로를 다시 확인한다.
+ * 주 1회 모드의 보험 집계(recordTally · 부르는 쪽 = orch-tally.mjs)는 같은 검사·같은 쓰기 함수로 **그날 기록 파일 하나만** 쓴다(인수인계는 안 건드림 · 보고 창이 적은 칸 보존).
  *
  * 경로 검사(불변식 3·6 — 실제 경로 기준 · 링크를 풀어서 본다): 아래는 모두 거부한다.
  *   총괄 폴더 밖 · 링크로 밖을 가리키는 곳 · `orch-level.json` · 경로 마디가 `runner-feed`·`queue*`·`gitrunner`·`*-auto` 인 곳
@@ -167,12 +168,19 @@ export function summarizeProject(p, view) {
   }
 }
 
-/** 같은 날 앞선 기록과 합친다 — 관측은 runId(없으면 at) 로 중복 제거 · P6 칸은 안 준 값이면 앞 값을 지킨다(말 건 횟수·푸시는 큰 쪽). */
+/**
+ * 같은 날 앞선 기록과 합친다 — 관측은 runId(없으면 at) 로 중복 제거 · P6 칸은 안 준 값(모름)이면 앞 값을 지킨다.
+ *   말 건 횟수 = 창이 넘기는 **누적값**이라 큰 쪽을 지킨다(늦게 온 작은 값이 줄이지 못한다).
+ *   푸시 수·결정 대기 = 그때마다 **하루 전체를 다시 센 값**(경보 기록 집계 · 👤 차례 총수)이라 준 값이 있으면 최신값으로 덮는다 — 잘못 센 값을 다음 기록이 바로잡는다(2차 sol medium · O5).
+ *   보험이 남긴 칸(insurance — 주 1회 모드 집계)은 보고 창이 다시 기록해도 지우지 않는다.
+ */
 export function mergeMetrics(prev, next) {
   const out = { ...next }
   const keepMax = (a, b) => (Number.isInteger(a) && Number.isInteger(b) ? Math.max(a, b) : Number.isInteger(b) ? b : Number.isInteger(a) ? a : null)
+  const latest = (a, b) => (Number.isInteger(b) ? b : Number.isInteger(a) ? a : null)
   const pp = obj(prev?.p6) ? prev.p6 : {}
-  out.p6 = { userTurns: keepMax(pp.userTurns, next.p6.userTurns), realStopPushes: keepMax(pp.realStopPushes, next.p6.realStopPushes), testPushes: keepMax(pp.testPushes, next.p6.testPushes), decisionsWaiting: next.p6.decisionsWaiting }
+  out.p6 = { userTurns: keepMax(pp.userTurns, next.p6.userTurns), realStopPushes: latest(pp.realStopPushes, next.p6.realStopPushes), testPushes: latest(pp.testPushes, next.p6.testPushes), decisionsWaiting: latest(pp.decisionsWaiting, next.p6.decisionsWaiting) }
+  if (obj(prev?.insurance)) out.insurance = prev.insurance
   out.firstRecordedAt = typeof prev?.firstRecordedAt === 'string' ? prev.firstRecordedAt : next.firstRecordedAt
   const before = obj(prev?.projects) ? prev.projects : {}
   out.projects = Object.fromEntries(Object.entries(next.projects).map(([id, cur]) => {
@@ -206,6 +214,50 @@ export function renderHandover({ day, nowMs, conclusion, p6, stages, remaining }
 /** 한 번 실행: scan(객체) + 옵션 → 두 파일 쓰기. 거부·오류는 예외 — 검사에서 걸리면 아무것도 안 쓴 상태 · 쓰는 도중 실패면 예외의 wrote 에 이미 바뀐 파일.
  *  testDir = 시험 전용 총괄 폴더(임시 폴더 아래만) — 안 주면 `~/.orchestrator` · hook = writeAtomic 시험 자리. */
 export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, notes = [], configPath = DEFAULT_CONFIG, hook = null } = {}) {
+  const { realDir, roots, day, metricsPath, handoverPath, json, next } = prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, configPath })
+  const merged = mergeMetrics(readDayFile(metricsPath, day), next)
+  // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
+  const remaining = [...json.humanTurns.all.map((t) => t.text), ...notes.filter((t) => typeof t === 'string' && t.trim()).slice(0, 10).map((t) => oneLine(t, 160))].slice(0, 20)
+  const handover = renderHandover({ day, nowMs, conclusion: json.conclusion.text, p6: merged.p6, stages: json.projects.map((p) => ({ name: p.name, label: p.stage.label })), remaining })
+  const wrote = []
+  try { for (const [path, text] of [[metricsPath, `${JSON.stringify(merged, null, 2)}\n`], [handoverPath, handover]]) wrote.push(writeAtomic(realDir, path, text, roots, hook)) } catch (e) { throw Object.assign(e, { code: e?.code ?? 'EWRITE', wrote }) } // 한쪽만 바뀌었으면 그대로 알린다
+  return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6 }
+}
+
+/** 그날 기록 파일 읽기 — 없음 = null · 있는데 못 읽거나 모양이 다르면: strict 면 예외(EMETRICS · 덮어쓰지 않는다), 아니면 null(보고 창은 새로 쓴다). */
+function readDayFile(metricsPath, day, strict = false) {
+  let raw
+  try { raw = readFileSync(metricsPath, 'utf8') } catch (e) { if (e?.code === 'ENOENT' || !strict) return null; throw fail('EMETRICS', '그날 기록 파일을 못 읽음 — 덮어쓰지 않음') }
+  try { const doc = JSON.parse(raw); if (obj(doc) && doc.schema === METRICS_SCHEMA && doc.day === day) return doc } catch { /* 아래에서 처리 */ }
+  if (strict) throw fail('EMETRICS', '그날 기록 파일이 깨짐(JSON·schema·day) — 덮어쓰지 않음')
+  return null
+}
+
+/**
+ * 주 1회 모드 보험 집계(PLAN 10절 N9 · O5) — 그날 기록 파일 **하나만** 쓴다(인수인계는 보고 창 몫이라 건드리지 않는다).
+ * 보험이 적는 칸 = P6 재료(실제 정지 푸시·시험 푸시·결정 대기 — 다시 센 최신값) · 유효 편성 관측 누적 · insurance { at, runs, needsHumanActive }.
+ * 보고 창이 그날 이미 적은 칸(말 건 횟수 · 프로젝트 요약 · 결론)은 지우지 않는다 — 그날 기록이 없거나 보험이 만든 요약(summaryFrom:'insurance')일 때만 요약을 새로 쓴다.
+ * 그날 파일이 있는데 깨졌으면 덮어쓰지 않고 거부한다(EMETRICS). scan = 원격 조회 없이 수집한 결과(부르는 쪽 = orch-tally.mjs).
+ */
+export function recordTally(scan, { testDir = null, nowMs = Date.now(), realPushes = null, testPushes = null, configPath = DEFAULT_CONFIG, hook = null } = {}) {
+  const { realDir, roots, day, metricsPath, next } = prepareDay(scan, { testDir, nowMs, userTurns: null, realPushes, testPushes, configPath })
+  const merged = mergeTally(readDayFile(metricsPath, day, true), next, nowMs)
+  const wrote = [writeAtomic(realDir, metricsPath, `${JSON.stringify(merged, null, 2)}\n`, roots, hook)]
+  return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6, insurance: merged.insurance }
+}
+/** 보험 집계 합치기 — prev = 그날 앞선 기록(없으면 null) · next = 이번 수집으로 만든 기록. */
+export function mergeTally(prev, next, nowMs) {
+  const base = mergeMetrics(prev, next)
+  const act = Object.values(next.projects).map((p) => (p.pairOk ? p.needsHuman?.active : null))
+  const insurance = { at: new Date(nowMs).toISOString(), runs: (Number.isInteger(prev?.insurance?.runs) ? prev.insurance.runs : 0) + 1, needsHumanActive: act.length && act.every(Number.isInteger) ? act.reduce((s, n) => s + n, 0) : null } // 못 읽은 프로젝트가 있으면 0 이 아니라 모름
+  if (!prev || prev.summaryFrom === 'insurance') return { ...base, summaryFrom: 'insurance', insurance }
+  const before = obj(prev.projects) ? prev.projects : {}
+  const mine = Object.entries(base.projects).map(([id, cur]) => [id, Object.hasOwn(before, id) && before[id]?.pairOk === true ? { ...before[id], observations: cur.pairOk ? cur.observations : before[id].observations ?? [] } : cur])
+  return { ...prev, updatedAt: next.updatedAt, p6: base.p6, projects: { ...before, ...Object.fromEntries(mine) }, insurance }
+}
+
+/** 공통 준비 — 입력·경로 검사 + 판정 + 그날 기록(next). 여기까지는 아무것도 쓰지 않는다(검사에서 걸리면 폴더도 안 만든다). */
+function prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, configPath }) {
   if (!Number.isFinite(nowMs)) throw fail('EINPUT', '--now 시각을 읽지 못함')
   if (!obj(scan) || scan.schema !== SCAN_SCHEMA || !Array.isArray(scan.projects)) throw fail('EINPUT', 'orch-scan 결과가 아님(schema 다름)')
   for (const [k, v] of [['user-turns', userTurns], ['real-pushes', realPushes], ['test-pushes', testPushes]]) if (v !== null && !(Number.isInteger(v) && v >= 0 && v <= 9999)) throw fail('EINPUT', `--${k} 는 0 이상 정수`)
@@ -225,15 +277,7 @@ export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = n
     p6: { userTurns, realStopPushes: realPushes, testPushes, decisionsWaiting: json.humanTurns.total },
     projects: Object.fromEntries(scan.projects.map((p, i) => [json.projects[i].id, summarizeProject(reageProject(p, nowMs), json.projects[i])])),
   }
-  let prev = null
-  try { prev = JSON.parse(readFileSync(metricsPath, 'utf8')); if (!obj(prev) || prev.schema !== METRICS_SCHEMA || prev.day !== day) prev = null } catch { prev = null }
-  const merged = mergeMetrics(prev, next)
-  // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
-  const remaining = [...json.humanTurns.all.map((t) => t.text), ...notes.filter((t) => typeof t === 'string' && t.trim()).slice(0, 10).map((t) => oneLine(t, 160))].slice(0, 20)
-  const handover = renderHandover({ day, nowMs, conclusion: json.conclusion.text, p6: merged.p6, stages: json.projects.map((p) => ({ name: p.name, label: p.stage.label })), remaining })
-  const wrote = []
-  try { for (const [path, text] of [[metricsPath, `${JSON.stringify(merged, null, 2)}\n`], [handoverPath, handover]]) wrote.push(writeAtomic(realDir, path, text, roots, hook)) } catch (e) { throw Object.assign(e, { code: e?.code ?? 'EWRITE', wrote }) } // 한쪽만 바뀌었으면 그대로 알린다
-  return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6 }
+  return { realDir, roots, day, metricsPath, handoverPath, json, next }
 }
 
 // ── 명령줄 ────────────────────────────────────────────────────────────────────

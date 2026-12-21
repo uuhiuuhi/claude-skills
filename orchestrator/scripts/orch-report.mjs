@@ -29,7 +29,7 @@ export const MAX_TURNS = 3
 export const LOOP_STALE_MIN = 5 // 루프 심박은 1분마다(PLAN 4절) — 5분 넘게 없으면 저하 구간(보험 경로만)
 export const MERGE_FAIL_TURN = 3 // main 반영 연속 실패가 이 횟수 이상이면 👤 차례에 올린다
 export const SCAN_FRESH_MIN = 30 // 수집 결과가 이보다 오래됐으면 「바닥」·완료 단계 같은 긍정 판정을 보류한다(보고 시각 기준으로 다시 본다)
-export const HANDOVER_FRESH_MIN = 5 // 「인계 가능 후보」(last-check 을 물을 재료)는 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
+export const HANDOVER_FRESH_MIN = 5 // 「인계 가능 후보」(last-check 을 물을 재료)는 수집한 지 이 안일 때만 낸다 — 그 사이 러너가 다시 켜졌을 수 있고(잠금·예약 상태는 수집 때 직접 읽은 그때의 사실), 이 스크립트는 다시 읽지 못한다(쓰기 0 · 자식 프로세스 0)
 export const LOG_RECOVERED_SHOW_MS = 24 * 3600000 // 경보 기록 복구(격리·순환)를 보고에 싣는 기간
 // 유효기간(orch-scan 과 같은 값 — 시험이 대조한다 · 이 파일은 자식 프로세스를 쓰는 orch-scan 을 불러오지 않는다)
 export const OBS_STALE_MS = 24 * 3600000 // 편성 관측
@@ -226,8 +226,14 @@ export function entryConditions(p) {
   else if (rel.mode !== 'ops-line') c.c2 = tri(rel.mode === 'main-merge' || rel.mode === 'gitrunner-window' ? true : U('반영 방식 모름'), '개발선 없음(해당 없음)')
   else c.c2 = tri(all3([g ? zero(g.queue) : U(''), g ? zero(g.running) : U(''), g ? zero(g.held) : U(''), rel.lastSuccessMatchesRemote?.match === true ? true : rel.lastSuccessMatchesRemote?.match === false ? false : U('')]), '운영선 깃러너 대기 0 · 마지막 성공 = 원격 main')
   // ③ 러너 정지(lock 없음 ∧ 예약 꺼짐) — lock 조회 오류·예약 상태 조회 실패(task=?)·감시자 진단이 낡음(옛 Disabled)은 정지가 아니라 「모름」
+  //   예약은 **수집 때 직접 조회한 값**(orch-scan schedule.runner — schtasks 조회만)도 꺼짐이어야 한다(5차 sol high): 예약을 다시 켠 직후엔 lock 이 아직 없고
+  //   감시자 진단엔 옛 Disabled 가 남는다. 직접 조회가 켜짐·실행 중이면 미충족 · 조회 실패·시간 초과·없음·칸 없음(옛 수집 결과)은 「모름」.
   const lock = p.liveness?.lock; const task = token(p.watchdog?.task); const wdFresh = p.watchdog?.status === 'reporting'
-  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled']), 'lock 없음 · 예약 꺼짐(최신 감시자 진단)')
+  const sch = obj(p.schedule) && !isUnknown(p.schedule) && obj(p.schedule.runner) && !isUnknown(p.schedule.runner) ? p.schedule.runner : null
+  const schOff = !sch ? U('') : sch.enabled === true || sch.running === true ? false : sch.enabled === false && sch.running === false ? true : U('')
+  //   틈 적용(gap-apply)이 걸려 있는 동안의 「사용 안 함」은 정지가 아니다 — 틈 적용은 예약을 잠깐 끄고 도는 회차가 끝나면 고친 뒤 다시 켠다(12-21 세 러너 실측: 사용 안 함 + 실행 중 + 틈 적용 waiting).
+  const gap = p.liveness?.gapApply; const gapNone = obj(gap) && !isUnknown(gap) && typeof gap.phase === 'string' ? gap.phase === 'none' : U('')
+  c.c3 = tri(all3([obj(lock) && !isUnknown(lock) && typeof lock.present === 'boolean' ? !lock.present : U(''), !wdFresh || task === null ? U('') : task === 'Disabled', schOff, gapNone]), 'lock 없음 · 예약 꺼짐(직접 조회 + 최신 감시자 진단) · 틈 적용 대기 없음')
   // ④ 작업 트리 깨끗 · origin 과 같음(현황판 지표 — 안 돌렸으면 모름 · 운영선 방식은 개발선 origin 대조 재료가 없어 모름)
   const git = obj(p.devStatus) && !isUnknown(p.devStatus) ? p.devStatus.git : null
   if (!obj(git)) c.c4 = tri(U('현황판 안 돌림'), '현황판 안 돌림')
@@ -341,10 +347,10 @@ const alertStopText = (codes) => (codes.length ? `⚠ 경보 길 저하(${codes.
 
 // ── 프로젝트 한 줄 + 👤 차례 ──────────────────────────────────────────────────
 const SEV = ['low', 'medium', 'high', 'critical']
-const UNKNOWN_GROUP = { watchdog: '감시자', liveness: '살아 있음', devStatus: '현황판', stories: '상태표', doneByDay: 'done 집계', handoffs: '손 넘김', planner: '편성 관측', needsHuman: 'needs-human', feedQueues: '일감 대기열', retro: '회고', release: '반영' }
-/** 객체 안 「모름」 위치(경로 마디 배열) — 일부러 끈 것(--no-devstatus · --no-network)은 세지 않는다. */
+const UNKNOWN_GROUP = { watchdog: '감시자', liveness: '살아 있음', schedule: '러너 예약', devStatus: '현황판', stories: '상태표', doneByDay: 'done 집계', handoffs: '손 넘김', planner: '편성 관측', needsHuman: 'needs-human', feedQueues: '일감 대기열', retro: '회고', release: '반영' }
+/** 객체 안 「모름」 위치(경로 마디 배열) — 일부러 끈 것(--no-devstatus · --no-network · --no-schtasks)은 세지 않는다. */
 function unknownPaths(v, path = [], acc = []) {
-  if (isUnknown(v)) { if (v.why !== '--no-devstatus' && v.why !== '--no-network') acc.push(path); return acc }
+  if (isUnknown(v)) { if (v.why !== '--no-devstatus' && v.why !== '--no-network' && v.why !== '--no-schtasks') acc.push(path); return acc }
   if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) unknownPaths(x, [...path, k], acc)
   return acc
 }
