@@ -114,16 +114,51 @@ export function parseCodexEvents(text) {
   return out
 }
 
+// ── 판 장부(2026-12-21) — 엔진 안의 코덱스 이름(`codex:gpt-5.6-sol` 등)은 상태·설정·기록의 열쇠라 그대로 두고,
+// 실제 `-m` 에는 같은 계열(sol·astra·terra…)의 최신 판을 넘긴다. 「옛 이름도 최신으로 돈다」는 가정은 믿지 않는다
+// (👤 실측: 판 없이 불러 옛 판으로 돈 적 있음). 정본 = MODEL_VERSIONS_JSON 또는 ~/.baroos-auto/model-versions.json
+// (예약 BaroOS-codex-latest 가 갱신) · 장부가 없거나 깨지면 아래 내장 표(작성 시점 최신).
+export const CODEX_MODEL_FALLBACK = Object.freeze({ sol: 'gpt-6.2-sol', astra: 'gpt-6.3-astra', terra: 'gpt-6.1-terra' })
+const CODEX_ID_RE = /^gpt-\d+(?:\.\d+)*-([a-z]+)$/
+const codexVer = (id) => (/^gpt-(\d+(?:\.\d+)*)-/.exec(id)?.[1] ?? '0').split('.').map(Number)
+const codexVersionAtLeast = (id, base) => { const a = codexVer(id), b = codexVer(base); for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d > 0 } return true }
+
+/** 장부를 읽어 `{ map: {계열: id}, source, path, missing }` — 계열 이름과 id 끝이 같은 줄만 받는다(엉뚱한 값 차단).
+ *  missing = 장부에서 못 읽어 내장 값을 쓴 계열(호출 쪽이 「장부 못 읽음」으로 기록 — 조용히 떨어지지 않게). */
+export function loadCodexModelVersions({ env = process.env, home = homedir() } = {}) {
+  const path = env.MODEL_VERSIONS_JSON || join(home, '.baroos-auto', 'model-versions.json')
+  const map = { ...CODEX_MODEL_FALLBACK }
+  const read = new Set()
+  try {
+    const j = JSON.parse(readFileSync(path, 'utf8'))
+    for (const fam of Object.keys(CODEX_MODEL_FALLBACK)) {
+      const id = j?.models?.[fam]?.id
+      // 문자열 · 같은 계열 · 내장 값보다 옛 판이 아닌 것만(장부가 실수로 옛 판을 가리켜도 내려가지 않게)
+      if (typeof id === 'string' && CODEX_ID_RE.exec(id)?.[1] === fam && codexVersionAtLeast(id, CODEX_MODEL_FALLBACK[fam])) { map[fam] = id; read.add(fam) }
+    }
+  } catch { /* 장부 없음·깨짐 → 내장 표 */ }
+  const missing = Object.keys(CODEX_MODEL_FALLBACK).filter((f) => !read.has(f))
+  return { map, source: read.size ? path : 'builtin', path, missing }
+}
+
+/** `gpt-<판>-<계열>` 이면 같은 계열의 최신 id 로 · 그 밖(`gpt-5-codex`·빈 값·모르는 계열)은 그대로. */
+export function resolveCodexModel(model, map) {
+  const s = String(model ?? '')
+  const fam = CODEX_ID_RE.exec(s)?.[1]
+  return (fam && Object.hasOwn(CODEX_MODEL_FALLBACK, fam) && map?.[fam]) || s
+}
+
 /** 명령 — **실행파일과 argv 를 분리**한다(#6 · 셸 문자열 결합 없음). 역할이 샌드박스를 정한다.
  *  반환 `{ file, argv, display, sandbox }` — display 는 로그 전용. 네트워크는 기본 닫힘(옵트인).
- *  bin·cwd·model·config 가 허용 문자집합을 벗어나면 여기서 throw(부작용 0). */
-export function buildCodexCommand({ bin = 'codex', role = 'review', cwd, model = '', schemaPath = null, outFile = null, networkAccess = false, ephemeral = true, skipGitCheck = false, reasoningEffort = '', extraConfig = [] } = {}) {
+ *  bin·cwd·model·config 가 허용 문자집합을 벗어나면 여기서 throw(부작용 0).
+ *  modelVersions(`loadCodexModelVersions().map`)를 주면 model 을 최신 판으로 바꿔 넘긴다. */
+export function buildCodexCommand({ bin = 'codex', role = 'review', cwd, model = '', modelVersions = null, schemaPath = null, outFile = null, networkAccess = false, ephemeral = true, skipGitCheck = false, reasoningEffort = '', extraConfig = [] } = {}) {
   const sandbox = role === 'review' ? 'read-only' : 'workspace-write'
   const file = assertSafePath(bin, 'CODEX_BIN')
   const argv = ['exec', '-C', assertSafePath(cwd, 'cwd'), '-s', sandbox, '--json']
   if (skipGitCheck) argv.push('--skip-git-repo-check')
   if (ephemeral) argv.push('--ephemeral')
-  if (model) argv.push('-m', assertSafeModel(model, '모델'))
+  if (model) argv.push('-m', assertSafeModel(resolveCodexModel(model, modelVersions), '모델'))
   if (sandbox === 'workspace-write' && networkAccess) argv.push('-c', 'sandbox_workspace_write.network_access=true')
   if (reasoningEffort) {
     const effort = String(reasoningEffort)

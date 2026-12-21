@@ -1,17 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StageRouter } from './runtime/stage-router.mjs';
-import { codexDevPolicy, claudeCrossPolicy, claudePairCross, failureKind, limitDowngradeMode, modelCandidates, selectModel, MODEL_CATALOG } from './runtime/model-policy.mjs';
+import { codexDevPolicy, codexPairCross, claudeCrossPolicy, claudePairCross, failureKind, limitDowngradeMode, modelCandidates, selectModel, MODEL_CATALOG } from './runtime/model-policy.mjs';
 import { crossReviewResult } from './runtime/completion-rules.mjs';
 import { taskReadiness } from './readiness.mjs';
 import { recordModelEvent, readModelHealth } from './runtime/model-health.mjs';
 import { assignWorkers } from './assign.mjs';
 import { requestPlan } from './orchestrate.mjs';
 import { asfCandidates } from './asf-resolve.mjs';
-import { buildCodexCommand } from './runtime/providers/codex.mjs';
+import { buildCodexCommand, loadCodexModelVersions, resolveCodexModel, CODEX_MODEL_FALLBACK } from './runtime/providers/codex.mjs';
 import { buildClaudeCommand } from './runtime/providers/claude.mjs';
 import { claudeEffortFor, effortEvidence } from './runtime/model-policy.mjs';
 import { storyRisk } from './assign.mjs';
@@ -129,6 +129,34 @@ test('Codex reasoning effort reaches argv as a config value', () => {
   assert.ok(cmd.argv.includes('gpt-5.6-sol'));
   assert.ok(cmd.argv.includes('model_reasoning_effort="high"'));
   assert.throws(() => buildCodexCommand({ cwd: tmpdir(), reasoningEffort: 'high; rm' }), /SPAWN-SAFE/);
+});
+test('Codex -m uses the latest id from the version ledger, not the stale internal name', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mv-'));
+  const ledger = join(dir, 'model-versions.json');
+  writeFileSync(ledger, JSON.stringify({ models: { sol: { id: 'gpt-7.1-sol' }, astra: { id: 'gpt-7.2-astra' }, terra: { id: 'gpt-x-terra' }, opus: { id: 'claude-opus-5-5' } } }));
+  const v = loadCodexModelVersions({ env: { MODEL_VERSIONS_JSON: ledger } });
+  assert.equal(v.source, ledger);
+  assert.deepEqual(v.missing, ['terra']);
+  assert.deepEqual([v.map.sol, v.map.astra, v.map.terra], ['gpt-7.1-sol', 'gpt-7.2-astra', CODEX_MODEL_FALLBACK.terra]);
+  const argvOf = (model) => buildCodexCommand({ cwd: tmpdir(), model, modelVersions: v.map }).argv;
+  assert.ok(argvOf('gpt-5.6-sol').includes('gpt-7.1-sol'));
+  assert.ok(argvOf('gpt-6-astra').includes('gpt-7.2-astra'));
+  assert.ok(argvOf('gpt-5.6-terra').includes(CODEX_MODEL_FALLBACK.terra));
+  assert.ok(argvOf('gpt-5-codex').includes('gpt-5-codex'));
+  assert.ok(!argvOf('').includes('-m'));
+  const none = loadCodexModelVersions({ env: { MODEL_VERSIONS_JSON: join(dir, 'missing.json') } });
+  assert.equal(none.source, 'builtin');
+  assert.deepEqual(none.missing, ['sol', 'astra', 'terra']);
+  assert.equal(resolveCodexModel('gpt-5.6-sol', none.map), CODEX_MODEL_FALLBACK.sol);
+  // 이상한 장부: 옛 판 · 배열 · 대상 밖 계열(codex) → 받지 않음
+  writeFileSync(ledger, JSON.stringify({ models: { sol: { id: 'gpt-4.0-sol' }, astra: { id: ['gpt-9-astra'] }, codex: { id: 'gpt-9-codex' } } }));
+  const bad = loadCodexModelVersions({ env: { MODEL_VERSIONS_JSON: ledger } });
+  assert.deepEqual(bad.missing, ['sol', 'astra', 'terra']);
+  assert.equal(resolveCodexModel('gpt-5-codex', { ...bad.map, codex: 'gpt-9-codex' }), 'gpt-5-codex');
+  // 같은 계열(옛 이름 ↔ 최신 이름)은 실행 때 같은 id 라 교차가 아니다 · 다른 계열은 교차
+  assert.equal(codexPairCross('codex:gpt-5.6-sol', 'codex:gpt-6.2-sol'), false);
+  assert.equal(codexPairCross('codex:gpt-5.6-sol', 'codex:gpt-6-astra'), true);
+  assert.equal(codexPairCross('codex:gpt-5-codex', 'codex:gpt-5.3-codex'), true); // 장부 밖 이름은 전체 id 로 비교
 });
 test('provider-level exhaustion blocks every model from that provider', () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'routing-provider-exhausted-'));

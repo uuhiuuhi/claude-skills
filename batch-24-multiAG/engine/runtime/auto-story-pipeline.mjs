@@ -81,7 +81,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { parseModelSpec, formatModelSpec, shownSpec, detectProviders, providersLine, resolveWorkerSpec, nextWorkerDown, enforceCrossSpec } from "./providers/index.mjs";
 import { buildClaudeCommand, runClaudeWorker } from "./providers/claude.mjs";
-import { buildCodexCommand, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
+import { buildCodexCommand, loadCodexModelVersions, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
 import { createGitGuard, findCredentialRemotes, stripRemoteCredentials, localGitFingerprintFor, isGuardBlocked } from "./providers/git-guard.mjs";
 import { assertSafeModel, assertSafePath, normalizeCommand, spawnSafe } from "./providers/spawn-safe.mjs";
 import { safeGitPush } from "./push-guard.mjs";
@@ -1249,7 +1249,10 @@ function prepareWorker(stage, story, variant) {
     // build*Command 는 **문자열이 아니라** `{ file, argv, display, sandbox }` 를 돌려준다(셸 결합 제거 · #6).
     // 실행에는 객체를 통째로 넘기고 로그에는 display 만 쓴다.
     const effort = routingEnabled ? MODEL_CATALOG[formatModelSpec(spec)]?.effort : null;
-    const built = buildCodexCommand({ bin: codexBin, role, cwd: process.cwd(), model: spec.model, schemaPath, outFile, networkAccess: codexNetwork,
+    const versions = loadCodexModelVersions();
+    const usedFam = /^gpt-\d+(?:\.\d+)*-(sol|astra|terra)$/.exec(spec.model || '')?.[1];
+    if (usedFam && versions.missing.includes(usedFam)) note(`[${story}][CODEX] 판 장부 못 읽음(${usedFam}) — 내장 최신값 ${versions.map[usedFam]} 사용 · 장부: ${versions.path}`);
+    const built = buildCodexCommand({ bin: codexBin, role, cwd: process.cwd(), model: spec.model, modelVersions: versions.map, schemaPath, outFile, networkAccess: codexNetwork,
       reasoningEffort: effort ?? '' });
     return {
       provider: "codex", spec, role, prompt, cmd: built, display: built.display, targetRef, guardCommit, transient, reviewInputs,
@@ -1291,7 +1294,8 @@ function runClaude(stage, story, variant = null) {
   const model = w.spec.provider === "codex" ? formatModelSpec(w.spec) : w.spec.model;
   // ⚠️ 아래 두 줄(`→ [story] stage (…)` · `exit=`)은 현황판(dev-status)이 읽는 형식 — 바꾸지 않는다.
   note(`→ [${story}] ${w.stageLabel} (model=${shownModel(model)}, perm=${w.perm})`);
-  note(`[${story}][${w.provider.toUpperCase()}][${w.role.toUpperCase()}] start model=${shownModel(model)} cwd=${process.cwd()}${w.targetRef ? ` target=${w.targetRef}` : ""}`);
+  const runId = w.provider === 'codex' ? ((a) => (a.indexOf('-m') >= 0 ? a[a.indexOf('-m') + 1] : 'default'))(w.cmd?.argv ?? []) : '';
+  note(`[${story}][${w.provider.toUpperCase()}][${w.role.toUpperCase()}] start model=${shownModel(model)}${runId ? ` run=${runId}` : ''} cwd=${process.cwd()}${w.targetRef ? ` target=${w.targetRef}` : ""}`);
   if (dryRun) {
     note(`   (dry-run) ${w.display}  <<< ${w.prompt.split("\n")[0]}`);
     for (const f of w.transient) { try { unlinkSync(f); } catch { /* 없음 */ } }
