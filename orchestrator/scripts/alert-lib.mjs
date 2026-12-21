@@ -1,0 +1,885 @@
+#!/usr/bin/env node
+/**
+ * alert-lib.mjs — 총괄(orchestrator) 경보 길: 루프 세대 · 사건 · 발송 덩어리 · 기록 (O4 · 2026-12-21 · 교차 검토 반영판)
+ *
+ * LLM 0 · 외부 의존성 0 · Node 20 이상 · 자식 프로세스 0 · 네트워크 0.
+ * 계획 = docs/briefs/orchestrator-2026-12-20/PLAN.md 4절 · 5절 O4 · 10절 N5·N6. 창이 부르는 순서 = orchestrator/references/alert-path.md.
+ *
+ * 쓰는 곳 = 총괄 폴더 **`~/.orchestrator` 고정**(운영은 `--dir`·환경변수로 못 바꾼다) 안의 정해진 이름뿐.
+ *   시험만 `ORCH_TEST_DIR`(임시 폴더 안의 `.orchestrator-<이름>`)로 바꿔 넣고, 그때만 `--config` 를 받는다.
+ *   loop.json     { gen, owner, startedAt, heartbeatAt, hb } — 루프 세대(N5). hb = heartbeatAt 사본(orch-scan O2 가 읽는 이름)
+ *   loop.run      지금 도는 대기 루프 1개의 표식(같은 세대 중복 기동 금지)
+ *   loop.lock.<번호>   총괄 폴더 안 모든 쓰기를 인계(takeover)와 한 줄로 세우는 짧은 잠금(30초)
+ *   baseline.json 프로젝트별 needs-human 비교 기준(snapshotNeedsHuman · 글 칸 없음) + 마지막 검사 시각 + 낡음 보류 표시
+ *   events/<id>.json  사건 1건(id = 종류-지문 · 자유 문장 없음) — 읽은 글은 quote 칸에 한 줄로 잘라 담기만 한다(로컬 확인용)
+ *   alerts.lock.<번호> 발송 잠금(만료 2분 · 담당·발송 id·만료 시각 — N6)
+ *   alerts.log    추가 전용 · 한 줄 JSON · 자유 문장 없음(맨 앞 칸 at)
+ * 잠금 = 번호가 가장 큰 파일이 지금의 잠금. 얻기·만료 회수 = 「다음 번호 파일을 없을 때만 만들기」 한 번(원자적 · 한 곳만 이긴다).
+ *   놓기 = 내 번호 파일에 released 표시(남의 번호 파일은 만지지 않는다). 만료 전에는 자기 잠금도 다시 잡지 못한다.
+ * 경로 검사: 경로 마디가 runner-feed·queue*·gitrunner·*-auto·*-runner·orch-level.json 이면 거부
+ *   · projects.json 의 러너 클론·상태 폴더 안(또는 그것을 품는 폴더) 거부 · 폴더 밖(링크로 빠지는 곳 포함)·허용 이름 밖 파일 거부
+ *   · alerts.log 는 열 때마다 보통 파일 1개인지(링크·하드링크 아님) 확인한다.
+ * 읽는 곳 = projects.json · 각 프로젝트 `<state>/needs-human.json`(needs-human-lib) · 총괄 폴더 · `mode.json`(읽기만 — 쓰는 쪽 = O5·👤).
+ *
+ * 불변식 7(읽은 글은 자료): needs-human 의 evidence·ask·id 등은 사건 파일 quote 칸(로컬)에만 한 줄로 담는다.
+ *   **휴대폰으로 나가는 문장은 고정 문장뿐** — 재료 = 검증된 프로젝트 이름·사건 종류·심각도·이 모듈이 계산한 숫자.
+ *   읽은 글이 무엇을 시켜도 이 모듈의 분기·경로·명령은 바뀌지 않는다(실행 통로 자체가 없다 — 시험이 소스를 검사).
+ * 불변식 8(조용한 실패 금지): 상태 = requested / received(👤 확인 때만 · 그 발송이 requested 로 확정된 뒤에만) / unknown / undeliverable / skipped-active.
+ *   「마지막 received」·24시간 중복 방지·하루 상한은 requested·received 만 센다. 기록을 못 읽으면 빈 이력으로 보지 않고 발송 판정을 멈춘다(코드 6).
+ *
+ * 명령(출력 = JSON 한 줄 · 행위자 = `--owner <세션id> --gen <n>` 또는 `--insurance`):
+ *   takeover --owner S --expect-gen N   새 창의 첫 인계(N = status 의 currentGen · gen+1 · 늦게 온 인계·물러난 세션은 거부)
+ *   loop-start | tick --token T | loop-stop --token T     alert-wait.sh 가 부른다
+ *   check                         needs-human 검사 → 새 사건 파일
+ *   events [--all]                사건 목록(기본 = 안 끝난 것 · quote = 로컬 확인용 인용)
+ *   send-begin                    잠금 → 중복·상한 확인 → requested 기록 → 보낼 고정 문장(잠금은 send-finish 까지 · 2분 만료)
+ *   send-check <sendId>           푸시 도구를 부르기 직전 확인(읽기만) — go:true 일 때만 푸시
+ *   send-finish <sendId> <결과>   결과 확정 + 잠금 놓기(received 는 --human-confirmed + 그 발송이 requested 일 때만)
+ *   ack <사건id>... | --all       사건 처리 표시(--all = 요청이 실제로 나간 사건만)
+ *   insurance                     보험 예약의 첫 명령(심박·미ack·주 1회 모드·월요일 시험 판단 → action none/send · line = 끝줄)
+ *   test-alert                    시험 경보 사건 만들기(오늘 1회)
+ *   status                        보고 창용 요약(읽기만)
+ * 종료 코드: 0 정상 · 2 사용법/입력 · 3 내 세대 아님(아무것도 안 씀) · 4 잠금·중복 기동·발송권 없음 · 5 경로 거부
+ *   · 6 저하(기록·사건 폴더를 못 읽음 — 발송 판정 중단) · 7 주 1회 모드 루프 수명 끝 · 10 새 사건(tick·check)
+ */
+import {
+  readFileSync, writeFileSync, renameSync, linkSync, unlinkSync, mkdirSync, readdirSync, realpathSync,
+  openSync, closeSync, fstatSync, lstatSync, statSync, readSync, writeSync,
+} from 'node:fs'
+import { join, resolve, dirname, basename, sep } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { createHash, randomBytes } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { readNeedsHuman, snapshotNeedsHuman, SEVERITIES } from './needs-human-lib.mjs'
+
+export const EXIT = { OK: 0, USAGE: 2, NOT_OWNER: 3, BUSY: 4, REFUSED: 5, DEGRADED: 6, EXPIRED: 7, EVENTS: 10 }
+export const STATUSES = ['requested', 'received', 'unknown', 'undeliverable', 'skipped-active']
+export const LOCK_TTL_MS = 2 * 60000 // 발송 잠금 만료(N6)
+export const PUSH_MARGIN_MS = 60000 // send-check: 잠금이 이만큼 남아 있어야 푸시해도 된다(푸시 도중 만료·회수 방지)
+export const RESUME_MAX = 1 // 같은 행위자가 끝맺지 못한 발송을 같은 sendId 로 이어받는 횟수
+export const DEDUPE_MS = 24 * 3600000 // 같은 id 24시간 1번
+export const DAILY_CAP = 4 // 하루(최근 24시간) 낱건 상한 — 넘으면 묶음 1건
+export const RETRY_MAX = 3 // 미전송 재시도 상한(첫 발송 뒤 24시간 안)
+export const RETRY_GAP_MS = 30 * 60000 // 같은 사건 재시도 사이 최소 간격(한 보험 회차에 한 번)
+export const UNACKED_MIN = 15 // ack 없는 사건이 이만큼 지나면 보험이 직접 처리
+export const LOOP_STALE_MIN = 5 // 루프 심박(1분)이 이만큼 없으면 루프 사망으로 본다
+export const LOOP_DUP_MS = 3 * 60000 // 같은 세대 루프의 심박이 이보다 새것이면 중복 기동 거부
+export const WEEKLY_LOOP_MAX_MS = 26 * 3600000 // 주 1회 모드: 한 세대의 루프는 인계 뒤 26시간까지만(그 뒤 다시 켜지 않는다)
+// 「관측 끊김」(PC 잠듦·재시작) 판정 = 직전 검사와의 틈이 그 검사 주체의 정상 간격을 넘었을 때만
+export const OBSERVE_GAP_MS = 10 * 60000 // 루프(1분 간격)
+export const INS_GAP_LOOP_MS = 150 * 60000 // 보험 2시간 간격 + 여유 30분
+export const INS_GAP_DIRECT_MS = 90 * 60000 // 주 1회 모드 보험 1시간 간격 + 여유 30분
+export const STALE_GRACE_MS = 35 * 60000 // 관측 끊김 뒤 처음 본 낡음은 감시자(30분 주기)가 한 번 돌 시간을 준 뒤에만 사건으로
+export const TEXT_MAX = 240
+const COUNTED = new Set(['requested', 'received'])
+const UNDELIVERED = new Set(['unknown', 'undeliverable', 'skipped-active'])
+const HERE = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_CONFIG = join(HERE, '..', 'projects.json')
+const TEST_DIR_NAME = /^\.orchestrator-[a-z0-9-]+$/i
+const BAD_SEGMENT = /^(runner-feed|queue.*|gitrunner|.*-auto|.*-runner|orch-level\.json)$/i
+const ALLOWED = /^(loop\.json|loop\.run|loop\.lock\.\d{1,12}|alerts\.lock\.\d{1,12}|alerts\.log|baseline\.json|events\/[A-Za-z0-9._-]{1,100}\.json)$/
+const SCRATCH = /\.tmp-[a-f0-9]{8}$/
+const OWNER_ID = /^[A-Za-z0-9_.:-]{1,80}$/
+const SAFE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,29}$/u
+const INSURANCE = Object.freeze({ role: 'insurance' })
+
+class AlertError extends Error { constructor(exit, why) { super(why); this.exit = exit } }
+const fail = (exit, why) => { throw new AlertError(exit, why) }
+const isDegraded = (e) => e instanceof AlertError && e.exit === EXIT.DEGRADED
+const iso = (ms) => new Date(ms).toISOString()
+const pad = (n) => String(n).padStart(2, '0')
+export const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
+const sha = (s) => createHash('sha256').update(s).digest('hex')
+const rand = (n = 4) => randomBytes(n).toString('hex')
+const norm = (p) => { const s = resolve(p).replace(/[\\/]+$/, ''); return process.platform === 'win32' ? s.toLowerCase() : s }
+const within = (child, parent) => { const c = norm(child); const p = norm(parent); return c === p || c.startsWith(p + sep) }
+const sleep = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
+const label = (actor) => (actor.role === 'owner' ? `owner:${actor.owner}:${actor.gen}` : 'insurance')
+
+/** 읽은 글 → 한 줄 인용(제어 문자·줄바꿈·인용 괄호 제거 · 길이 자름). 글자가 아니면 빈 글. */
+export function oneLine(v, max = 80) {
+  const flat = (typeof v === 'string' ? v : '').replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[「」]/g, "'").replace(/\s+/g, ' ').trim()
+  const cp = Array.from(flat)
+  return cp.length > max ? `${cp.slice(0, max - 1).join('')}…` : flat
+}
+
+// ── 경로 검사 ────────────────────────────────────────────────────────────────
+/** 실제 경로 — 있는 데까지는 링크를 풀고, 아직 없는 꼬리는 그대로 붙인다. */
+function realPath(p) {
+  let cur = resolve(p); const tail = []
+  for (;;) {
+    try { return join(realpathSync(cur), ...tail) } catch {
+      const up = dirname(cur)
+      if (up === cur) return resolve(p)
+      tail.unshift(basename(cur)); cur = up
+    }
+  }
+}
+
+function loadConfig(configPath) {
+  try {
+    const cfg = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''))
+    if (!Array.isArray(cfg?.projects) || !cfg.projects.length) return { error: 'projects 배열이 비었음', projects: [] }
+    const projects = []
+    for (const p of cfg.projects) {
+      if (typeof p?.id !== 'string' || !/^[a-z0-9-]{1,40}$/.test(p.id) || typeof p.state !== 'string' || !p.state.trim()) return { error: 'projects 항목의 id·state 칸이 잘못됨', projects: [] }
+      projects.push({ id: p.id, name: oneLine(p.name ?? p.id, 30), state: p.state, clone: typeof p.clone === 'string' ? p.clone : null, configProject: typeof p.configProject === 'string' ? p.configProject : null, gitrunnerDir: typeof p.release?.gitrunnerDir === 'string' ? p.release.gitrunnerDir : null })
+    }
+    return { projects }
+  } catch (e) { return { error: `projects.json 읽기 실패: ${oneLine(e?.message, 100)}`, projects: [] } }
+}
+
+/**
+ * 실행 문맥. dir = 총괄 폴더(검사 통과한 실제 경로) · now = 기준 시각(ms · 시험용으로만 바꾼다).
+ * 운영 = `~/.orchestrator` 고정 + 이 스킬의 projects.json 고정. 시험 주입(testDir 또는 환경변수 ORCH_TEST_DIR)일 때만 다른 폴더·다른 설정을 받는다 —
+ * 그 폴더는 임시 폴더 안의 `.orchestrator-<이름>` 이어야 한다. 여기서는 아무것도 만들지 않는다(폴더는 첫 쓰기 때).
+ */
+export function openContext({ testDir, configPath, now, env = process.env } = {}) {
+  const nowMs = now === undefined || now === null ? null : now instanceof Date ? now.getTime() : typeof now === 'number' ? now : Date.parse(now)
+  if (nowMs !== null && !Number.isFinite(nowMs)) fail(EXIT.USAGE, '--now 를 시각으로 읽지 못함')
+  const injected = testDir ?? env.ORCH_TEST_DIR ?? null
+  let root
+  if (injected) {
+    root = realPath(injected)
+    if (!TEST_DIR_NAME.test(basename(root)) || !within(root, realPath(tmpdir()))) fail(EXIT.REFUSED, `시험 폴더는 임시 폴더 안의 .orchestrator-<이름> 이어야 함: ${root}`)
+  } else {
+    if (configPath) fail(EXIT.REFUSED, '운영 실행은 설정 경로를 받지 않는다(시험 주입 ORCH_TEST_DIR 일 때만)')
+    root = realPath(join(homedir(), '.orchestrator'))
+    if (norm(root) !== norm(join(realPath(homedir()), '.orchestrator'))) fail(EXIT.REFUSED, `~/.orchestrator 가 다른 곳을 가리킴(링크): ${root}`)
+  }
+  const config = loadConfig(configPath ?? DEFAULT_CONFIG)
+  for (const seg of root.split(/[\\/]+/)) if (BAD_SEGMENT.test(seg)) fail(EXIT.REFUSED, `총괄 폴더 경로에 금지 마디 「${seg}」: ${root}`)
+  for (const p of config.projects) {
+    for (const other of [p.state, p.clone, p.gitrunnerDir]) {
+      if (!other) continue
+      const o = realPath(other)
+      if (within(root, o) || within(o, root)) fail(EXIT.REFUSED, `총괄 폴더가 러너 폴더와 겹침: ${root} ↔ ${other}`)
+    }
+  }
+  return { dir: root, config, test: !!injected, logCorrupt: 0, now: () => nowMs ?? Date.now() }
+}
+
+/** 쓰기·지우기 대상 경로 — 허용 이름 + 총괄 폴더 안(링크를 푼 실제 경로 기준)일 때만 돌려준다. */
+export function guarded(ctx, rel) {
+  const r = String(rel).replace(/\\/g, '/')
+  if (!ALLOWED.test(r.replace(SCRATCH, ''))) fail(EXIT.REFUSED, `허용 목록 밖 파일: ${oneLine(r, 80)}`)
+  const abs = join(ctx.dir, ...r.split('/'))
+  if (!within(realPath(abs), ctx.dir)) fail(EXIT.REFUSED, `총괄 폴더 밖을 가리킴: ${oneLine(r, 80)}`)
+  return abs
+}
+
+// ── 쓰기 기본 동작(전부 guarded 를 거친다 · 새 파일은 「없을 때만 만들기」라 기존 링크를 따라 쓰지 않는다) ──────
+function retryBusy(fn) {
+  for (let i = 0; ; i++) {
+    try { return fn() } catch (e) {
+      if (i >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e
+      sleep(15 * (i + 1))
+    }
+  }
+}
+function ensureParent(abs) { mkdirSync(dirname(abs), { recursive: true }) }
+function writeAtomic(ctx, rel, text) {
+  const abs = guarded(ctx, rel); const tmp = guarded(ctx, `${rel}.tmp-${rand()}`)
+  ensureParent(abs)
+  writeFileSync(tmp, text, { flag: 'wx' })
+  try { retryBusy(() => renameSync(tmp, abs)) } catch (e) { try { unlinkSync(tmp) } catch { /* 남은 임시 파일은 무해 */ } throw e }
+}
+/** 없을 때만 만든다(원자적) → 만들었으면 true · 이미 있으면 false. */
+function createOnce(ctx, rel, text) {
+  const abs = guarded(ctx, rel); const tmp = guarded(ctx, `${rel}.tmp-${rand()}`)
+  ensureParent(abs)
+  writeFileSync(tmp, text, { flag: 'wx' })
+  try { linkSync(tmp, abs); return true } catch (e) {
+    if (e?.code === 'EEXIST') return false
+    try { writeFileSync(abs, text, { flag: 'wx' }); return true } catch (e2) { if (e2?.code === 'EEXIST') return false; throw e2 } // 링크가 안 되는 파일 시스템
+  } finally { try { unlinkSync(tmp) } catch { /* 무해 */ } }
+}
+function removeFile(ctx, rel) { try { retryBusy(() => unlinkSync(guarded(ctx, rel))) } catch (e) { if (e?.code !== 'ENOENT') throw e } }
+/** 기록 한 줄 추가 — 연 파일이 보통 파일 1개(링크·하드링크 아님)일 때만 쓴다. 앞 줄이 끊겨 있으면 줄을 바꿔 다음 기록을 지킨다. */
+function appendLog(ctx, rec) {
+  const abs = guarded(ctx, 'alerts.log')
+  ensureParent(abs)
+  const fd = openSync(abs, 'a+')
+  try {
+    const st = fstatSync(fd); const ls = lstatSync(abs)
+    if (!st.isFile() || st.nlink !== 1 || ls.isSymbolicLink() || ls.ino !== st.ino || ls.dev !== st.dev) fail(EXIT.REFUSED, 'alerts.log 가 보통 파일 1개가 아님(링크·하드링크) — 쓰지 않음')
+    let lead = ''
+    if (st.size > 0) { const last = Buffer.alloc(1); readSync(fd, last, 0, 1, st.size - 1); if (last[0] !== 10) lead = '\n' }
+    writeSync(fd, `${lead}${JSON.stringify({ at: iso(ctx.now()), ...rec })}\n`)
+  } finally { closeSync(fd) }
+}
+function readJson(abs) { try { return JSON.parse(retryBusy(() => readFileSync(abs, 'utf8')).replace(/^\uFEFF/, '')) } catch { return null } }
+const readState = (ctx, rel) => readJson(join(ctx.dir, ...rel.split('/')))
+
+// ── 잠금(번호 파일 — 얻기·회수가 「다음 번호를 없을 때만 만들기」 한 번이라 두 곳이 함께 이길 수 없다) ───────────
+function lockSeqs(ctx, name) {
+  let names
+  try { names = readdirSync(ctx.dir) } catch (e) { if (e?.code === 'ENOENT') return []; throw e }
+  return names.filter((n) => n.startsWith(`${name}.`) && /^\d{1,12}$/.test(n.slice(name.length + 1))).map((n) => Number(n.slice(name.length + 1))).sort((a, b) => a - b)
+}
+/** 지금의 잠금 = 번호가 가장 큰 파일 → { seq, doc(null = 깨짐), busy(읽지 못함·막 만들어지는 중 = 쥐고 있는 것으로 본다) } */
+function topLock(ctx, name) {
+  for (let i = 0; i < 5; i++) {
+    const seq = lockSeqs(ctx, name).at(-1) ?? 0
+    if (!seq) return { seq: 0, doc: null, busy: false }
+    const abs = join(ctx.dir, `${name}.${seq}`)
+    try {
+      const raw = readFileSync(abs, 'utf8')
+      try { const doc = JSON.parse(raw); if (doc && typeof doc.token === 'string') return { seq, doc, busy: false } } catch { /* 아래에서 깨진 잠금으로 */ }
+      return { seq, doc: null, busy: Date.now() - statSync(abs).mtimeMs < 5000 }
+    } catch (e) { if (e?.code !== 'ENOENT') return { seq, doc: null, busy: true } } // ENOENT = 그 사이 치워짐 → 다시 본다
+  }
+  return { seq: 0, doc: null, busy: true }
+}
+const lockLive = (top, nowMs) => top.busy || (!!top.doc && !top.doc.released && Date.parse(top.doc.expiresAt) > nowMs)
+/**
+ * 잠금 얻기. 지금의 잠금이 없거나·놓였거나·만료됐을 때만 다음 번호 파일을 만든다(만들기에 이긴 한 곳만 얻는다 · 남의 파일을 옮기거나 지우지 않는다).
+ * 반환 = { name, token, seq, doc, reclaimed(만료돼 회수한 옛 잠금 | null) } 또는 null(누가 쥐고 있음 — 만료 전이면 자기 잠금이어도).
+ */
+function acquire(ctx, name, { ttlMs, holder, waitMs = 0 }) {
+  const token = rand(8); const deadline = Date.now() + waitMs
+  for (let tries = 0; tries < 400; tries++) {
+    const top = topLock(ctx, name); const nowMs = ctx.now()
+    if (!lockLive(top, nowMs)) {
+      const seq = top.seq + 1
+      const doc = { holder, token, seq, acquiredAt: iso(nowMs), expiresAt: iso(nowMs + ttlMs) }
+      if (!createOnce(ctx, `${name}.${seq}`, JSON.stringify(doc))) continue // 같은 번호를 남이 먼저 만듦 → 다시 본다
+      for (const s of lockSeqs(ctx, name)) if (s < seq) { try { removeFile(ctx, `${name}.${s}`) } catch { /* 지난 번호 청소는 다음 획득 때 다시 */ } }
+      return { name, token, seq, doc, reclaimed: top.doc && !top.doc.released ? top.doc : null }
+    }
+    if (Date.now() >= deadline) return null
+    sleep(40)
+  }
+  return null
+}
+/** 잠금 놓기 — 지금의 잠금이 내 번호·내 토큰일 때만 released 표시(아니면 아무것도 만지지 않는다). */
+function release(ctx, lock) {
+  const top = topLock(ctx, lock.name)
+  if (top.seq === lock.seq && top.doc?.token === lock.token && !top.doc.released) writeAtomic(ctx, `${lock.name}.${lock.seq}`, JSON.stringify({ ...top.doc, released: true }))
+}
+function withLoopLock(ctx, fn) {
+  const lock = acquire(ctx, 'loop.lock', { ttlMs: 30000, holder: 'loop', waitMs: 10000 })
+  if (!lock) fail(EXIT.BUSY, 'loop.lock 을 10초 안에 못 잡음')
+  try { return fn() } finally { release(ctx, lock) }
+}
+
+// ── 기록 읽기(없음 = 빈 이력 · 못 읽음 = 저하 — 둘을 섞지 않는다) ─────────────────────────────────
+function readLog(ctx) {
+  let text
+  try { text = retryBusy(() => readFileSync(join(ctx.dir, 'alerts.log'), 'utf8')) } catch (e) {
+    if (e?.code === 'ENOENT') { ctx.logCorrupt = 0; return [] }
+    fail(EXIT.DEGRADED, `발송 기록(alerts.log)을 읽지 못함(${oneLine(e?.code, 20) || '오류'}) — 발송 판정 중단`)
+  }
+  const out = []; let corrupt = 0
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try { const o = JSON.parse(line); if (o && typeof o === 'object' && typeof o.type === 'string' && Number.isFinite(Date.parse(o.at))) out.push(o); else corrupt++ } catch { corrupt++ }
+  }
+  if (corrupt && !out.length) fail(EXIT.DEGRADED, '발송 기록(alerts.log)이 통째로 깨짐 — 발송 판정 중단')
+  ctx.logCorrupt = corrupt // 깨진 낱줄은 건너뛰되 숨기지 않는다(status·보험 출력의 degraded)
+  return out
+}
+/**
+ * 발송 기록 재생: sendId → { at(보낸 시각), status(마지막 줄), pending, mode, test, events, keys, actor, resumes }. 보낸 순서로 정렬.
+ * 사건·중복 방지 연결(events·keys)은 시작 줄과 확정 줄 양쪽에 적혀 있어, 한 줄이 깨져도 연결이 남는다.
+ */
+function replaySends(log) {
+  const m = new Map()
+  for (const l of log) {
+    if (l.type !== 'send' || typeof l.sendId !== 'string') continue
+    let s = m.get(l.sendId)
+    if (!s) { s = { sendId: l.sendId, at: Date.parse(l.at), status: l.status, pending: !!l.pending, mode: l.mode ?? 'single', test: !!l.test, events: [], keys: [], actor: l.actor ?? null, resumes: 0, orphan: false }; m.set(l.sendId, s) }
+    else if (s.status === 'received') { /* received 는 내려가지 않는다 */ }
+    else if (l.resumed) { s.resumes++; s.status = 'requested'; s.pending = true; s.orphan = false }
+    else { s.status = l.status; s.pending = false; s.orphan = l.note === 'no-finish' }
+    if (!s.events.length && Array.isArray(l.events)) s.events = l.events
+    if (!s.keys.length && Array.isArray(l.keys)) s.keys = l.keys
+  }
+  return [...m.values()].filter((s) => Number.isFinite(s.at) && STATUSES.includes(s.status)).sort((a, b) => a.at - b.at)
+}
+/** 지금 기준 발송 목록 — 시작만 하고 끝맺지 못한 발송은, 그 잠금이 살아 있을 때만 「보내는 중(requested)」으로 본다. 아니면 unknown(끝맺지 못함). */
+function sendsNow(ctx, log = readLog(ctx)) {
+  const sends = replaySends(log)
+  const top = topLock(ctx, 'alerts.lock')
+  const live = lockLive(top, ctx.now())
+  for (const s of sends) if (s.pending && !(live && (top.busy || top.doc.sendId === s.sendId))) { s.status = 'unknown'; s.pending = false; s.orphan = true }
+  return sends
+}
+const validEvent = (e, id) => !!e && typeof e === 'object' && e.id === id && typeof e.kind === 'string' && Number.isFinite(Date.parse(e.at))
+function listEvents(ctx) {
+  let names
+  try { names = retryBusy(() => readdirSync(join(ctx.dir, 'events'))) } catch (e) {
+    if (e?.code === 'ENOENT') return []
+    fail(EXIT.DEGRADED, `사건 폴더(events)를 읽지 못함(${oneLine(e?.code, 20) || '오류'}) — 발송 판정 중단`)
+  }
+  const out = []
+  for (const n of names) {
+    if (!/^[A-Za-z0-9._-]{1,100}\.json$/.test(n) || SCRATCH.test(n)) continue
+    const e = readJson(join(ctx.dir, 'events', n))
+    out.push(validEvent(e, n.slice(0, -5)) ? e : { id: n.slice(0, -5), broken: true }) // 깨진 사건은 버리지 않고 복구 대상으로 남긴다
+  }
+  return out.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0) || (a.id < b.id ? -1 : 1))
+}
+
+// ── 루프 세대(N5) ────────────────────────────────────────────────────────────
+function readLoop(ctx) {
+  const l = readState(ctx, 'loop.json')
+  return l && Number.isInteger(l.gen) && typeof l.owner === 'string' ? l : null
+}
+function parseActor({ owner, gen, insurance } = {}) {
+  if (insurance) return INSURANCE
+  if (typeof owner !== 'string' || !OWNER_ID.test(owner)) fail(EXIT.USAGE, '--owner <세션id>(영문·숫자·_.:- 80자 이하) 또는 --insurance 가 필요')
+  const g = typeof gen === 'number' ? gen : /^\d+$/.test(String(gen ?? '')) ? Number(gen) : NaN
+  if (!Number.isInteger(g) || g < 1) fail(EXIT.USAGE, '--gen <takeover 가 돌려준 숫자> 가 필요')
+  return { role: 'owner', owner, gen: g }
+}
+/** 지금 loop.json 의 주인이 이 행위자인가(보험은 세대와 무관하게 참). */
+export function isOwner(ctx, actor) {
+  if (actor.role === 'insurance') return true
+  const l = readLoop(ctx)
+  return !!l && l.owner === actor.owner && l.gen === actor.gen
+}
+const NOT_OWNER = (ctx) => { const l = readLoop(ctx); return { exit: EXIT.NOT_OWNER, ok: false, why: '내 세대가 아님(다른 창이 인계) — 아무것도 쓰지 않음', current: l ? { gen: l.gen } : null } }
+/** 쓰기 구간 — 인계와 같은 잠금(loop.lock) 아래에서 세대를 다시 확인한 뒤에만 fn 을 돈다(확인과 쓰기 사이에 인계가 끼어들지 못한다 · N5). */
+function asActor(ctx, actor, fn) {
+  if (!isOwner(ctx, actor)) return NOT_OWNER(ctx) // 내 세대가 아니면 잠금 파일조차 만들지 않는다(쓰기 0)
+  return withLoopLock(ctx, () => (isOwner(ctx, actor) ? fn() : NOT_OWNER(ctx)))
+}
+function writeLoop(ctx, l, nowMs) { writeAtomic(ctx, 'loop.json', JSON.stringify({ schema: 'orch-loop/1', gen: l.gen, owner: l.owner, startedAt: l.startedAt, heartbeatAt: iso(nowMs), hb: iso(nowMs) })) }
+const takeovers = (log) => log.filter((l) => l.type === 'takeover' && Number.isInteger(l.gen))
+const genNow = (loop, log) => Math.max(loop?.gen ?? 0, 0, ...takeovers(log).map((l) => l.gen)) // loop.json 이 깨져도 세대는 뒤로 가지 않는다
+
+/**
+ * 새 창의 첫 인계 — 이때만 gen 이 오른다. expectGen = 그 창이 방금 status 에서 본 currentGen.
+ * 지금 세대가 그 값과 다르면(그 사이 다른 창이 인계) 거부 · 한 번 물러난 세션 id 는 다시 인계하지 못한다 · 같은 owner 가 다시 부르면 그대로.
+ */
+export function takeover(ctx, owner, expectGen) {
+  if (typeof owner !== 'string' || !OWNER_ID.test(owner)) fail(EXIT.USAGE, '--owner <세션id> 가 필요')
+  const exp = typeof expectGen === 'number' ? expectGen : /^\d+$/.test(String(expectGen ?? '')) ? Number(expectGen) : NaN
+  if (!Number.isInteger(exp)) fail(EXIT.USAGE, '--expect-gen <status 의 currentGen(처음이면 0)> 이 필요')
+  const judge = () => { // 거부·그대로 = 결과 · 인계해도 됨 = { go: 지금 세대 }
+    const cur = readLoop(ctx)
+    if (cur && cur.owner === owner) return { exit: EXIT.OK, ok: true, gen: cur.gen, owner, changed: false }
+    const log = readLog(ctx); const curGen = genNow(cur, log)
+    if (takeovers(log).some((l) => l.owner === owner)) return { exit: EXIT.NOT_OWNER, ok: false, why: '이미 물러난 세션 — 다시 인계할 수 없음(아무것도 쓰지 않음)', current: { gen: curGen } }
+    if (exp !== curGen) return { exit: EXIT.NOT_OWNER, ok: false, why: `세대가 이미 바뀜(예상 ${exp} · 지금 ${curGen}) — 늦게 온 인계는 받지 않음(아무것도 쓰지 않음)`, current: { gen: curGen } }
+    return { go: curGen, previousGen: cur?.gen ?? null }
+  }
+  const early = judge()
+  if (!('go' in early)) return early // 잠금 파일도 만들지 않는다
+  return withLoopLock(ctx, () => {
+    const j = judge() // 잠금 안에서 다시(그 사이 다른 창이 인계했으면 거부)
+    if (!('go' in j)) return j
+    const gen = j.go + 1; const nowMs = ctx.now()
+    writeLoop(ctx, { gen, owner, startedAt: iso(nowMs) }, nowMs)
+    appendLog(ctx, { type: 'takeover', gen, owner })
+    return { exit: EXIT.OK, ok: true, gen, owner, changed: true, previousGen: j.previousGen }
+  })
+}
+
+const weeklyDone = (ctx, l, nowMs) => readMode(ctx).alert === 'direct' && nowMs - Date.parse(l.startedAt) >= WEEKLY_LOOP_MAX_MS
+const WEEKLY_DONE = { exit: EXIT.EXPIRED, ok: false, why: '주 1회 모드 — 이 세대의 루프 수명(인계 뒤 26시간)이 끝남 · 다시 켜지 않는다(보험이 직접 확인)' }
+
+export function loopStart(ctx, actor) {
+  if (actor.role !== 'owner') fail(EXIT.USAGE, 'loop-start 는 --owner·--gen 으로만')
+  if (!isOwner(ctx, actor)) return NOT_OWNER(ctx)
+  return withLoopLock(ctx, () => {
+    const l = readLoop(ctx)
+    if (!l || l.owner !== actor.owner || l.gen !== actor.gen) return NOT_OWNER(ctx)
+    const nowMs = ctx.now()
+    if (weeklyDone(ctx, l, nowMs)) return WEEKLY_DONE
+    const run = readState(ctx, 'loop.run')
+    if (run && run.owner === actor.owner && run.gen === actor.gen && nowMs - Date.parse(l.heartbeatAt) < LOOP_DUP_MS) {
+      return { exit: EXIT.BUSY, ok: false, why: '같은 세대 루프가 이미 돌고 있음(중복 기동 금지 · 죽은 루프면 3분 뒤 다시)' }
+    }
+    const token = rand(8)
+    writeAtomic(ctx, 'loop.run', JSON.stringify({ token, owner: actor.owner, gen: actor.gen, startedAt: iso(nowMs) }))
+    writeLoop(ctx, l, nowMs)
+    return { exit: EXIT.OK, ok: true, token, mode: readMode(ctx).alert }
+  })
+}
+
+/** 1분마다: 세대 확인 → 심박 → 검사. 새 사건이면 루프 표식을 지우고 종료 코드 10(루프는 끝나서 창을 깨운다). */
+export function tick(ctx, actor, token) {
+  if (actor.role !== 'owner' || typeof token !== 'string' || !token) fail(EXIT.USAGE, 'tick 은 --owner·--gen·--token 으로만')
+  if (!isOwner(ctx, actor)) return NOT_OWNER(ctx)
+  const beat = withLoopLock(ctx, () => {
+    const l = readLoop(ctx)
+    if (!l || l.owner !== actor.owner || l.gen !== actor.gen) return NOT_OWNER(ctx)
+    if (readState(ctx, 'loop.run')?.token !== token) return { exit: EXIT.NOT_OWNER, ok: false, why: '루프 표식이 내 것이 아님(다른 루프가 이어받음) — 아무것도 쓰지 않음' }
+    if (weeklyDone(ctx, l, ctx.now())) { removeFile(ctx, 'loop.run'); return WEEKLY_DONE }
+    writeLoop(ctx, l, ctx.now())
+    return null
+  })
+  if (beat) return beat
+  const r = check(ctx, actor)
+  if (r.exit === EXIT.EVENTS) { try { loopStop(ctx, actor, token) } catch { /* 표식이 남아도 깨우기 신호가 먼저다(3분 뒤 다시 켤 수 있다) */ } }
+  return r
+}
+export function loopStop(ctx, actor, token) {
+  if (typeof token !== 'string' || !token) fail(EXIT.USAGE, 'loop-stop 은 --token 이 필요')
+  if (!isOwner(ctx, actor)) return NOT_OWNER(ctx)
+  return withLoopLock(ctx, () => { if (readState(ctx, 'loop.run')?.token === token) removeFile(ctx, 'loop.run'); return { exit: EXIT.OK, ok: true } })
+}
+
+/** mode.json(읽기만 · 쓰는 쪽 = O5·👤). 없거나 모르는 값 = 매일 모드(loop). 주 1회 모드 = alert:"direct". */
+export function readMode(ctx) {
+  const m = readState(ctx, 'mode.json')
+  const report = m?.report === 'weekly' ? 'weekly' : 'daily'
+  const alert = m?.alert === 'direct' ? 'direct' : 'loop'
+  return { report, alert }
+}
+
+// ── 사건 ─────────────────────────────────────────────────────────────────────
+const keyOf = (dkey) => sha(dkey).slice(0, 16)
+/**
+ * 사건 1건 만들기(같은 사건은 한 번만 — id 가 내용에서 정해진다). 만들었으면 id, 이미 있으면 null.
+ * 같은 이름의 파일이 깨져 있으면(만들다 끊김·손상) 같은 내용으로 다시 써서 되살리고 id 를 돌려준다.
+ */
+function makeEvent(ctx, actor, { kind, alertId, disc = '', dkey = alertId, project = null, name = null, severity = null, notify = true, test = false, code = null, quote = {} }) {
+  const id = `${kind}-${sha(`${kind}\n${alertId}\n${disc}`).slice(0, 16)}`
+  const text = JSON.stringify({ schema: 'orch-event/1', id, kind, code, key: keyOf(dkey), project, name, severity, at: iso(ctx.now()), notify, test, by: label(actor), quote, ack: null }, null, 2)
+  let type = 'event'
+  if (!createOnce(ctx, `events/${id}.json`, text)) {
+    if (validEvent(readState(ctx, `events/${id}.json`), id)) return null
+    writeAtomic(ctx, `events/${id}.json`, text); type = 'event-repair'
+  }
+  try { appendLog(ctx, { type, id, kind, project, notify, ...(test ? { test: true } : {}) }) } catch { /* 사건 파일이 정본 */ }
+  return id
+}
+/** 최근 24시간 발송이 덮은 경보 키. any = 결과와 무관하게 시도만 있어도(이어지는 고장을 날마다 새 사건으로 만들어 재시도 예산이 다시 열리지 않게). */
+function coveredKeys(sends, nowMs, any = false) {
+  const set = new Set()
+  for (const s of sends) if ((any || COUNTED.has(s.status)) && s.at >= nowMs - DEDUPE_MS) for (const k of s.keys) set.add(k)
+  return set
+}
+
+/**
+ * needs-human 검사 → 새 사건 파일. 순서 = 사건 먼저 쓰고 기준(baseline) 나중(중간에 죽어도 사건이 빠지지 않고, 다시 돌아도 같은 id 라 겹치지 않는다).
+ * 사건 종류: new(새 항목) · worsened(심각도 상승) · resolved(해결) · read-error(깨진 파일·사라진 파일) · producer-stale(writtenAt 90분)
+ *   · loop-anomaly(code: config-error 설정 못 읽음 · store-error 사건 파일 손상 · loop-dead 루프 사망).
+ * 전체가 loop.lock 아래에서 돈다 — 검사 도중 새 창이 인계해 옛 루프가 새 세대의 기준 파일을 덮는 일이 없다.
+ */
+export function check(ctx, actor) { return asActor(ctx, actor, () => checkLocked(ctx, actor)) }
+function checkLocked(ctx, actor) {
+  const nowMs = ctx.now(); const day = localDay(nowMs)
+  const made = []
+  const add = (spec) => { const id = makeEvent(ctx, actor, spec); if (id) made.push(id) }
+  const tried = coveredKeys(sendsNow(ctx), nowMs, true)
+  if (ctx.config.error) {
+    if (!tried.has(keyOf('orch:config-error'))) add({ kind: 'loop-anomaly', code: 'config-error', alertId: 'orch:config-error', disc: day, quote: { detail: oneLine(ctx.config.error, 100) } })
+    return { exit: made.length ? EXIT.EVENTS : EXIT.OK, ok: false, newEvents: made, configError: true, projects: {} }
+  }
+  const base = readState(ctx, 'baseline.json')
+  const next = { schema: 'orch-baseline/1', checkedAt: iso(nowMs), projects: {}, staleHold: {} }
+  const lastCheck = Date.parse(base?.checkedAt)
+  const gapMax = actor.role === 'owner' ? OBSERVE_GAP_MS : readMode(ctx).alert === 'direct' ? INS_GAP_DIRECT_MS : INS_GAP_LOOP_MS
+  const continuous = Number.isFinite(lastCheck) && nowMs - lastCheck <= gapMax
+  const summary = {}
+  for (const p of ctx.config.projects) {
+    const common = { project: p.id, name: p.name }
+    const read = () => {
+      try { return readNeedsHuman(join(p.state, 'needs-human.json'), { now: nowMs, prev: base?.projects?.[p.id] ?? null, project: p.configProject }) } catch (e) {
+        return { status: 'read-error', errors: [`검사기 오류: ${e?.message ?? ''}`], items: [], newItems: [], worsened: [], resolved: [], stale: false, vanished: false, baseline: base?.projects?.[p.id] ?? null }
+      }
+    }
+    let r = read()
+    for (let i = 0; i < 2 && (r.status === 'read-error' || r.vanished); i++) { sleep(150); r = read() } // 감시자가 파일을 바꾸는 순간의 일시 실패는 사건으로 만들지 않는다
+    const byId = new Map(r.items.map((x) => [x.id, x]))
+    const q = (x) => ({ id: oneLine(x.id, 90), kind: oneLine(x.kind, 30), ask: oneLine(x.ask, 90), evidence: oneLine(x.evidence, 60) }) // 로컬 확인용 — 푸시 문장에는 안 들어간다
+    for (const id of r.newItems) { const x = byId.get(id); add({ ...common, kind: 'new', alertId: id, severity: x.severity, quote: q(x) }) }
+    for (const w of r.worsened) { const x = byId.get(w.id); add({ ...common, kind: 'worsened', alertId: w.id, disc: w.to, dkey: `${w.id}|worsened|${w.to}`, severity: x.severity, quote: { ...q(x), from: w.from } }) }
+    for (const x of r.resolved) add({ ...common, kind: 'resolved', alertId: x.id, dkey: `${x.id}|resolved`, severity: x.severity, quote: { id: oneLine(x.id, 90) } })
+    // 이어지는 고장은 24시간에 한 번만 다시 사건이 된다(최근 24시간 안에 발송 시도가 있었으면 — 미전송이어도 — 만들지 않음)
+    if (r.status === 'read-error' && !tried.has(keyOf(`${p.id}:read-error`))) add({ ...common, kind: 'read-error', alertId: `${p.id}:read-error`, disc: day, quote: { detail: oneLine(r.errors[0], 100) } })
+    if (r.vanished && !tried.has(keyOf(`${p.id}:vanished`))) add({ ...common, kind: 'read-error', alertId: `${p.id}:vanished`, disc: day, quote: { detail: 'needs-human.json 이 사라짐(계약상 지우지 않는 파일)' } })
+    // 생산자 심박 낡음: 멈춘 writtenAt 값마다 한 번(감시자가 일찍 끝나 writtenAt 이 안 바뀌는 「차이 1」 포함).
+    // 관측이 실제로 끊겼다가(직전 검사와의 틈이 그 주체의 정상 간격을 넘음 = PC 잠듦·재시작) 처음 본 낡음만 35분 보류한다.
+    let holdUntil = null
+    if (r.stale) {
+      let hold = base?.staleHold?.[p.id]
+      if (!hold || hold.writtenAt !== r.writtenAt) hold = continuous ? null : { writtenAt: r.writtenAt, since: iso(nowMs) }
+      if (!hold || nowMs - Date.parse(hold.since) >= STALE_GRACE_MS) add({ ...common, kind: 'producer-stale', alertId: `${p.id}:producer-stale`, disc: r.writtenAt ?? '', quote: { ageMin: Math.round(r.ageMin) } })
+      else holdUntil = iso(Date.parse(hold.since) + STALE_GRACE_MS)
+      if (hold) next.staleHold[p.id] = hold
+    }
+    const snap = r.baseline ? snapshotNeedsHuman(r) : null
+    if (snap) next.projects[p.id] = snap
+    summary[p.id] = { status: r.status, stale: !!r.stale, ageMin: r.ageMin ?? null, active: r.items.length, ...(holdUntil ? { holdUntil } : {}) }
+  }
+  // 깨진 채 남은 사건 파일(위에서 되살아나지 못한 것)은 따로 알린다 — 그 사건이 무엇이었는지 모르므로 경보가 빠졌을 수 있다
+  for (const e of listEvents(ctx)) if (e.broken) add({ kind: 'loop-anomaly', code: 'store-error', alertId: `orch:event-broken:${e.id}`, quote: { detail: `사건 파일 손상: ${e.id}` } })
+  let baselineError = false
+  try { writeAtomic(ctx, 'baseline.json', JSON.stringify(next)) } catch (e) { if (e instanceof AlertError) throw e; baselineError = true } // 기준을 못 써도 사건은 이미 있다(다음 회차에 같은 id 라 겹치지 않음)
+  return { exit: made.length ? EXIT.EVENTS : EXIT.OK, ok: true, newEvents: made, observeGap: !continuous, projects: summary, ...(baselineError ? { baselineError } : {}) }
+}
+
+/**
+ * 사건 처리 표시. ids = 사건 id 배열 또는 'all'.
+ * 알림 대상 사건은 **요청이 실제로 나간 것(requested·received 로 확정)만** 닫는다 — 상한 대기·재시도 대기·포기·처리 중 새로 생긴 사건은 열린 채 남아 보험이 계속 본다(open 에 실림).
+ * 예외: 보고 창(owner)이 id 를 짚어 부르면 보고에 실은 것으로 보고 닫는다(포기한 사건·기록용 사건 정리).
+ */
+export function ack(ctx, actor, ids) {
+  return asActor(ctx, actor, () => {
+    const want = ids === 'all' ? null : new Set(ids)
+    const sent = new Set(sendsNow(ctx).filter((s) => COUNTED.has(s.status) && !s.pending).flatMap((s) => s.events))
+    const done = []; const open = []
+    for (const e of listEvents(ctx)) {
+      if (e.broken || e.ack || (want ? !want.has(e.id) : !e.notify)) continue // --all 은 알림 대상만(기록용 사건은 보고 창이 id 로 ack)
+      if (e.notify && !sent.has(e.id) && !(want && actor.role === 'owner')) { open.push(e.id); continue }
+      writeAtomic(ctx, `events/${e.id}.json`, JSON.stringify({ ...e, ack: { at: iso(ctx.now()), by: label(actor) } }, null, 2))
+      appendLog(ctx, { type: 'ack', id: e.id, actor: label(actor) })
+      done.push(e.id)
+    }
+    return { exit: EXIT.OK, ok: true, acked: done, open }
+  })
+}
+
+// ── 보낼 문장(고정 문장뿐 — 읽은 글은 한 글자도 들어가지 않는다) ─────────────────────────────────
+const safeName = (e) => (typeof e.name === 'string' && SAFE_NAME.test(e.name) ? e.name : e.project ? '프로젝트' : '총괄')
+const sevOf = (s) => (SEVERITIES.includes(s) ? s : '?')
+/** 묶음·재전송에 싣는 짧은 표현(프로젝트 이름 + 사건 종류 + 심각도). */
+function phrase(e) {
+  const n = safeName(e)
+  switch (e.kind) {
+    case 'new': return `${n} 사람 확인 필요(${sevOf(e.severity)})`
+    case 'worsened': return `${n} 심각도 상승(${sevOf(e.severity)})`
+    case 'producer-stale': return `${n} 감시자 기록 멈춤`
+    case 'read-error': return `${n} 사람 필요 파일 읽기 오류`
+    case 'loop-anomaly': return '경보 길 이상'
+    case 'resolved': return `${n} 해결됨`
+    default: return `${n} 알 수 없는 사건`
+  }
+}
+export function textOf(e) {
+  const n = safeName(e); const q = e.quote ?? {}
+  switch (e.kind) {
+    case 'new': return `[총괄] ${n} 사람 확인 필요(${sevOf(e.severity)}) — 러너가 사람 손을 기다립니다 · 내용은 PC 총괄 보고에서 확인`
+    case 'worsened': return `[총괄] ${n} 심각도 상승 ${sevOf(q.from)}→${sevOf(e.severity)} — 내용은 PC 총괄 보고에서 확인`
+    case 'resolved': return `[총괄] ${n} 해결됨 — 사람 확인 항목 1건이 사라짐`
+    case 'read-error': return `[총괄] ${n} 사람 필요 파일 읽기 오류 — 정지를 못 볼 수 있음 · PC 에서 확인`
+    case 'producer-stale': return `[총괄] ${n} 감시자 기록이 ${Number.isFinite(q.ageMin) ? Math.round(q.ageMin) : '?'}분째 멈춤 — 정지를 못 볼 수 있음(경보 경로 고장 의심)`
+    case 'loop-anomaly': return `[총괄] 경보 길 이상 — ${{ 'config-error': '설정(projects.json)을 읽지 못해 검사가 멈춤', 'store-error': '사건 기록 손상 · 경보가 빠졌을 수 있음' }[e.code] ?? '점검 필요'} · PC 에서 확인`
+    case 'test': return '[시험] 총괄 경보 길 주간 점검 — 받으셨으면 총괄 창에 「받음」이라고 답해 주세요'
+    default: return `[총괄] ${n} 알 수 없는 사건 — PC 에서 확인`
+  }
+}
+// 실제 정지 먼저: 새 항목·심각도 상승(심각한 것부터) → 감시자 멈춤 → 읽기 오류 → 경보 길 이상 → 해결
+const KIND_RANK = ['new', 'worsened', 'producer-stale', 'read-error', 'loop-anomaly', 'resolved']
+const rankOf = (e) => { const k = KIND_RANK.indexOf(e.kind); return (k < 0 ? KIND_RANK.length : k) * 10 - Math.max(0, SEVERITIES.indexOf(e.severity)) }
+const byPriority = (a, b) => rankOf(a) - rankOf(b)
+/**
+ * 한 덩어리의 문장 + **그 문장에 실제로 실린 사건들**. 묶음·재전송은 「프로젝트·종류별 건수」를 정지 먼저 싣고,
+ * 길이(240자)에 못 들어간 사건은 돌려주지 않는다 → 발송·중복 방지 기록에 이어지지 않고 다음 발송 몫으로 남는다.
+ */
+function composeSend(pick) {
+  if (pick.mode === 'single' || pick.mode === 'test') return { text: textOf(pick.events[0]), events: [pick.events[0]] }
+  const groups = new Map()
+  for (const e of [...pick.events].sort(byPriority)) { const k = phrase(e); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(e) }
+  let text = pick.mode === 'bundle' ? `[총괄] 경보 상한(하루 ${DAILY_CAP}건) 초과 묶음 — ` : '[총괄·재전송] 전달 확인이 안 된 경보 — '
+  const used = []
+  for (const [k, list] of groups) {
+    const seg = `${used.length ? ' · ' : ''}${k} ${list.length}건`
+    if (Array.from(text + seg).length > TEXT_MAX) break
+    text += seg; used.push(...list)
+  }
+  return { text, events: used }
+}
+
+/**
+ * 이번에 보낼 한 덩어리 고르기(쓰기 없음). 창(owner) = 새 사건만 · 보험 = 창이 못 챙긴 새 사건 + 미전송 재시도.
+ * 반환 = { pick: { mode, events } | null, capped(상한 대기), waiting(재시도 대기), gaveUp(포기), testLost(시험 경보 미전달), broken(깨진 사건 수) }
+ */
+function choose(ctx, actor, sends) {
+  const nowMs = ctx.now(); const since = nowMs - DEDUPE_MS
+  const covered = coveredKeys(sends, nowMs)
+  const byEvent = new Map()
+  for (const s of sends) for (const id of s.events) { if (!byEvent.has(id)) byEvent.set(id, []); byEvent.get(id).push(s) }
+  const fresh = []; const retry = []; const testRetry = []; const gaveUp = []; const waiting = []; const testLost = []
+  const hb = Date.parse(readLoop(ctx)?.heartbeatAt)
+  const takeAll = actor.role === 'owner' || readMode(ctx).alert === 'direct' || !Number.isFinite(hb) || nowMs - hb > LOOP_STALE_MIN * 60000
+  const all = listEvents(ctx)
+  for (const e of all) {
+    if (e.broken || !e.notify || e.ack) continue // 닫힌 사건(요청이 나갔거나 보고 창이 닫음)은 더 다루지 않는다
+    const every = byEvent.get(e.id) ?? []
+    const orphans = every.filter((s) => s.orphan)
+    const mine = orphans.length <= 1 && !orphans.some((s) => s.resumes) ? every.filter((s) => !s.orphan) : every // 끝맺지 못한 발송 1번(이어받은 적 없는 것)까지는 없던 일로 보고 바로 다시 보낸다(N6)
+    if (mine.some((s) => COUNTED.has(s.status))) continue // 이미 요청이 나감
+    if (covered.has(e.key)) continue // 같은 id 24시간 1번
+    if (!mine.length) {
+      // 보험은 창의 몫을 가로채지 않는다 — 루프가 살아 있으면 「15분 넘은 사건 · 보험이 만든 사건 · 끝맺지 못한 발송이 있는 사건」만 맡는다
+      if (takeAll || e.by === 'insurance' || every.length || nowMs - Date.parse(e.at) > UNACKED_MIN * 60000) fresh.push(e)
+      continue
+    }
+    const last = mine.at(-1)
+    if (!UNDELIVERED.has(last.status)) continue
+    const retries = e.test ? mine.length - 1 : mine.filter((s) => s.mode === 'retry').length
+    if (retries >= RETRY_MAX || nowMs - mine[0].at >= DEDUPE_MS) (e.test ? testLost : gaveUp).push(e) // 시험 경보는 포기 목록과 따로(다음 주에 다시)
+    else if (actor.role === 'insurance' && nowMs - last.at >= RETRY_GAP_MS) (e.test ? testRetry : retry).push(e)
+    else if (!e.test) waiting.push(e) // 재시도 간격 대기 · 창에서는 보험 몫 재시도 대기
+  }
+  const real = fresh.filter((e) => !e.test).sort(byPriority); const tests = fresh.filter((e) => e.test)
+  let pick = null; let capped = []
+  if (real.length) {
+    const used = sends.filter((s) => COUNTED.has(s.status) && s.at >= since && !s.test)
+    if (used.filter((s) => s.mode === 'single').length < DAILY_CAP) pick = { mode: 'single', events: [real[0]] }
+    else if (!used.some((s) => s.mode === 'bundle')) pick = { mode: 'bundle', events: real }
+    else capped = real // 상한 + 묶음까지 씀 → 자리가 날 때까지 기다린다(다음 보고에 실림)
+  }
+  if (!pick && tests.length) pick = { mode: 'test', events: [tests[0]] }
+  if (!pick && retry.length) pick = { mode: 'retry', events: retry }
+  if (!pick && testRetry.length) pick = { mode: 'test', events: [testRetry[0]] } // 시험 경보 재시도는 실제 경보와 섞지 않는다
+  return { pick, capped, gaveUp, waiting, testLost, broken: all.filter((e) => e.broken).length }
+}
+const heldOf = (c) => ({ capped: c.capped.length, retryWait: c.waiting.length, gaveUp: c.gaveUp.length, testLost: c.testLost.length, broken: c.broken })
+const heldText = (h) => `상한 대기 ${h.capped} · 재시도 대기 ${h.retryWait} · 포기 ${h.gaveUp} · 시험 미전달 ${h.testLost} · 사건 손상 ${h.broken}`
+const heldAny = (h) => Object.values(h).some((n) => n > 0)
+/** 상한 대기·포기를 기록에 남긴다(사건마다 한 번 — 보험이 발송 없이 끝나는 회차에도 빠지지 않게 insurance 도 부른다). */
+function noteHeld(ctx, me, { capped, gaveUp }) {
+  if (!capped.length && !gaveUp.length) return
+  const log = readLog(ctx)
+  const cappedToday = new Set(log.filter((l) => l.type === 'capped' && Date.parse(l.at) >= ctx.now() - DEDUPE_MS).flatMap((l) => l.events ?? []))
+  const newCapped = capped.filter((e) => !cappedToday.has(e.id)).map((e) => e.id)
+  if (newCapped.length) appendLog(ctx, { type: 'capped', events: newCapped, actor: me })
+  const everGaveUp = new Set(log.filter((l) => l.type === 'gave-up').flatMap((l) => l.events ?? []))
+  const newGaveUp = gaveUp.filter((e) => !everGaveUp.has(e.id)).map((e) => e.id)
+  if (newGaveUp.length) appendLog(ctx, { type: 'gave-up', events: newGaveUp, actor: me })
+}
+
+// ── 발송 덩어리(N6) ──────────────────────────────────────────────────────────
+/**
+ * alerts.lock 아래(+ 쓰기 구간은 loop.lock 아래에서 세대 재확인): 끝맺지 못한 발송 처리 → 중복·상한 확인 → `requested` 기록 → 보낼 문장.
+ * action 'send' 이면 잠금을 쥔 채 돌아간다(창이 send-check → 푸시 도구를 부르는 동안 · 2분 만료) — send-finish 가 놓는다.
+ * 끝맺지 못한 발송: **내 것**이면 같은 sendId 로 한 번 이어받는다(resumed:true — 이미 푸시했는지는 그 창이 sendId 로 안다) ·
+ *   남의 것이면 unknown(no-finish) 으로 확정하고 새로 고른다. 만료 전에는 자기 잠금도 다시 잡지 못한다(busy).
+ */
+export function sendBegin(ctx, actor) {
+  if (!isOwner(ctx, actor)) return NOT_OWNER(ctx)
+  const me = label(actor)
+  const lock = acquire(ctx, 'alerts.lock', { ttlMs: LOCK_TTL_MS, holder: me })
+  if (!lock) { const cur = topLock(ctx, 'alerts.lock').doc; return { exit: EXIT.BUSY, ok: false, action: 'busy', why: '다른 발송(또는 내 앞 발송)이 진행 중 — 30초 뒤 다시(2분이 지나면 풀린다)', expiresAt: cur?.expiresAt ?? null } }
+  let keep = false
+  try {
+    const out = asActor(ctx, actor, () => {
+      const byId = new Map(listEvents(ctx).map((e) => [e.id, e]))
+      const go = (sendId, mode, list, extra) => {
+        writeAtomic(ctx, `alerts.lock.${lock.seq}`, JSON.stringify({ ...lock.doc, sendId })) // 잠금에 발송 id 를 묶는다(send-check·send-finish 가 대조)
+        return { exit: EXIT.OK, ok: true, action: 'send', ...extra, sendId, mode, events: list.map((e) => e.id), text: composeSend({ mode, events: list }).text, lockExpiresAt: lock.doc.expiresAt }
+      }
+      let resume = null
+      for (const s of replaySends(readLog(ctx))) {
+        if (!s.pending) continue
+        const list = s.events.map((id) => byId.get(id))
+        if (!resume && s.actor === me && s.resumes < RESUME_MAX && list.length && list.every((e) => e && !e.broken)) resume = { s, list }
+        else appendLog(ctx, { type: 'send', sendId: s.sendId, status: 'unknown', note: 'no-finish', mode: s.mode, ...(s.test ? { test: true } : {}), events: s.events, keys: s.keys, actor: me }) // 끝맺지 못한 발송 = unknown
+      }
+      if (resume) {
+        const { s, list } = resume
+        appendLog(ctx, { type: 'send', sendId: s.sendId, status: 'requested', pending: true, resumed: true, mode: s.mode, ...(s.test ? { test: true } : {}), events: s.events, keys: s.keys, actor: me })
+        return go(s.sendId, s.mode, list, { resumed: true })
+      }
+      const c = choose(ctx, actor, replaySends(readLog(ctx)))
+      noteHeld(ctx, me, c)
+      const held = heldOf(c)
+      if (!c.pick) return { exit: EXIT.OK, ok: true, action: 'none', capped: c.capped.map((e) => e.id), gaveUp: c.gaveUp.map((e) => e.id), held, heldText: heldText(held) }
+      const list = composeSend(c.pick).events // 문장에 실제로 실린 사건만 발송·중복 방지 기록에 잇는다
+      const sendId = `s-${iso(ctx.now()).replace(/[-:.TZ]/g, '').slice(0, 14)}-${rand()}`
+      appendLog(ctx, { type: 'send', sendId, status: 'requested', pending: true, mode: c.pick.mode, ...(c.pick.mode === 'test' ? { test: true } : {}), events: list.map((e) => e.id), keys: [...new Set(list.map((e) => e.key))], actor: me })
+      return go(sendId, c.pick.mode, list, {})
+    })
+    keep = out.action === 'send'
+    return out
+  } finally { if (!keep) release(ctx, lock) }
+}
+
+/**
+ * 푸시 도구를 부르기 **직전** 확인(읽기만). go:true = 내 세대이고, 발송 잠금이 이 sendId·이 행위자의 것이며, 만료까지 1분 넘게 남았다.
+ * go:false 면 푸시하지 않는다(멈췄다 깨어난 옛 창·잠금이 회수된 발송이 옛 문장을 보내지 못하게) — send-begin 부터 다시.
+ */
+export function sendCheck(ctx, actor, sendId) {
+  if (!isOwner(ctx, actor)) return { ...NOT_OWNER(ctx), go: false }
+  const top = topLock(ctx, 'alerts.lock')
+  const left = Date.parse(top.doc?.expiresAt) - ctx.now()
+  if (top.busy || !top.doc || top.doc.released || typeof sendId !== 'string' || top.doc.sendId !== sendId || top.doc.holder !== label(actor) || !(left >= PUSH_MARGIN_MS)) {
+    return { exit: EXIT.BUSY, ok: false, go: false, why: '이 발송의 발송권이 없음(만료 임박·회수·다른 발송) — 푸시하지 않는다 · send-begin 부터 다시' }
+  }
+  return { exit: EXIT.OK, ok: true, go: true, sendId, leftSec: Math.round(left / 1000) }
+}
+
+/**
+ * 발송 결과 확정(잠금 밖에서도 된다 — 늦은 확정·👤 수신 확인). 쓰기는 loop.lock 아래에서 세대를 다시 확인한 뒤에만.
+ * received = 👤 이 **그 알림을** 받았다고 답했을 때만(humanConfirmed) + 그 sendId 가 requested 로 확정돼 있을 때만
+ *   (보내는 중·skipped-active·undeliverable·unknown 은 received 로 올리지 못한다).
+ */
+export function sendFinish(ctx, actor, sendId, status, { humanConfirmed = false } = {}) {
+  if (!STATUSES.includes(status)) fail(EXIT.USAGE, `결과는 ${STATUSES.join(' / ')} 중 하나`)
+  if (status === 'received' && !humanConfirmed) fail(EXIT.USAGE, 'received 는 👤 이 「받음」이라고 답했을 때만 — --human-confirmed 를 붙인다(푸시 도구가 요청 성공이라고만 하면 requested)')
+  if (status === 'received' && actor.role !== 'owner') fail(EXIT.USAGE, 'received 는 총괄 보고 창(--owner)만 기록한다 — 보험은 👤 답을 받을 수 없다')
+  return asActor(ctx, actor, () => {
+    const s = replaySends(readLog(ctx)).find((x) => x.sendId === sendId)
+    if (!s) fail(EXIT.USAGE, '모르는 sendId')
+    if (s.status === 'received') return { exit: EXIT.OK, ok: true, sendId, status: 'received', unchanged: true }
+    if (status === 'received' && (s.status !== 'requested' || s.pending)) fail(EXIT.USAGE, `received 는 requested 로 확정된 발송에만 — 이 발송은 ${s.pending ? '아직 보내는 중' : s.status}(휴대폰에 간 적이 없다)`)
+    // received 줄의 at = 보낸 시각(경보 경로가 실제로 통한 시각) · 확인한 시각은 confirmedAt
+    appendLog(ctx, { ...(status === 'received' ? { at: iso(s.at), confirmedAt: iso(ctx.now()) } : {}), type: 'send', sendId, status, mode: s.mode, ...(s.test ? { test: true } : {}), events: s.events, keys: s.keys, actor: label(actor) })
+    const top = topLock(ctx, 'alerts.lock')
+    if (top.doc?.sendId === sendId) release(ctx, { name: 'alerts.lock', seq: top.seq, token: top.doc.token })
+    return { exit: EXIT.OK, ok: true, sendId, status }
+  })
+}
+
+// ── 집계(불변식 8 — received 만) ──────────────────────────────────────────────
+/** 경보 경로 마지막 received = 👤 이 받았다고 확인한 발송 중 가장 늦게 보낸 것(시험 경보 포함 · test 칸으로 구분). 없으면 null. */
+export function lastReceived(ctx, sends = sendsNow(ctx)) {
+  const got = sends.filter((s) => s.status === 'received')
+  if (!got.length) return null
+  const s = got.reduce((a, b) => (b.at > a.at ? b : a))
+  return { at: iso(s.at), sendId: s.sendId, test: s.test, ageMin: Math.round((ctx.now() - s.at) / 60000) }
+}
+/** 발송 집계 — 실제 경보(real)와 시험(test)을 따로 센다. pushes = requested + received. */
+export function alertStats(ctx, { sinceMs = ctx.now() - DEDUPE_MS, sends = sendsNow(ctx) } = {}) {
+  const blank = () => ({ pushes: 0, requested: 0, received: 0, unknown: 0, undeliverable: 0, 'skipped-active': 0 })
+  const out = { since: iso(sinceMs), real: blank(), test: blank() }
+  for (const s of sends) {
+    if (s.at < sinceMs) continue
+    const b = s.test ? out.test : out.real
+    b[s.status]++
+    if (COUNTED.has(s.status)) b.pushes++
+  }
+  return out
+}
+
+// ── 시험 경보 · 보험 · 요약 ───────────────────────────────────────────────────
+/** 시험 경보 사건(하루 1개 · 시험 표시 · 상한·실제 집계에 안 섞임). */
+export function testAlert(ctx, actor) {
+  return asActor(ctx, actor, () => {
+    const day = localDay(ctx.now())
+    const id = makeEvent(ctx, actor, { kind: 'test', alertId: `test:${day}`, disc: day, test: true })
+    return { exit: EXIT.OK, ok: true, created: !!id, event: id }
+  })
+}
+
+/**
+ * 보험 예약의 첫 명령. 직접 검사 조건 = 주 1회 모드(매번) · 루프 심박 낡음 · ack 없는 사건 15분 초과 · 깨진 사건 파일.
+ * 월요일이면 시험 경보 사건을 만든다(하루 1개). action 'none' 이면 보험은 도구를 더 부르지 않고 출력의 line 을 그대로 쓰고 끝낸다 —
+ * line 이 「이상 없음」인 것은 대기·포기·손상·보류·미설치·저하가 하나도 없을 때뿐이다(불변식 8).
+ */
+export function insurance(ctx) {
+  try { return insuranceRun(ctx) } catch (e) {
+    if (!isDegraded(e)) throw e
+    return { exit: EXIT.DEGRADED, ok: false, action: 'none', degraded: [e.message], line: `총괄 경보 보험: 저하 — ${e.message} · PC 에서 확인 필요` }
+  }
+}
+function insuranceRun(ctx) {
+  const nowMs = ctx.now(); const mode = readMode(ctx); const loop = readLoop(ctx)
+  const hb = Date.parse(loop?.heartbeatAt)
+  const hbAgeMin = Number.isFinite(hb) ? Math.round((nowMs - hb) / 600) / 100 : null
+  const evs = listEvents(ctx)
+  const unacked = evs.filter((e) => !e.broken && e.notify && !e.ack && nowMs - Date.parse(e.at) > UNACKED_MIN * 60000).map((e) => e.id)
+  const reasons = []
+  if (mode.alert === 'direct') reasons.push('weekly-mode')
+  else if (hbAgeMin === null || hbAgeMin > LOOP_STALE_MIN) reasons.push('loop-stale')
+  if (unacked.length) reasons.push('unacked')
+  if (evs.some((e) => e.broken)) reasons.push('broken-events')
+  let checked = null
+  if (reasons.length) {
+    checked = check(ctx, INSURANCE)
+    if (reasons.includes('loop-stale')) makeEvent(ctx, INSURANCE, { kind: 'loop-anomaly', code: 'loop-dead', alertId: 'orch:loop-dead', disc: localDay(nowMs), notify: false, quote: { detail: hbAgeMin === null ? '루프 기록 없음' : `루프 심박 ${Math.round(hbAgeMin)}분째 없음` } })
+  }
+  if (new Date(nowMs).getDay() === 1) testAlert(ctx, INSURANCE)
+  const c = choose(ctx, INSURANCE, sendsNow(ctx))
+  noteHeld(ctx, 'insurance', c)
+  const held = heldOf(c)
+  const per = checked?.projects ? Object.values(checked.projects) : []
+  const staleHold = per.filter((p) => p.holdUntil).length; const notInstalled = per.filter((p) => p.status === 'not-installed').length
+  const degraded = [...(ctx.logCorrupt ? [`발송 기록 깨진 줄 ${ctx.logCorrupt}`] : []), ...(checked?.configError ? ['설정 읽기 실패'] : [])]
+  const quiet = !heldAny(held) && !staleHold && !notInstalled && !degraded.length
+  return {
+    exit: EXIT.OK, ok: true, action: c.pick ? 'send' : 'none', direct: reasons.length > 0, reasons, mode,
+    loop: loop ? { gen: loop.gen, hbAgeMin } : null, unackedOver15: unacked, checked: checked?.projects ?? null, configError: !!checked?.configError,
+    needsHumanActive: checked?.projects ? per.reduce((n, p) => n + p.active, 0) : null, capped: c.capped.map((e) => e.id), gaveUp: c.gaveUp.map((e) => e.id),
+    held, staleHold, notInstalled, degraded,
+    line: c.pick ? null : quiet ? '총괄 경보 보험: 이상 없음' : `총괄 경보 보험: 발송 없음 · ${heldText(held)} · 낡음 보류 ${staleHold} · 생산자 미설치 ${notInstalled}${degraded.length ? ` · 저하(${degraded.join(' · ')})` : ''}`,
+  }
+}
+
+/** 사건 목록(창이 깨어났을 때 읽는다). 기본 = 안 끝난 것(ack 없음 또는 아직 요청이 안 나감). quote = 러너가 남긴 글의 인용(자료 · 로컬 보고용 — 푸시에 넣지 않는다). */
+export function events(ctx, { all = false } = {}) {
+  const sends = sendsNow(ctx)
+  const sent = new Set(sends.filter((s) => COUNTED.has(s.status)).flatMap((s) => s.events))
+  const list = listEvents(ctx).map((e) => (e.broken ? e : { id: e.id, kind: e.kind, project: e.project, at: e.at, notify: e.notify, test: e.test, acked: !!e.ack, sent: sent.has(e.id), text: textOf(e), quote: e.quote ?? {} }))
+  return { exit: EXIT.OK, ok: true, events: all ? list : list.filter((e) => e.broken || !e.acked || (e.notify && !e.sent)) }
+}
+
+/**
+ * 보고 창용 요약(읽기만) — 루프 상태 · 인계에 쓸 현재 세대 · 미처리 사건 · 미전송 · 수신 확인 대기 · 마지막 received · 집계.
+ * 기록·사건 폴더를 못 읽으면 그 칸은 null 이고 degraded 에 이유가 실린다(빈 값으로 꾸미지 않는다).
+ */
+export function status(ctx) {
+  const nowMs = ctx.now(); const loop = readLoop(ctx); const degraded = []
+  const safe = (fn, tag) => { try { return fn() } catch (e) { if (!isDegraded(e)) throw e; degraded.push(tag); return null } }
+  const log = safe(() => readLog(ctx), 'log-unreadable')
+  const evs = safe(() => listEvents(ctx), 'events-unreadable')
+  if (ctx.logCorrupt) degraded.push(`log-corrupt-lines:${ctx.logCorrupt}`)
+  if (ctx.config.error) degraded.push('config-error')
+  const sends = log && sendsNow(ctx, log)
+  const hb = Date.parse(loop?.heartbeatAt)
+  const hbAgeMin = Number.isFinite(hb) ? Math.round((nowMs - hb) / 600) / 100 : null
+  const byId = new Map((evs ?? []).map((e) => [e.id, e]))
+  const sentIds = new Set((sends ?? []).filter((s) => COUNTED.has(s.status)).flatMap((s) => s.events))
+  const brief = (s) => { const list = s.events.map((id) => byId.get(id)); return { sendId: s.sendId, at: iso(s.at), status: s.status, mode: s.mode, test: s.test, events: s.events, text: list.length && list.every((e) => e && !e.broken) ? composeSend({ mode: s.mode, events: list }).text : null } }
+  const today = new Date(nowMs); today.setHours(0, 0, 0, 0)
+  const both = sends && evs
+  return {
+    exit: EXIT.OK, ok: true, dir: ctx.dir, mode: readMode(ctx), degraded,
+    currentGen: log ? genNow(loop, log) : null, // takeover --expect-gen 에 넣는 값
+    loop: loop ? { gen: loop.gen, owner: loop.owner, startedAt: loop.startedAt, hbAgeMin, stale: hbAgeMin === null || hbAgeMin > LOOP_STALE_MIN, running: !!readState(ctx, 'loop.run') } : null,
+    unacked: evs && evs.filter((e) => !e.broken && !e.ack).map((e) => e.id),
+    unsent: both && evs.filter((e) => !e.broken && e.notify && !e.ack && !sentIds.has(e.id)).map((e) => ({ id: e.id, kind: e.kind, project: e.project, at: e.at, test: e.test, text: textOf(e) })), // 상한 대기·재시도 대기·포기 포함
+    brokenEvents: evs && evs.filter((e) => e.broken).map((e) => e.id),
+    undelivered: sends && sends.filter((s) => UNDELIVERED.has(s.status) && s.at >= nowMs - 2 * DEDUPE_MS).map(brief), // 다음 보고 맨 위에 싣는다(skipped-active 포함)
+    awaitingConfirm: sends && sends.filter((s) => s.status === 'requested' && !s.pending && s.at >= nowMs - 2 * DEDUPE_MS).map(brief), // 👤 이 「그 알림」을 받았다고 하면 send-finish <그 sendId> received --human-confirmed
+    lastReceived: sends && lastReceived(ctx, sends),
+    stats24h: sends && alertStats(ctx, { sends }), statsToday: sends && alertStats(ctx, { sinceMs: today.getTime(), sends }),
+  }
+}
+
+// ── 명령줄 ────────────────────────────────────────────────────────────────────
+export function main(argv, env = process.env) {
+  const flags = {}; const pos = []
+  const VALUE = new Set(['--dir', '--config', '--owner', '--gen', '--expect-gen', '--token', '--now'])
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (VALUE.has(a)) { if (argv[i + 1] === undefined) fail(EXIT.USAGE, `${a} 값이 없음`); flags[a.slice(2)] = argv[++i] } else if (/^--[a-z-]+$/.test(a)) flags[a.slice(2)] = true
+    else pos.push(a)
+  }
+  const [cmd, ...rest] = pos
+  if (flags.dir !== undefined) fail(EXIT.REFUSED, '--dir 는 받지 않는다 — 총괄 폴더는 ~/.orchestrator 고정(시험은 ORCH_TEST_DIR)')
+  const ctx = openContext({ configPath: flags.config ? resolve(flags.config) : undefined, now: flags.now, env })
+  const actor = () => parseActor({ owner: flags.owner, gen: flags.gen, insurance: flags.insurance })
+  switch (cmd) {
+    case 'takeover': return takeover(ctx, flags.owner, flags['expect-gen'])
+    case 'loop-start': return loopStart(ctx, actor())
+    case 'tick': return tick(ctx, actor(), flags.token)
+    case 'loop-stop': return loopStop(ctx, actor(), flags.token)
+    case 'check': return check(ctx, actor())
+    case 'events': return events(ctx, { all: !!flags.all })
+    case 'send-begin': return sendBegin(ctx, actor())
+    case 'send-check': return sendCheck(ctx, actor(), rest[0])
+    case 'send-finish': return sendFinish(ctx, actor(), rest[0], rest[1], { humanConfirmed: !!flags['human-confirmed'] })
+    case 'ack': if (!flags.all && !rest.length) fail(EXIT.USAGE, 'ack <사건id>... 또는 ack --all'); return ack(ctx, actor(), flags.all ? 'all' : rest)
+    case 'insurance': return insurance(ctx)
+    case 'test-alert': return testAlert(ctx, actor())
+    case 'status': return status(ctx)
+    default: fail(EXIT.USAGE, '명령: takeover · loop-start · tick · loop-stop · check · events · send-begin · send-check · send-finish · ack · insurance · test-alert · status')
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let out
+  try { out = main(process.argv.slice(2)) } catch (e) {
+    out = e instanceof AlertError ? { exit: e.exit, ok: false, why: e.message } : { exit: 1, ok: false, why: `내부 오류: ${oneLine(e?.message, 200)}` }
+  }
+  process.stdout.write(`${JSON.stringify(out)}\n`)
+  process.exitCode = out.exit ?? 0
+}
