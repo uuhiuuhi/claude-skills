@@ -32,8 +32,11 @@ export function isValidModelSpec(spec) {
 // ── 의존 표기 파싱 ─────────────────────────────────────────────────────────
 /** 스토리 md 의 선행 표기. **줄머리 라벨만** 인정한다 — 본문에 「선행」이 스쳐도 의존으로
  *  읽으면 멀쩡한 스토리가 편성에서 통째로 빠진다(2026-08-31 부분 문자열 오탐 계열). */
-const DEP_LINE_RE = /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)[*_]{0,2}\s*[:：]\s*(.+)$/gim
-const KEY_IN_TEXT_RE = /(?<![\d.-])(\d{1,3})[-.](\d{1,3})(?![\d.]|-\d)/g // 2026-10-08: `5-1-직출-…md` 같은 **파일 전체 이름**도 키로 읽는다(뒤에 「-글자」는 허용 · 「-숫자」는 날짜·3단 번호라 거부) // 에픽·번호 1~3자리 · 날짜(2026-10-03)·버전(1.2.3)은 키가 아니다(2026-10-07 4-22 「선행: … (2026-10-03)」 오독 실사고)
+// 라벨 뒤 괄호 한 덩이 허용 — `**선행**(각각 따로 확인):` · `**선행(갈래별)**:` (2026-12-21 BarosBid 8-4 가 선행 0개로 읽혀 편성됐다). 괄호 안은 키로 읽지 않는다.
+const DEP_LINE_RE = /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)(?:\s*\([^)\n]*\))?[*_]{0,2}(?:\s*\([^)\n]*\))?\s*[:：]\s*(.+)$/gim
+// 2026-12-21: `§3.12` 같은 요청서 절 번호는 키가 아니다(BarosBid 3-11·3-12·3-16 가 없는 번호를 선행으로 받았다)
+// · 모델 판 번호(`opus 5.5` · `sol 6.2` — 모델 이름엔 판을 같이 적는 규칙)도 키가 아니다(Baroos 15-16·15-17 선행 줄)
+const KEY_IN_TEXT_RE = /(?<![\d.\-§])(?<!§\s)(?<!(?:opus|sonnet|haiku|fable|sol|astra|terra|ergo|gpt)\s?)(\d{1,3})[-.](\d{1,3})(?![\d.]|-\d)/gi // 2026-10-08: `5-1-직출-…md` 같은 **파일 전체 이름**도 키로 읽는다(뒤에 「-글자」는 허용 · 「-숫자」는 날짜·3단 번호라 거부) // 에픽·번호 1~3자리 · 날짜(2026-10-03)·버전(1.2.3)은 키가 아니다(2026-10-07 4-22 「선행: … (2026-10-03)」 오독 실사고)
 
 // 2026-10-22 실사고: 「선행: 1.83 완료 뒤. 러너가 도는 1.83·2.118·3.18 과 파일이 겹치지 않는다」의
 // 둘째 문장 키까지 선행으로 읽어 의존 사이클이 났다 — **첫 문장만** 본다. 문장 끝 = 공백·줄끝 앞의
@@ -43,8 +46,9 @@ const SENTENCE_END_RE = /\.(?=\s|$)|。|;/
 /** "선행: 2.1, 11-3" → ['2-1','11-3'] (짧은 키 = epic-번호). 없으면 []. */
 // epics 의 굵은 라벨은 쌍점이 없을 수 있다(BarosBid 「**선행** 2.5, 2.9 · 👤 …」 · 2026-12-20). epics = true 는 신규 착수 판정에만 쓴다 —
 // 스토리 md 까지 넓히면 이미 착수한 스토리(사람이 일부러 연 1.11 등)가 갑자기 빠진다.
-const EPIC_DEP_LINE_RE = /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)(?:[*_]{0,2}\s*[:：]|\*\*[ \t]+)\s*(.+)$/gim
-export function parseDependsOn(md, { epics = false } = {}) {
+const EPIC_DEP_LINE_RE = /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)(?:\s*\([^)\n]*\))?(?:[*_]{0,2}(?:\s*\([^)\n]*\))?\s*[:：]|\*\*(?:\s*\([^)\n]*\))?[ \t]+)\s*(.+)$/gim
+// warnings(배열)를 주면 사람이 볼 단서를 넣는다 — 선행 라벨인데 키 0개 · 「제외」 같은 부정 문맥(키는 그대로 읽는다 · 규칙화하지 않음).
+export function parseDependsOn(md, { epics = false, warnings = null } = {}) {
   const text = String(md ?? '')
   const out = []
   const re = epics ? EPIC_DEP_LINE_RE : DEP_LINE_RE
@@ -53,7 +57,12 @@ export function parseDependsOn(md, { epics = false } = {}) {
     const body = m[1].split(SENTENCE_END_RE)[0]
     // 「없음」은 줄 첫머리일 때만(2026-12-20 BarosBid 3.4 — 「… 다리 방식 없음 …」 이 섞여 선행 1.4·2.8 줄이 통째로 버려졌다).
     if (/^[\s*_]*(?:없음|none|N\/A)(?![A-Za-z])/i.test(body)) continue
-    for (const k of body.matchAll(KEY_IN_TEXT_RE)) out.push(`${k[1]}-${k[2]}`)
+    const keys = [...body.matchAll(KEY_IN_TEXT_RE)].map((k) => `${k[1]}-${k[2]}`)
+    out.push(...keys)
+    if (!warnings) continue
+    const line = m[0].trim().slice(0, 120)
+    if (keys.length === 0) warnings.push(`선행 라벨인데 읽은 키가 0개 — 「${line}」`)
+    else if (/제외|빼고/.test(body)) warnings.push(`선행 줄에 「제외」 문맥 — 읽은 키 ${[...new Set(keys)].join('·')} 가 맞는지 확인: 「${line}」`)
   }
   return [...new Set(out)]
 }
@@ -232,6 +241,7 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
     const deps = [...(node?.deps ?? [])]
     for (const d of deps) {
       const target = [...byKey.keys()].find((k) => k === d || shortKey(k) === d)
+      if (target === key) continue // 자기 키 선행 표기는 무시(buildDag 의 from === to 와 같게 · 2026-12-21 BarosBid 자기 선행 4건)
       if (target) {
         const tb = seen.get(target)
         if (tb === undefined) { if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`)) }
