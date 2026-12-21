@@ -237,8 +237,10 @@ psx "Disable-ScheduledTask -TaskName '$TASK' | Out-Null" >/dev/null 2>&1 || true
 say "예약 끔(확인) — 라운드 경계 또는 lock 부재 대기(최대 ${WAIT_MIN}분 · 5초 폴링 · 취소 = $CANCEL)"
 
 count_marks() { tr -d '\000' < "$SLOTS" 2>/dev/null | grep -a -c "$ROUND_DONE_MARK" || true; }
-# 경계 줄 뒤에 새 배치 머리줄(==== B1 …)이 이미 찍혔으면 늦은 것이다 — 그 경계는 버리고 다음 경계를 기다린다.
-started_after_mark() { tr -d '\000' < "$SLOTS" 2>/dev/null | awk -v m="$ROUND_DONE_MARK" 'index($0,m){seen=1;late=0;next} seen && /^==== (AUTO-[0-9]+|B[0-9]+)/{late=1} END{print (late?1:0)}'; }
+# 경계 줄 뒤에 새 배치 머리줄이 이미 찍혔으면 늦은 것이다 — 그 경계는 버리고 다음 경계를 기다린다.
+# 머리줄 = run-night 이 batch.label 을 그대로 찍는 `==== <라벨> ====`(라벨은 「회수 22-7 …」「신규 12-8 …」「FABLE-1: …」 등 자유형 · 2026-12-21 astra 진단 —
+# 종전 `AUTO-숫자|B숫자` 만 보다가 실제 머리줄을 못 알아봐 돌고 있는 라운드를 멈출 수 있었다). 슬롯 끝 줄 「==== 야간 배치 종료 — …」는 새 배치가 아니다.
+started_after_mark() { tr -d '\000' < "$SLOTS" 2>/dev/null | awk -v m="$ROUND_DONE_MARK" 'index($0,m){seen=1;late=0;next} seen && /^==== / && !/^==== 야간 배치 종료/{late=1} END{print (late?1:0)}'; }
 base=$(count_marks); hit=0
 for i in $(seq 1 $((WAIT_MIN * 12))); do
   if [ -f "$CANCEL" ]; then say "취소 — 아무것도 하지 않음"; exit 0; fi
