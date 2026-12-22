@@ -79,7 +79,10 @@ const storyNum = (key) => Number(String(key ?? '').split('-')[1]) || 0
  * 간선의 출처 3종: ① 스토리 md 의 선행 표기 ② 같은 파일(File List 겹침) ③ 같은 에픽의 신규 순서.
  * 반환 { nodes, edges, order(위상), cycles, byKey } — 전부 결정적 정렬.
  */
-export function buildDag({ stories = [], epicOrder = [] } = {}) {
+export function buildDag({ stories = [], epicOrder = [], satisfiedDeps = [] } = {}) {
+  // satisfiedDeps = 이미 충족된 선행 짧은키(단계 A 완료 표식 선택 기능) — 선행 표기 간선을 만들지 않는다(파일 순서와 맞물린 가짜 사이클 방지).
+  //   node.deps 는 그대로 두어 검증기가 dep-stage-a 로 근거를 남긴다 · 파일 간선과 배치 충돌 검사는 그대로.
+  const satisfied = new Set([...satisfiedDeps].map((k) => shortKey(k)))
   const rank = (s) => {
     const e = epicOrder.indexOf(s.epic)
     return [e < 0 ? 999 : e, storyNum(s.key), String(s.key)]
@@ -111,6 +114,7 @@ export function buildDag({ stories = [], epicOrder = [] } = {}) {
   for (const n of nodes) {
     for (const d of n.deps) {
       const target = byShort.get(d) ?? (byKey.has(d) ? d : null)
+      if (satisfied.has(shortKey(d)) || (target && satisfied.has(shortKey(target)))) continue
       if (target) push(target, n.key, '선행 표기')
       else n.unresolvedDeps.push(d)
     }

@@ -889,7 +889,9 @@ async function executeRound({ root, round, snapshot, diagnosis, backlog, opts, d
   Object.assign(blocked, bmadBlocked)
   const { candidates, excluded } = candidatesFrom({ backlog, snapshot, texts, cap, blocked, blockedWhy: bmadBlockedWhy })
   const epicOrder = arr(cfg.epicOrder ?? snapshot.config?.epicOrder)
-  const dag = buildDag({ stories: candidates, epicOrder })
+  // 선택 기능(stageADoneSatisfiesDeps · 기본 꺼짐) — 편성기와 같은 공용 판정 · 표식 선행은 DAG 순서 간선에서도 뺀다(꺼지면 빈 목록 = 종전 그대로)
+  const stageADoneKeys = cfg.stageADoneSatisfiesDeps === true ? depSatisfaction(arr(snapshot.sprint), { stageADone: true }).stageA.map((s) => s.key) : []
+  const dag = buildDag({ stories: candidates, epicOrder, satisfiedDeps: stageADoneKeys })
   // 기본 배정: 실행 dev = opus(P0-①) · 리뷰는 **만든 쪽과 다른 제공자**(SPEC §4). codex 가 켜져 있고
   // 리뷰 역할을 맡을 수 있으면 리뷰를 codex 로 두고, 그 밖에는 모델이라도 다르게 둔다(fable).
   const providers = cfg.providers ?? snapshot.config?.providers ?? {}
@@ -911,8 +913,7 @@ async function executeRound({ root, round, snapshot, diagnosis, backlog, opts, d
   const constraints = {
     knownKeys: arr(snapshot.sprint).map((r) => r.key),
     doneKeys: arr(snapshot.sprint).filter((r) => r.status === 'done').map((r) => r.key),
-    // 선택 기능(stageADoneSatisfiesDeps · 기본 꺼짐) — 편성기와 같은 공용 판정(꺼지면 칸 자체가 없다 = 종전 그대로)
-    ...(cfg.stageADoneSatisfiesDeps === true ? { stageADoneKeys: depSatisfaction(arr(snapshot.sprint), { stageADone: true }).stageA.map((s) => s.key) } : {}),
+    ...(cfg.stageADoneSatisfiesDeps === true ? { stageADoneKeys } : {}), // 꺼지면 칸 자체가 없다 = 종전 그대로
     epicOrder,
     blocked,
     batchMax,

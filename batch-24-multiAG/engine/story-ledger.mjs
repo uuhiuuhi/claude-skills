@@ -196,7 +196,7 @@ export function parseSprint(text, { stageADone: readStageA = false } = {}) {
     // 값 줄 주석의 「⏸ 러너 편성 제외」 = 대화형 창 전담(2026-11-12 1-180 실사고) — 편성기가 뺀다(있을 때만 필드를 붙인다)
     if (!m) {
       // 같은 키의 마지막 줄이 읽지 못하는 상태값(deferred 등)이면 앞 줄의 단계 A 표식을 근거로 쓰지 않는다
-      const other = readStageA ? /^ {2}(\d+-\d+[^:\s]*):/.exec(line) : null
+      const other = readStageA ? /^ {2}(\d+-\d+[^:\s]*)\s*:/.exec(line) : null
       if (other && rows.get(other[1])?.stageADone) { const { stageADone: _drop, ...rest } = rows.get(other[1]); rows.set(other[1], rest) }
       continue
     }

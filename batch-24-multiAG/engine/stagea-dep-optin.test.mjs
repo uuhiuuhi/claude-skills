@@ -95,6 +95,7 @@ describe('[단계A완료] 표식 읽기', () => {
   it('같은 키의 마지막 줄이 읽지 못하는 상태값이면 앞 줄 표식을 쓰지 않는다', () => {
     const rows = parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a: deferred\n', { stageADone: true })
     assert.equal(rows[0].stageADone, undefined)
+    assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a : deferred\n', { stageADone: true })[0].stageADone, undefined) // 쌍점 앞 공백도 같은 키
   })
   it('상태값 전체와 주석 경계를 본다 — in-progress-paused · in-progress# 은 무효', () => {
     const on = { stageADone: true }
@@ -213,6 +214,22 @@ describe('[단계A완료] sol 6.2 지적 회귀', () => {
     const r = run({ '2-5-a': 'review  # ⏸단계A완료(2026-12-23)', '2-6-b': 'ready-for-dev' }, ON, { '2-5-a': pred, '2-6-b': SUCC_MD })
     assert.ok(r.pick('2-5-a'))
     assert.ok(r.pick('2-6-b'), JSON.stringify(r.q.validation.errors))
+  })
+  it('guarded + 켜짐이라도 미착수(ready-for-dev) + 표식 + BLOCKED 는 새 제외 대상이 아니다', () => {
+    const guarded = { ...ON, dailyCap: 30, autonomy: undefined }
+    const r = run({ '2-5-a': 'ready-for-dev  # ⏸단계A완료(2026-12-23)' }, guarded, { '2-5-a': PRED_MD.replace('Status: in-progress', 'Status: ready-for-dev') })
+    assert.ok(!/사람 질문 대기/.test(r.ex('2-5-a')?.why ?? ''), JSON.stringify(r.info.excluded))
+  })
+  it('표식 선행 간선은 DAG 에서 빠진다 — 반대 방향 파일 순서와 맞물린 가짜 사이클로 둘 다 빠지지 않는다', () => {
+    // 2-5(review) 가 표식 붙은 2-6(review) 을 선행으로 적고, 둘이 같은 파일 — 선행 간선 2-6→2-5 · 파일 간선 2-5→2-6
+    const md = (n, dep) => '# Story 2.' + n + '\n\nStatus: review\n\n' + (dep ? '- **선행**: ' + dep + '\n\n' : '') + '## Tasks\n\n- [x] 끝\n\n### File List\n\n- `src/same.ts`\n\n## Dev Notes\n'
+    const sprint = { '2-5-a': 'review', '2-6-b': 'review  # ⏸단계A완료(2026-12-23)' }
+    const r = run(sprint, ON, { '2-5-a': md(5, '2.6'), '2-6-b': md(6) })
+    assert.ok(!r.q.validation.errors.some((e) => e.code === 'cycle'), JSON.stringify(r.q.validation.errors))
+    assert.ok(r.pick('2-5-a') && r.pick('2-6-b'), JSON.stringify(r.info.excluded))
+    const dag = buildDag({ stories: [{ key: '2-5-a', epic: 2, deps: ['2-6'], files: ['src/same.ts'] }, { key: '2-6-b', epic: 2, files: ['src/same.ts'] }], satisfiedDeps: ['2-6-b'] })
+    assert.deepEqual(dag.cycles, [])
+    assert.deepEqual(dag.byKey.get('2-5-a').deps, ['2-6']) // 검증기용 선행 목록은 그대로
   })
   it('guarded + 꺼짐: 종전 그대로(BLOCKED 검사를 새로 하지 않는다)', () => {
     const guarded = { ...BASE, dailyCap: 30, autonomy: undefined }
