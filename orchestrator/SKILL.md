@@ -115,7 +115,13 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 
 아직 없는 것: 권한 1~3단계 동작·초안 요청서(O7) · 「매일 보고는 두고 경보만 보험 직접 확인」 조합(O5 2차에서 뺌 — 후속 과제). 👤 몫으로 남은 것: 앱에서 예약 2개 만들기 + 「지금 실행」 확인 · 실제 휴대폰 수신 2건(정상 경로는 **보낸 주체가 총괄 창**인 발송으로만 인정 — 월요일 보험 시험 경보는 아님) · Duet 등록(`references/schedules.md` 「👤 확인 3건」).
 
-## 7. 설치·예약 (정본 = `references/schedules.md`)
+## 7. 새 러너를 붙일 때 점검
+
+- `projects.json` 에 클론·상태 폴더(절대 경로)·러너 예약 이름(`tasks.runner`)을 넣는다(없으면 완료 단계 ③ 이 「모름」).
+- **GitHub Actions 트리거(👤 2026-12-22)**: 그 저장소 `.github/workflows/*` 트리거가 `push: branches: [main]` + `pull_request`, 둘 다 `paths-ignore: ['**/*.md', '_bmad-output/**']` 인가. `on: [push]` 처럼 갈래 제한 없는 트리거 · 꼭 필요하지 않은 잦은 `schedule` 이면 그 러너 창에 고치라고 넘긴다 — 러너 `auto/*`·운영 판 `prod/*` 푸시가 Actions 를 부르면 조직(jngsystem-corp) 전체가 나눠 쓰는 월 무료 3,000분이 바닥난다(12월 Baroos `ci.yml` 이 모든 푸시에 돌아 12-07부터 조직 Actions 정지 · 주간 백업 실패). 검사는 러너·깃러너가 로컬에서 한다.
+- 사용량 = `gh api organizations/jngsystem-corp/settings/billing/usage`(월·저장소별 분 · 읽기만). 무료 3,000분의 70% 를 넘는 달이면 보고 「👤 차례」에 알린다. 지출 한도·결제는 👤 만.
+
+## 8. 설치·예약 (정본 = `references/schedules.md`)
 
 - **설치** = 저장소에서 `node orchestrator/scripts/install-orch.mjs`(미리 보기 · 쓰기 0) → `--apply`. 대상 `~/.claude/skills/orchestrator` 고정 · 덮어쓰지 않고 「바꿔치기」(옛 판은 스킬 폴더 밖 `~/.claude/skills.bak-<날짜>-orchestrator-<커밋>/` 로) · 미커밋 원본·**경보 루프가 도는 중**(바꾸기 직전에도 다시 본다)·링크 대상·다른 설치가 진행 중(잠금)·필수 파일이 빠진 판이면 거부 · 되돌리기 `--rollback <백업 경로> --apply`(백업은 그대로 두고 사본을 놓는다 · 백업 안 링크·필수 파일 누락이면 거부). **설치·되돌리기 전에 앱에서 「총괄 매일 보고」 예약을 끄고 오늘 창을 닫은 뒤 → 설치 → 예약 다시 켜기**(설치와 루프 기동이 겹치는 것은 이 순서로 피한다 — `references/schedules.md` 「설치」). 총괄 창은 설치를 돌리지 않는다(👤·작업 창 몫).
 - **예약 2개** = 「총괄 매일 보고」(opus · 매일 08:30) · 「총괄 경보 보험」(haiku · 2시간 · 주 1회 모드 1시간). **👤 이 앱에서 직접 붙여 넣은 차례**에서 만들어야 권한 모드(auto)가 저장된다 — 붙여 넣을 글 · 「지금 실행」 확인 · 도구 승인 목록 확인(하위 명령까지 — `orch-mode.mjs`·`install-orch.mjs`·`orch-level.json`·러너 폴더·러너일감 대기열 쓰기 없음 · 임시 폴더는 운영체제 임시 폴더 안 새 폴더만) · 첫 3일 확인 · 되돌리는 법 · 👤 확인 3건(휴대폰 수신 2건 · Duet)이 모두 `references/schedules.md` 에 있다. 총괄 창은 예약을 만들지도 고치지도 않는다.
