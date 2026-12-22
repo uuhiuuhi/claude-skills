@@ -48,7 +48,9 @@ node "$env:USERPROFILE\.claude\skills\batch-24-multiAG\install.mjs" --force
 
 설치기는 실행 엔진과 모델 런타임을 프로젝트의 `tools/auto/` 아래에 함께 고정한다. 전역 스킬의 이후 변경이 실행 중인 배치에 섞이지 않는다. 기존 `auto.config.json`과 수동 큐는 보존한다.
 
-설치 후 `tools/auto/auto.config.json`에서 프로젝트별 `epicOrder`, 상태 폴더, 동시 실행 수를 확인한다. 여섯 모델 정책은 `modelPolicy.enabled: true`일 때 적용된다. `workers.max`와 `providers.*.max`는 동시 실행 상한이며 하루 총 호출량 제한이 아니다.
+설치 후 `tools/auto/auto.config.json`에서 프로젝트별 `epicOrder`, 상태 폴더, 동시 실행 수를 확인한다.
+
+**GitHub Actions(👤 2026-12-22)**: 러너 `auto/*` 푸시와 운영 판 태그 `prod/*` 푸시는 GitHub Actions 를 부르지 않아야 한다(검사는 러너·깃러너가 로컬에서 · 조직 jngsystem-corp 저장소 전체가 월 무료 3,000분을 나눠 쓴다 — 12월 Baroos `ci.yml` 이 모든 푸시에 돌아 조직 Actions 가 멈췄다). 워크플로 트리거 = `push: branches: [main]` + `pull_request`, 둘 다 `paths-ignore: ['**/*.md', '_bmad-output/**']` · `on: [push]` 같은 갈래 제한 없는 트리거 금지 · `schedule` 은 주 1회처럼 꼭 필요한 빈도만. 사용량 = `gh api organizations/jngsystem-corp/settings/billing/usage` — 70% 를 넘는 달이면 👤 에게 알린다(지출 한도·결제는 👤 만). 여섯 모델 정책은 `modelPolicy.enabled: true`일 때 적용된다. `workers.max`와 `providers.*.max`는 동시 실행 상한이며 하루 총 호출량 제한이 아니다.
 
 ## 실행과 검증
 
