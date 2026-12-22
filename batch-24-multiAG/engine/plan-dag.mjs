@@ -249,7 +249,7 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
       if (target) {
         const tb = seen.get(target)
         // 단계 A 완료 표식 선행은 같은 계획에 들어와도(회수 등) 이미 충족 — 배치 순서보다 먼저 본다(파일 겹침은 ④ 충돌 검사가 막는다)
-        if (!done.has(target) && stageA.has(target)) { stageAWarn(key, d); continue }
+        if (stageA.has(target)) { if (!done.has(target)) stageAWarn(key, d); continue }
         if (tb === undefined) { if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`)) }
         else if (tb >= bi) errors.push(E('dep-order', key, `선행 ${d} 이 같은/뒤 배치(${tb + 1})에 있다 — 선행 완료 후 실행해야 한다`))
         else warnings.push({ code: 'dep-same-plan', key, msg: `선행 ${d} 을 같은 계획에서 먼저 돌린다(배치 ${tb + 1})` })

@@ -142,9 +142,15 @@ export function parseGateMarks(comment) {
 export function parseStageADone(comment) {
   const c = String(comment ?? '')
   for (const m of c.matchAll(/⏸\s*단계\s*A\s*완료\(\s*(\d{4})-(\d{2})-(\d{2})\s*\)/g)) {
-    const before = c.slice(0, m.index)
-    if ((before.match(/~~/g) ?? []).length % 2 === 1) continue // 취소선 안(닫히지 않은 ~~ 포함)
-    if ((before.match(/\(/g) ?? []).length > (before.match(/\)/g) ?? []).length) continue // 다른 표식·괄호 안에 인용된 것
+    // 앞쪽을 한 글자씩 훑는다 — 취소선 안(닫히지 않은 ~~ 포함)이면 무효 · 취소선 밖 괄호 깊이가 0 이 아니면(다른 표식·괄호 안 인용) 무효
+    let struck = false, depth = 0
+    for (let i = 0; i < m.index; i++) {
+      if (c[i] === '~' && c[i + 1] === '~') { struck = !struck; i++; continue }
+      if (struck) continue
+      if (c[i] === '(') depth++
+      else if (c[i] === ')') depth = Math.max(0, depth - 1)
+    }
+    if (struck || depth > 0) continue
     const [, y, mo, d] = m
     const t = new Date(Date.UTC(+y, +mo - 1, +d))
     if (t.getUTCFullYear() !== +y || t.getUTCMonth() !== +mo - 1 || t.getUTCDate() !== +d) continue // 달력에 없는 날짜
@@ -188,12 +194,17 @@ export function parseSprint(text, { stageADone: readStageA = false } = {}) {
   for (const line of text.split('\n')) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b/.exec(line)
     // 값 줄 주석의 「⏸ 러너 편성 제외」 = 대화형 창 전담(2026-11-12 1-180 실사고) — 편성기가 뺀다(있을 때만 필드를 붙인다)
-    if (!m) continue
+    if (!m) {
+      // 같은 키의 마지막 줄이 읽지 못하는 상태값(deferred 등)이면 앞 줄의 단계 A 표식을 근거로 쓰지 않는다
+      const other = readStageA ? /^ {2}(\d+-\d+[^:\s]*):/.exec(line) : null
+      if (other && rows.get(other[1])?.stageADone) { const { stageADone: _drop, ...rest } = rows.get(other[1]); rows.set(other[1], rest) }
+      continue
+    }
     // 3분류 표식(①②③)이 있을 때만 gates 필드를 붙인다(옛 표식만 있는 줄은 종전 모양 그대로)
     const hash = line.indexOf('#')
     const g = hash >= 0 ? parseGateMarks(line.slice(hash)) : null
     // 단계 A 완료 표식 — 선택 기능을 켠 호출만 읽는다(꺼지면 행 모양 그대로) · 상태값 바로 뒤 공백 + # 인 진짜 주석만(in-progress-paused·in-progress# 은 무효)
-    const cm = readStageA ? /^ {2}[^:\s]+: *(?:backlog|ready-for-dev|in-progress|review|done)[ \t]+(#.*)$/.exec(line) : null
+    const cm = readStageA ? /^ {2}[^:\s]+: *(?:backlog|ready-for-dev|in-progress|review|done)[ \t]+(#.*)$/.exec(line.replace(/\r$/, '')) : null // CRLF 상태표도 같은 결과
     const stageADone = cm ? parseStageADone(cm[1]) : null
     rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
       ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}), ...(stageADone ? { stageADone } : {}) })

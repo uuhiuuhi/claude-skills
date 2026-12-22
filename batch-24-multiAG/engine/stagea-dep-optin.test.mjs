@@ -75,6 +75,7 @@ describe('[단계A완료] 표식 읽기', () => {
     assert.equal(parseStageADone('# ⏸단계A완료(2026-02-30)'), null) // 달력에 없는 날짜
     assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-23)'), null) // 닫히지 않은 취소선
     assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-20)~~ · ⏸단계A완료(2026-12-23)'), '2026-12-23') // 취소된 옛 표식 옆에 새 표식
+    assert.equal(parseStageADone('# ~~옛 메모 )~~ (예시 ⏸단계A완료(2026-12-23))'), null) // 취소선 안 괄호가 인용 괄호를 상쇄하지 않는다
     assert.equal(parseStageADone('# ⏸단계B(사람 시험) · ⏸단계A완료(2026-12-23)'), '2026-12-23')
     assert.equal(parseStageADone('# ⏸ 단계A완료( 2026-12-23 )'), '2026-12-23')
     assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-23)~~'), null)
@@ -86,6 +87,14 @@ describe('[단계A완료] 표식 읽기', () => {
     assert.deepEqual(parseSprint('  2-5-a: in-progress # ⏸단계B(사람 시험)\n', on)[0].stageADone, undefined)
     assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n', on)[0].stageADone, '2026-12-23')
     assert.deepEqual(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n'), [{ key: '2-5-a', status: 'in-progress', epic: 2 }]) // 꺼짐 = 진단 스냅숏도 종전 모양
+  })
+  it('CRLF 상태표도 LF 와 같은 결과', () => {
+    const on = { stageADone: true }
+    assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\r\n  2-6-b: backlog\r\n', on)[0].stageADone, '2026-12-23')
+  })
+  it('같은 키의 마지막 줄이 읽지 못하는 상태값이면 앞 줄 표식을 쓰지 않는다', () => {
+    const rows = parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a: deferred\n', { stageADone: true })
+    assert.equal(rows[0].stageADone, undefined)
   })
   it('상태값 전체와 주석 경계를 본다 — in-progress-paused · in-progress# 은 무효', () => {
     const on = { stageADone: true }
@@ -188,6 +197,22 @@ describe('[단계A완료] sol 6.2 지적 회귀', () => {
     assert.equal(r.pick('2-5-a'), undefined)
     assert.match(r.ex('2-5-a').why, /사람 질문 대기/)
     assert.ok(r.pick('2-7-c'), JSON.stringify(r.info.excluded))
+  })
+  it('guarded + 켜짐이라도 표식 없는 BLOCKED 스토리는 종전 그대로(새 제외는 표식 붙은 스토리만)', () => {
+    const guarded = { ...ON, dailyCap: 30, autonomy: undefined }
+    const pred = PRED_MD.replace('Status: in-progress', 'Status: review')
+    const r = run({ '2-5-a': 'review' }, guarded, { '2-5-a': pred })
+    assert.ok(r.pick('2-5-a'), JSON.stringify(r.info.excluded))
+  })
+  it('CRLF 상태표로도 (가)가 그대로', () => {
+    const r = run({ '2-5-a': 'in-progress  # ⏸단계A완료(2026-12-23)\r', '2-7-c': 'backlog  # ⏸선행(2.5)\r' }, ON, { '2-5-a': PRED_MD })
+    assert.ok(r.pick('2-7-c'), JSON.stringify(r.info.excluded))
+  })
+  it('full 의 review + 표식 선행이 같은 계획에 있어도 md 선행 후속이 dep-order 로 빠지지 않는다', () => {
+    const pred = '# Story 2.5\n\nStatus: review\n\n## Tasks\n\n- [x] 단계 A\n\n### File List\n\n- `src/a.ts`\n\n## Dev Notes\n'
+    const r = run({ '2-5-a': 'review  # ⏸단계A완료(2026-12-23)', '2-6-b': 'ready-for-dev' }, ON, { '2-5-a': pred, '2-6-b': SUCC_MD })
+    assert.ok(r.pick('2-5-a'))
+    assert.ok(r.pick('2-6-b'), JSON.stringify(r.q.validation.errors))
   })
   it('guarded + 꺼짐: 종전 그대로(BLOCKED 검사를 새로 하지 않는다)', () => {
     const guarded = { ...BASE, dailyCap: 30, autonomy: undefined }

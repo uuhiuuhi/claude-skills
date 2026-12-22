@@ -894,7 +894,8 @@ async function applyOrchestrator(q, outPath) {
   // 여기서 다시 미해소로 세면 어떤 계획도 통과하지 못한다 — done 으로 넘겨 **후보 안 순서**만 검증한다.
   const externalDeps = [...new Set(stories.flatMap((s) => s.deps).filter((d) => !inSet.has(d) && ![...inSet].some((k) => k.startsWith(`${d}-`) || k === d)))]
   // 단계 A 완료 표식으로 푼 선행(선택 기능 · 규칙 편성기가 _편성.stageADone 에 남긴다)은 done 이 아니라 그 근거 그대로 넘긴다(경고 dep-stage-a)
-  const stageAKeys = (Array.isArray(q._편성?.stageADone) ? q._편성.stageADone : []).map((s) => String(s?.key ?? '')).filter(Boolean)
+  // 규칙 편성기가 실제로 표식으로 푼 것(usedBy 가 있는 것)만 — done·full review 로 이미 충족된 선행은 종전대로 done
+  const stageAKeys = (Array.isArray(q._편성?.stageADone) ? q._편성.stageADone : []).filter((s) => Array.isArray(s?.usedBy) && s.usedBy.length).map((s) => String(s.key ?? '')).filter(Boolean)
   const dag = buildDag({ stories, epicOrder: Array.isArray(CFG.epicOrder) ? CFG.epicOrder : [] })
 
   const noteOf = (key) => {

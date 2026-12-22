@@ -373,7 +373,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     depsOf.set(r.key, depsFrom(r.key, text))
     // 선택 기능을 켜면 guarded 도 full 처럼 「사람 질문 대기」 표식 스토리 자신은 편성하지 않는다 — 단계 B 대기 선행이 표식으로 뒤 스토리를 풀어 주면서
     // 자기는 마감 재검수로 다시 도는 일을 막는다(sol 6.2 H · 꺼지면 종전 그대로).
-    if (STAGE_A_OPT && s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman)
+    if (STAGE_A_OPT && r.stageADone && s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman) // 표식 붙은 스토리만(표식 없는 스토리는 종전 그대로)
     if (s.openDecision) {
       const short = r.key.split('-').slice(0, 2).join('.')
       const inInbox = inboxText.includes(short) || inboxText.includes(r.key)
