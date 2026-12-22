@@ -136,6 +136,26 @@ export function parseGateMarks(comment) {
   for (const b of depBodies) if (expandShortKeys(b).length === 0) human.push('선행 표식 해석 불가: ' + b)
   return { deps, stageB, human }
 }
+/** 단계 A 완료 표식(선택 기능 · 👤 2026-12-23 BarosBid 「인정 — 러너 다시 돌리기」) — `⏸단계A완료(YYYY-MM-DD)` 의 날짜, 없으면 null.
+ *  지휘 창이 사람 결정 뒤에만 붙인다. 취소선(~~…~~) 안의 표식은 무효 · 날짜를 못 읽으면 무효(오타로 선행이 풀리지 않게).
+ *  `⏸단계B(…)` 는 「단계 B 몫이 있다」는 뜻일 뿐 단계 A 완료가 아니다 — 이 표식만 근거다. */
+export function parseStageADone(comment) {
+  const c = String(comment ?? '').replace(/~~[\s\S]*?~~/g, '')
+  return /⏸\s*단계\s*A\s*완료\(\s*(\d{4}-\d{2}-\d{2})\s*\)/.exec(c)?.[1] ?? null
+}
+/** 선행 충족 판정 — 편성기 후보 선정(①·같은 파일 대기)과 계획 검증기가 **같은 잣대**로 쓴다.
+ *  base   = done(+ full 모드는 review · 코드 실재)
+ *  stageA = 선택 기능(auto.config.json `stageADoneSatisfiesDeps: true`)이 켜졌을 때만 — 상태 in-progress·review 이고
+ *           `⏸단계A완료(날짜)` 표식이 있는 키(base 에 이미 든 키는 뺀다). 선행 자신의 BLOCKED-ON-HUMAN·봉쇄는 여기서 보지 않는다
+ *           (그 줄은 「선행 자신을 다시 편성하지 말라」는 뜻 — 선행 자신의 편성 제외는 종전대로 judge 가 한다). */
+export function depSatisfaction(rows, { auto = false, stageADone = false } = {}) {
+  const base = rows.filter((r) => r.status === 'done' || (auto && r.status === 'review')).map((r) => r.key)
+  const inBase = new Set(base)
+  const stageA = stageADone
+    ? rows.filter((r) => (r.status === 'in-progress' || r.status === 'review') && r.stageADone && !inBase.has(r.key)).map((r) => ({ key: r.key, date: r.stageADone }))
+    : []
+  return { base, stageA }
+}
 /** 「1.3·2.1~2.4」 → ['1-3','2-1','2-2','2-3','2-4'] (점·대시 모두 · 같은 에픽 범위만 펼친다) */
 export function expandShortKeys(body) {
   const out = []
@@ -163,8 +183,9 @@ export function parseSprint(text) {
     // 3분류 표식(①②③)이 있을 때만 gates 필드를 붙인다(옛 표식만 있는 줄은 종전 모양 그대로)
     const hash = line.indexOf('#')
     const g = hash >= 0 ? parseGateMarks(line.slice(hash)) : null
+    const stageADone = hash >= 0 ? parseStageADone(line.slice(hash)) : null // 표식이 있을 때만 필드를 붙인다(선택 기능이 꺼져도 읽기만 한다)
     rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
-      ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}) })
+      ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}), ...(stageADone ? { stageADone } : {}) })
   }
   return [...rows.values()]
 }

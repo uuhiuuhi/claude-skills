@@ -167,6 +167,7 @@ const E = (code, key, msg) => ({ code, key: key ?? null, msg })
  * constraints = {
  *    knownKeys[]      스프린트에 실재하는 스토리 키(없으면 검사 생략)
  *    doneKeys[]       done 인 키(선행 해소 판정)
+ *    stageADoneKeys[] 단계 A 완료 표식으로 충족 처리하는 키(선택 기능 · story-ledger.depSatisfaction 의 stageA) — 충족이되 경고 dep-stage-a 를 남긴다
  *    epicOrder[]      · currentEpic · parallelAllow{짧은키: 에픽}
  *    cap {limit, plannedToday[]}   하루 상한(고유 스토리 단위 · 재편성 무과금)
  *    streakSpent[]    규칙 9 무진전 상한 소진 키
@@ -181,6 +182,8 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
   const batches = Array.isArray(plan?.batches) ? plan.batches : []
   const known = constraints.knownKeys ? new Set(constraints.knownKeys.map(String)) : null
   const done = new Set((constraints.doneKeys ?? []).map(String))
+  const stageA = new Set((constraints.stageADoneKeys ?? []).map(String))
+  const stageAWarn = (key, d) => warnings.push({ code: 'dep-stage-a', key, msg: `선행 ${d} 는 단계A 완료 표식 — 선택 기능으로 충족 처리` })
   const blocked = constraints.blocked ?? {}
   const streakSpent = new Set((constraints.streakSpent ?? []).map(String))
   const batchMax = Number(constraints.batchMax) || 6
@@ -245,13 +248,18 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
       if (target === key) continue // 자기 키 선행 표기는 무시(buildDag 의 from === to 와 같게 · 2026-12-21 BarosBid 자기 선행 4건)
       if (target) {
         const tb = seen.get(target)
-        if (tb === undefined) { if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`)) }
+        if (tb === undefined) {
+          if (stageA.has(target) && !done.has(target)) stageAWarn(key, d)
+          else if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`))
+        }
         else if (tb >= bi) errors.push(E('dep-order', key, `선행 ${d} 이 같은/뒤 배치(${tb + 1})에 있다 — 선행 완료 후 실행해야 한다`))
         else warnings.push({ code: 'dep-same-plan', key, msg: `선행 ${d} 을 같은 계획에서 먼저 돌린다(배치 ${tb + 1})` })
         continue
       }
       const doneMatch = [...done].some((k) => k === d || shortKey(k) === d)
-      if (!doneMatch) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`))
+      if (doneMatch) continue
+      if ([...stageA].some((k) => k === d || shortKey(k) === d)) stageAWarn(key, d)
+      else errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`))
     }
   }
 
