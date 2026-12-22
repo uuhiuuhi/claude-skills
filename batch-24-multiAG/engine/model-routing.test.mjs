@@ -213,7 +213,9 @@ test('pipeline/runner source contract: the runner passes --batch-kind on both ar
   const pipe = readFileSync(new URL('./runtime/auto-story-pipeline.mjs', import.meta.url), 'utf8');
   assert.match(pipe, /opt\('batch-kind'/);
   assert.equal((pipe.match(/limitDowngradeMode\(\{ stage, batchKind/g) || []).length, 2, 'legacy runStage + routed stage');
-  assert.match(pipe, /if \(mode === 'block'\) \{[\s\S]{0,400}process\.exit\(5\)/);
+  assert.match(pipe, /if \(mode === 'block'\) \{[\s\S]{0,600}process\.exit\(5\)/);
+  // (2026-12-23) 회수 배치 리뷰어는 한도 block 이어도 exit 5 대신 리뷰를 미룬다(리뷰 대기 exit 8) — 신규 배치는 종전대로 exit 5
+  assert.match(pipe, /if \(mode === 'block'\) \{\s*note\([^\n]*\n\s*deferRecoveryReview\(story, stage,/);
   // Sol-high 16 H1: legacy ladder and the boundary probe honour the same mode (floor = no sonnet · dev limit = claude only)
   assert.match(pipe, /nextWorkerSpec\(stage, story, avoid, limitMode\)/);
   assert.match(pipe, /const allowed = limitMode && stage === "dev" \? \["claude"\] : allowedProvidersFor\(stage\);/);

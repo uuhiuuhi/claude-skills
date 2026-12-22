@@ -40,7 +40,10 @@ export function parseFileListLoose(md, { forOwner = false } = {}) {
     // 자기 스토리(기본) = 원래 규칙 + 한 줄의 나머지 백틱 경로까지 — 더 읽으면 자기 리뷰가 조금 넓어질 뿐, 덜 읽으면 자기 파일이 범위·소유에서 빠진다(모르면 리뷰에 남긴다).
     const first = /`([^`]+)`/.exec(b[1])
     const codes = [first ? first[1] : b[1].split(/[\s(]/)[0]]
-    if (!forOwner && first) codes.push(...[...b[1].matchAll(/`([^`]+)`/g)].slice(1).map((c) => c[1]), ...(first.index > 0 ? [b[1].split(/[\s(]/)[0]] : [])) // 자기: 나머지 백틱 + 백틱 앞 첫 낱말
+    // 자기: 나머지 백틱 + 백틱 앞 첫 낱말 — 단 **경로 모양(/ 나 . 이 든)** 일 때만 더한다. 「Pending:」 같은 설명 낱말이 들어가면 자기 목록이 비지 않아
+    // ownOnly 제한이 켜지고 실제 구현 파일이 리뷰 범위에서 빠진다(sol 6.2 7차 · 원래 규칙이 비운 목록은 그대로 비워 둔다)
+    const pathLike = (t) => /[/\\.]/.test(String(t ?? '').replace(/[,;:]+$/, '')) && !/^\(.*\)$/.test(String(t).trim())
+    if (!forOwner && first) codes.push(...[...b[1].matchAll(/`([^`]+)`/g)].slice(1).map((c) => c[1]).filter(pathLike), ...(first.index > 0 ? [b[1].split(/[\s(]/)[0]].filter(pathLike) : []))
     for (let raw of codes) {
       raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
       if (raw && !raw.startsWith('~~')) out.push(raw)
@@ -105,7 +108,7 @@ export function activeOwners({ sprintText, story = '', ownKey = '', readStory })
     let r
     try { r = readStory(key) } catch { r = null } // 한 스토리를 못 읽어도 그 스토리만 건너뛴다(소유 불분명 = 남긴다)
     if (!r || r.text == null) continue
-    const entries = parseFileListLoose(r.text, { forOwner: true }) ?? [] // (12-23) 남의 소유는 보수적으로 — 설명 속 경로는 소유 아님
+    const entries = parseFileListLoose(r.text, { forOwner: true }) ?? [] // (12-23) 남의 소유 = 이 변경 전 규칙 그대로(첫 백틱 · 없으면 첫 낱말 — 그 규칙의 한계도 그대로)
     if (r.file) entries.push(normPath(r.file)) // 그 스토리의 md 자체도 그 스토리 소유다
     if (entries.length) owners.push({ key: r.key ?? key, entries })
   }

@@ -144,6 +144,10 @@ describe('[수렴 · sol 6.2 재확인] File List 소유 판정 — 남의 소�
     const own = parseFileListLoose(md)
     for (const p of parseFileListLoose(md, { forOwner: true })) assert.ok(own.includes(p), '원래 규칙의 경로는 빠지지 않는다: ' + p)
     for (const p of ['src/b.ts', 'src/c.ts', 'src/notify2.ts', 'src/g2.ts']) assert.ok(own.includes(p), p)
+    assert.ok(!own.includes('수정'), '경로 모양이 아닌 설명 낱말은 더하지 않는다')
+  })
+  it('(sol 6.2 7차) 「- Pending: `(none)`」만 있으면 자기 목록은 원래 규칙처럼 비어 있다 — 설명 낱말로 ownOnly 제한이 켜져 구현 파일이 빠지지 않게', () => {
+    assert.deepEqual(parseFileListLoose(['## File List', '- Pending: `(none)`', ''].join('\n')), [])
   })
 })
 
