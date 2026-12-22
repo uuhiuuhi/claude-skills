@@ -137,10 +137,15 @@ describe('[수렴 · sol 6.2 재확인] File List 소유 판정', () => {
     const md = ['## File List', '- `src/a.ts`, `src/b.ts` (둘 다 수정)', '- src/c.ts', ''].join('\n')
     assert.deepEqual(parseFileListLoose(md), ['src/a.ts', 'src/b.ts', 'src/c.ts'])
   })
-  it('(12-23) 설명 괄호·대시 뒤 백틱 경로는 소유가 아니다 — 남의 파일 지적이 자기 지적으로 바뀌지 않게', () => {
-    const md = ['## File List', '- `src/ui.ts` (참고: `src/guard.ts`)', '- `app/(auth)/page.tsx` — 참고 `src/x.ts`', '- `src/u2.ts`: 참고 `src/g2.ts`',
-      '- `src/m.ts` 및 `src/n.ts`', '- 수정: `src/k.ts`', ''].join('\n')
-    assert.deepEqual(parseFileListLoose(md), ['src/ui.ts', 'app/(auth)/page.tsx', 'src/u2.ts', 'src/m.ts', 'src/n.ts', 'src/k.ts'])
+  // (12-23 sol 6.2 재확인) 틀리는 쪽이 덜 위험하게 — 자기 스토리는 넉넉히(덜 읽으면 자기 파일이 리뷰 범위에서 빠진다) · 남의 소유는 보수적으로(더 읽으면 지적이 이관·제외로 닫힌다)
+  const md = ['## File List', '- `src/ui.ts` (참고: `src/guard.ts`)', '- `app/(auth)/page.tsx` — 참고 `src/x.ts`', '- `src/u2.ts`: 참고 `src/g2.ts`',
+    '- `src/m.ts` 및 `src/n.ts`', '- 수정: `src/k.ts` 및 `src/notify.ts`', '- src/c.ts (참고: `src/g3.ts`)', '- [x] app/(auth)/login.tsx', ''].join('\n')
+  it('자기 스토리: 한 줄의 경로를 전부 읽는다(접두어 「수정:」 뒤 두 번째 경로·맨 앞 백틱 없는 경로 포함)', () => {
+    const own = parseFileListLoose(md)
+    for (const p of ['src/ui.ts', 'src/guard.ts', 'src/k.ts', 'src/notify.ts', 'src/c.ts', 'app/(auth)/page.tsx', 'app/(auth)/login.tsx']) assert.ok(own.includes(p), p)
+  })
+  it('남의 스토리 소유(forOwner): 줄 머리 경로만 — 괄호·대시·콜론 뒤 「참고」 경로·접두어 줄은 소유가 아니다', () => {
+    assert.deepEqual(parseFileListLoose(md, { forOwner: true }), ['src/ui.ts', 'app/(auth)/page.tsx', 'src/u2.ts', 'src/m.ts', 'src/n.ts', 'src/c.ts', 'app/(auth)/login.tsx'])
   })
 })
 

@@ -1028,7 +1028,9 @@ function collectReviewDiff(story, storyFile, scoped) {
         // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
         // 다른 스토리 변경이 대부분이라 본문을 싣지 않고 표식만 — 필수 열람 대상도 아니다(isSharedDocPath · 직접 열어 확인).
         // 범위 안 본문이 비면(공용 문서만 남음 등) 종전 경로로 — 리뷰 대상 없음 STOP 을 새로 만들지 않는다.
-        const scopedDiff = strict ? trackedDiffForPaths(nm.filter((f) => !isSharedDocPath(f, own)), range) : "";
+        let scopedDiff = strict ? trackedDiffForPaths(nm.filter((f) => !isSharedDocPath(f, own)), range) : "";
+        if (diffGitFailed !== failedBefore) { scopedDiff = ""; } // (12-23) 경로별 본문이 실패하면 버리고 아래 전체 본문으로 — 성공한 전체 본문이면 불완전 아님
+        const failedScoped = diffGitFailed;
         let d;
         if (scopedDiff.trim()) {
           const shared = nm.filter((f) => isSharedDocPath(f, own));
@@ -1041,7 +1043,7 @@ function collectReviewDiff(story, storyFile, scoped) {
         } else {
           d = !scoped || nm.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
         }
-        if (diffGitFailed !== failedBefore) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
+        if (diffGitFailed !== failedScoped) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
         let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
         if (toWorktree) {
           if (!r.diff.trim()) {
@@ -1489,8 +1491,8 @@ function runClaude(stage, story, variant = null) {
           // 같은 블록의 소유 미상·자기 경로 표식 풀기도 저장되지 않아 high 가 세지지 않았다. 모르면 열어 둔다.
           const reopenAll = routeForeignFindings(mdTail, { date: today(), ownerOf: () => '', isOwn: () => false });
           try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; }
-          catch (e2) { reviewIncomplete.add(story); note(`⚠ [${story}][CLAUDE][REVIEW] 스토리 파일 쓰기도 실패(${e2?.code ?? e2?.message}) — 이관 표식이 남은 채라 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); } // (12-23) 모르면 리뷰 대기
-          note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`);
+          catch (e2) { reviewIncomplete.add(story); note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) + 스토리 파일 쓰기도 실패(${e2?.code ?? e2?.message}) — 표식이 남은 채라 이 리뷰로는 done 판정하지 않는다(리뷰 대기 · 사람 확인: 디스크·파일 잠금)`); } // (12-23) 모르면 리뷰 대기
+          if (!reviewIncomplete.has(story)) note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`);
         }
       }
     }
@@ -2189,7 +2191,12 @@ for (const story of stories) {
     catch (e) { if (e instanceof RecoveryReviewDeferred) continue; throw e; } // 회수 리뷰를 미룸 — 아래 완주 판정이 리뷰 대기(exit 8)로 보낸다
     // (2026-12-23 sol 6.2 재확인) 전체 범위를 못 본 부분 리뷰는 **완료로 적지 않는다** — state 의 review 완료·리뷰 결과·매니페스트 T6 근거를 모두 비워
     // 중간에 끊겨 다시 돌아도 review 를 건너뛰지 않고, 매니페스트에도 리뷰 통과가 남지 않게 한다(아래 완주 판정이 리뷰 대기 exit 8 로 보낸다).
-    if (stage === 'review' && !dryRun && reviewIncomplete.has(story)) { delete reviewResults[story]; invalidate(story, 'review'); holdStory(story); continue; }
+    if (stage === 'review' && !dryRun && reviewIncomplete.has(story)) {
+      delete reviewResults[story]; invalidate(story, 'review'); holdStory(story);
+      // QA 재검증은 그대로 — 리뷰 도중 코드가 바뀌었으면 RED 가 리뷰 대기(exit 8)로 묻히지 않게 종전과 같은 자리에서 다시 돈다
+      if (state.quality?.[story]?.fingerprint !== codeFingerprint()) { note(`[${story}] review 이후 코드 또는 QA 근거 변경 — QA 재검증`); runQualityLoop(story); markDone(story, 'qa'); }
+      continue;
+    }
     if (!dryRun) holdStory(story);
     markDone(story, stage);
     if (stage === 'review' && !dryRun && state.quality?.[story]?.fingerprint !== codeFingerprint()) {
@@ -2215,7 +2222,7 @@ for (const story of stories) {
   if (!dryRun && reviewIncomplete.has(story)) {
     holdIncompleteReview(story);
     invalidate(story, 'review'); // (12-23 sol 6.2 재확인) 부분 리뷰 완료 기록을 남기면 같은 코드로 다시 돌 때 review 를 건너뛰고 done 에 닿는다
-    note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이번 리뷰는 전체 범위 기준점을 복원하지 못해 일부 변경만 봤다 · done/commit/push 없음 · 사람 확인: 스토리 baseline_commit`);
+    note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이번 리뷰는 완료 근거로 확정하지 못했다(전체 범위 기준점·git 실패 또는 기록 쓰기 실패 — 위 ⚠ 로그가 원인) · done/commit/push 없음 · 사람 확인: 위 ⚠ 원인`);
     reviewPendingStories.push(story);
     continue;
   }
@@ -2253,7 +2260,7 @@ if (reviewPendingStories.length || recoveryPendingStories.length) {
   note(`⏳ 리뷰 대기 ${reviewPendingStories.length}건 · 회수 대기 ${recoveryPendingStories.length}건(${pending.join(", ")}) — exit ${REVIEW_PENDING_EXIT} · done/commit/push 없음 · 러너는 고장으로 세지 않는다`);
   // (2026-12-23 sol 6.2 재확인 low) 리뷰 대기 원인을 구분해 남긴다 — 기준점 복원 실패(사람 확인)·리뷰어 미룸(다음 편성)·종전 T6
   const pendingWhy = [
-    ...(reviewIncomplete.size ? [`review-incomplete(${[...reviewIncomplete].join('+')}) — full-range baseline not restorable; human check baseline_commit`] : []),
+    ...(reviewIncomplete.size ? [`review-incomplete(${[...reviewIncomplete].join('+')}) — review not confirmed as complete (full-range baseline/git failure or ledger+story write failure); human check the ⚠ lines in the log`] : []),
     ...(reviewDeferred.size ? [`review-deferred(${[...reviewDeferred].join('+')}) — no cross reviewer now; next plan opens closeout review`] : []),
   ];
   writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? (reviewDeferred.size ? 'review-deferred' : reviewIncomplete.size ? 'review-incomplete' : 'review-pending') : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: pendingWhy.length ? pendingWhy.join(' · ') : reviewPendingStories.length ? 'T6 only — no review stage in this batch' : 'closeout review left findings — next plan opens recovery' });

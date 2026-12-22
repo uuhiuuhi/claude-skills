@@ -20,7 +20,7 @@ const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\
  * `## File List` · `### File List` · `#### File List (설명)` 를 받는다. 항목 = `- `/`* ` 줄(체크박스 허용) — 백틱이 있으면 첫 백틱 안,
  * 없으면 첫 낱말(끝의 설명 괄호·구두점 제거). `\` → `/`. 절은 다음 헤딩에서 끝난다 · 펜스 안 줄은 무시.
  */
-export function parseFileListLoose(md) {
+export function parseFileListLoose(md, { forOwner = false } = {}) {
   const lines = String(md ?? '').split(/\r?\n/)
   let inList = false, inFence = false, found = false
   const out = []
@@ -35,11 +35,19 @@ export function parseFileListLoose(md) {
     if (!inList) continue
     const b = /^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/.exec(line)
     if (!b) continue
-    // (2026-12-23 sol 6.2 재확인 H4) 한 줄에 백틱 경로가 여럿이면 전부 — 종전엔 첫 경로만 읽어 둘째 파일이 리뷰 범위·소유 판정에서 빠졌다(원장은 전부 읽는다)
-    // (12-23 sol 6.2 재확인) 설명 속 경로(괄호·대시·콜론 뒤 「참고 \`src/guard.ts\`」)는 소유가 아니다 — **줄 머리에 쉼표·「및」 등으로만 이어진 백틱 경로**만 읽는다
-    // (모르면 소유로 치지 않는다: 남의 경로를 자기 것으로 읽으면 그 파일 지적이 이관·범위 제외로 닫힐 수 있다)
-    const head = /^\s*(?:`[^`]+`\s*(?:(?:[,，、;&+]|and|및|와|과)\s*)?)+/.exec(b[1])
-    const codes = head ? [...head[0].matchAll(/`([^`]+)`/g)].map((c) => c[1]) : [/`([^`]+)`/.exec(b[1])?.[1]].filter(Boolean) // 줄 머리가 경로가 아니면 종전대로 첫 백틱만
+    // (2026-12-23 sol 6.2 재확인) 틀리는 쪽이 덜 위험하게 두 갈래로 읽는다 — 「모르면 리뷰 범위에 남긴다」:
+    //  · 자기 스토리(기본): 한 줄의 백틱 경로를 **전부** 읽는다(`- 수정: \`a\` 및 \`b\`` 의 b 도) — 더 읽으면 리뷰가 조금 넓어질 뿐, 덜 읽으면 자기 파일이 범위·소유에서 빠진다.
+    //  · 남의 스토리 소유(forOwner): 줄 머리에 쉼표·「및」 등으로만 이어진 백틱 경로, 백틱이 없으면 줄 머리 낱말(경로 모양일 때)만 — 괄호·대시·콜론 뒤
+    //    「참고 \`src/guard.ts\`」는 소유가 아니다(남의 소유로 잘못 읽으면 이 스토리의 그 파일 지적이 이관·범위 제외로 닫힌다). 머리가 경로가 아니면 소유 없음.
+    const bare = /^\s*[^\s`]+/.exec(b[1])?.[0] ?? '' // 괄호 든 경로(app/(auth)/page.tsx)도 한 낱말
+    let codes
+    const bareIsPath = /[/\\.]/.test(bare) && !/:$/.test(bare.trim())
+    if (!forOwner) codes = [...(bareIsPath ? [bare] : []), ...[...b[1].matchAll(/`([^`]+)`/g)].map((c) => c[1])]
+    else {
+      const head = /^\s*(?:`[^`]+`\s*(?:(?:[,，、;&+]|and|및|와|과)\s*)?)+/.exec(b[1])
+      codes = head ? [...head[0].matchAll(/`([^`]+)`/g)].map((c) => c[1]) : (bareIsPath ? [bare] : [])
+      if (!codes.length) continue
+    }
     for (let raw of codes.length ? codes : [b[1].split(/[\s(]/)[0]]) {
       raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
       if (raw && !raw.startsWith('~~')) out.push(raw)
@@ -104,7 +112,7 @@ export function activeOwners({ sprintText, story = '', ownKey = '', readStory })
     let r
     try { r = readStory(key) } catch { r = null } // 한 스토리를 못 읽어도 그 스토리만 건너뛴다(소유 불분명 = 남긴다)
     if (!r || r.text == null) continue
-    const entries = parseFileListLoose(r.text) ?? []
+    const entries = parseFileListLoose(r.text, { forOwner: true }) ?? [] // (12-23) 남의 소유는 보수적으로 — 설명 속 경로는 소유 아님
     if (r.file) entries.push(normPath(r.file)) // 그 스토리의 md 자체도 그 스토리 소유다
     if (entries.length) owners.push({ key: r.key ?? key, entries })
   }
