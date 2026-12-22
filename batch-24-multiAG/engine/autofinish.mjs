@@ -945,16 +945,17 @@ async function executeRound({ root, round, snapshot, diagnosis, backlog, opts, d
   // 채택된 계획도 **같은 잣대**로 한 번 더 본다. 걸린 스토리만 빼고(계획 전체를 버리지 않는다 — 밤은 계속 돈다),
   // 뺀 사유는 큐의 `_편성.excluded` 로 남겨 아침 브리핑이 「왜 빠졌나」를 읽게 한다.
   let validation = validatePlan(chosen, dag, constraints)
-  if (!validation.ok) {
+  // 걸린 스토리를 뺀 뒤 남은 계획을 **다시** 검증한다 — 앞에서 빠진 선행의 후속이 다음 판에 새로 걸린다(plan-queue 와 같은 반복 · sol 6.2 2026-12-23).
+  // 매 판 1건 이상 빠져야 다시 돈다(오류에 키가 없으면 멈춘다). 선택 기능(stageADoneSatisfiesDeps)이 꺼지면 종전처럼 1판만.
+  for (let pass = 0, removed = new Set(); !validation.ok && pass < (cfg.stageADoneSatisfiesDeps === true ? Infinity : 1); pass++) {
     const bad = new Map()
-    for (const e of validation.errors) if (e.key && !bad.has(e.key)) bad.set(e.key, e.msg)
-    if (bad.size) {
-      chosen.batches = arr(chosen.batches)
-        .map((b) => ({ ...b, stories: arr(b.stories).filter((k) => !bad.has(k)) }))
-        .filter((b) => b.stories.length > 0)
-      for (const [key, msg] of bad) excluded.push({ key, why: `계획 검증 실패 — ${msg}` })
-      validation = validatePlan(chosen, dag, constraints)
-    }
+    for (const e of validation.errors) if (e.key && !removed.has(e.key) && !bad.has(e.key)) bad.set(e.key, e.msg)
+    if (!bad.size) break
+    chosen.batches = arr(chosen.batches)
+      .map((b) => ({ ...b, stories: arr(b.stories).filter((k) => !bad.has(k)) }))
+      .filter((b) => b.stories.length > 0)
+    for (const [key, msg] of bad) { excluded.push({ key, why: `계획 검증 실패 — ${msg}` }); removed.add(key) }
+    validation = validatePlan(chosen, dag, constraints)
   }
   writeJson(`round-${round}-plan.json`, { source: res.source, plan: chosen, deterministic, validation, dag: { order: dag.order, edges: dag.edges }, assigned, excluded })
   log(`[ORCHESTRATOR] source=${res.source} · 배치 ${arr(chosen.batches).length}`)

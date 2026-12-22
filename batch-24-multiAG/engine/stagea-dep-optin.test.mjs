@@ -96,6 +96,8 @@ describe('[단계A완료] 표식 읽기', () => {
     const rows = parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a: deferred\n', { stageADone: true })
     assert.equal(rows[0].stageADone, undefined)
     assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a : deferred\n', { stageADone: true })[0].stageADone, undefined) // 쌍점 앞 공백도 같은 키
+    const rows2 = parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n  2-5-a : ready-for-dev\n', { stageADone: true })
+    assert.deepEqual(rows2.map((r) => [r.key, r.status, r.stageADone]), [['2-5-a', 'ready-for-dev', undefined]]) // 마지막 유효 행이 앞 표식을 덮는다
   })
   it('상태값 전체와 주석 경계를 본다 — in-progress-paused · in-progress# 은 무효', () => {
     const on = { stageADone: true }

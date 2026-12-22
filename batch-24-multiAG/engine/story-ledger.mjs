@@ -206,7 +206,8 @@ export function parseSprint(text, { stageADone: readStageA = false } = {}) {
     // 단계 A 완료 표식 — 선택 기능을 켠 호출만 읽는다(꺼지면 행 모양 그대로) · 상태값 바로 뒤 공백 + # 인 진짜 주석만(in-progress-paused·in-progress# 은 무효)
     const cm = readStageA ? /^ {2}[^:\s]+: *(?:backlog|ready-for-dev|in-progress|review|done)[ \t]+(#.*)$/.exec(line.replace(/\r$/, '')) : null // CRLF 상태표도 같은 결과
     const stageADone = cm ? parseStageADone(cm[1]) : null
-    rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
+    const key = readStageA ? m[1].trimEnd() : m[1] // 켠 호출만 「키 : 상태」(쌍점 앞 공백)를 같은 키로 — 마지막 행이 앞 표식을 덮는다
+    rows.set(key, { key, status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
       ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}), ...(stageADone ? { stageADone } : {}) })
   }
   return [...rows.values()]
