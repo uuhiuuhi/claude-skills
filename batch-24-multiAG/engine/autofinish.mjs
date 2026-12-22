@@ -31,6 +31,7 @@ import { blockedMap, buildQuestion, inboxWritePlan, needsHuman, pendingKeys, que
 import { projectReadiness, taskReadiness } from './readiness.mjs'
 import { buildReport, renderReportJson, renderReportMd } from './report.mjs'
 import { buildDag, isValidModelSpec, parseDependsOn, validatePlan } from './plan-dag.mjs'
+import { depSatisfaction } from './story-ledger.mjs'
 import { DEFAULT_PLAN_TIMEOUT_MS, makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
 import { spawnWithDeadline } from './spawn-deadline.mjs'
 import { assignWorkers } from './assign.mjs'
@@ -910,6 +911,8 @@ async function executeRound({ root, round, snapshot, diagnosis, backlog, opts, d
   const constraints = {
     knownKeys: arr(snapshot.sprint).map((r) => r.key),
     doneKeys: arr(snapshot.sprint).filter((r) => r.status === 'done').map((r) => r.key),
+    // 선택 기능(stageADoneSatisfiesDeps · 기본 꺼짐) — 편성기와 같은 공용 판정(꺼지면 칸 자체가 없다 = 종전 그대로)
+    ...(cfg.stageADoneSatisfiesDeps === true ? { stageADoneKeys: depSatisfaction(arr(snapshot.sprint), { stageADone: true }).stageA.map((s) => s.key) } : {}),
     epicOrder,
     blocked,
     batchMax,

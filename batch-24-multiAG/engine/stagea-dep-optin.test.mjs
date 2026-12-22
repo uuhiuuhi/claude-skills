@@ -46,6 +46,21 @@ const run = (sprint, config = ON, stories = {}) => {
     ex: (k) => info.excluded.find((e) => e.key === k),
   }
 }
+const runWithEpics = (sprint, config, stories, epics) => {
+  const root = mkdtempSync(join(tmpdir(), 'stagea-'))
+  const art = join(root, '_bmad-output', 'implementation-artifacts')
+  const planDir = join(root, '_bmad-output', 'planning-artifacts')
+  const devDir = join(root, 'tools', 'dev-status')
+  for (const d of [art, planDir, devDir]) mkdirSync(d, { recursive: true })
+  writeFileSync(join(art, 'sprint-status.yaml'), 'development_status:\n' + Object.entries(sprint).map(([k, v]) => `  ${k}: ${v}`).join('\n') + '\n', 'utf8')
+  for (const [k, md] of Object.entries(stories)) writeFileSync(join(art, k + '.md'), md, 'utf8')
+  writeFileSync(join(planDir, 'epics.md'), epics, 'utf8')
+  writeFileSync(join(art, 'DECISIONS-INBOX.md'), '# 결정 인박스\n', 'utf8')
+  writeFileSync(join(devDir, 'mockup-verdicts.json'), JSON.stringify({ items: {} }), 'utf8')
+  const q = plan({ root, stateDir: mkdtempSync(join(tmpdir(), 'stagea-state-')), today: '2026-12-23', config }).queue
+  const info = q._편성
+  return { q, info, pick: (k) => info.picked.find((p) => p.key === k), ex: (k) => info.excluded.find((e) => e.key === k) }
+}
 const STORIES = { '2-5-a': PRED_MD, '2-6-b': SUCC_MD }
 const sprintWith = (predStatusAndMark) => ({
   '2-5-a': predStatusAndMark,
@@ -55,15 +70,27 @@ const sprintWith = (predStatusAndMark) => ({
 
 describe('[단계A완료] 표식 읽기', () => {
   it('날짜가 든 표식만 읽고, 취소선·날짜 없음·⏸단계B 는 무효', () => {
+    assert.equal(parseStageADone('# ⏸단계A완료~~취소~~(2026-12-23)'), null) // 취소선을 지워 붙인 가짜 표식
+    assert.equal(parseStageADone('# ⏸단계B(예시 ⏸단계A완료(2026-12-23))'), null) // 다른 표식 괄호 안 인용
+    assert.equal(parseStageADone('# ⏸단계A완료(2026-02-30)'), null) // 달력에 없는 날짜
+    assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-23)'), null) // 닫히지 않은 취소선
+    assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-20)~~ · ⏸단계A완료(2026-12-23)'), '2026-12-23') // 취소된 옛 표식 옆에 새 표식
     assert.equal(parseStageADone('# ⏸단계B(사람 시험) · ⏸단계A완료(2026-12-23)'), '2026-12-23')
     assert.equal(parseStageADone('# ⏸ 단계A완료( 2026-12-23 )'), '2026-12-23')
     assert.equal(parseStageADone('# ~~⏸단계A완료(2026-12-23)~~'), null)
     assert.equal(parseStageADone('# ⏸단계A완료(지휘 창 확인)'), null)
     assert.equal(parseStageADone('# ⏸단계B(사람 시험)'), null)
   })
-  it('표식이 없는 줄은 종전 모양 그대로(stageADone 필드 없음)', () => {
-    assert.deepEqual(parseSprint('  2-5-a: in-progress # ⏸단계B(사람 시험)\n')[0].stageADone, undefined)
-    assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n')[0].stageADone, '2026-12-23')
+  it('켠 호출만 읽고, 표식이 없거나 꺼지면 종전 모양 그대로(stageADone 필드 없음)', () => {
+    const on = { stageADone: true }
+    assert.deepEqual(parseSprint('  2-5-a: in-progress # ⏸단계B(사람 시험)\n', on)[0].stageADone, undefined)
+    assert.equal(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n', on)[0].stageADone, '2026-12-23')
+    assert.deepEqual(parseSprint('  2-5-a: in-progress # ⏸단계A완료(2026-12-23)\n'), [{ key: '2-5-a', status: 'in-progress', epic: 2 }]) // 꺼짐 = 진단 스냅숏도 종전 모양
+  })
+  it('상태값 전체와 주석 경계를 본다 — in-progress-paused · in-progress# 은 무효', () => {
+    const on = { stageADone: true }
+    assert.equal(parseSprint('  2-5-a: in-progress-paused # ⏸단계A완료(2026-12-23)\n', on)[0].stageADone, undefined)
+    assert.equal(parseSprint('  2-5-a: in-progress# ⏸단계A완료(2026-12-23)\n', on)[0].stageADone, undefined)
   })
   it('공용 판정 — 꺼짐이면 stageA 가 비고, 켜짐이면 in-progress·review 만', () => {
     const rows = parseSprint([
@@ -72,9 +99,9 @@ describe('[단계A완료] 표식 읽기', () => {
       '  1-3-c: ready-for-dev # ⏸단계A완료(2026-12-23)',
       '  1-4-d: backlog # ⏸단계A완료(2026-12-23)',
       '  1-5-e: done',
-    ].join('\n'))
+    ].join('\n'), { stageADone: true })
     assert.deepEqual(depSatisfaction(rows, { auto: true }).stageA, [])
-    assert.deepEqual(depSatisfaction(rows, { auto: true, stageADone: true }).stageA.map((s) => s.key), ['1-1-a']) // review 는 full 모드에서 이미 base
+    assert.deepEqual(depSatisfaction(rows, { auto: true, stageADone: true }).stageA.map((s) => s.key), ['1-1-a', '1-2-b']) // full 의 review 는 base 와 겹쳐도 표식 근거로 남는다
     assert.deepEqual(depSatisfaction(rows, { auto: false, stageADone: true }).stageA.map((s) => s.key), ['1-1-a', '1-2-b'])
     assert.deepEqual(depSatisfaction(rows, { auto: false, stageADone: true }).base, ['1-5-e'])
   })
@@ -87,7 +114,8 @@ describe('[단계A완료] 편성기 — (가)~(마)', () => {
     assert.ok(r.pick('2-7-c'), JSON.stringify(r.info.excluded)) // 상태표 ⏸선행 표식 → 후보 선정 경로
     assert.equal(r.pick('2-5-a'), undefined)
     assert.match(r.ex('2-5-a').why, /사람 질문 대기: BLOCKED-ON-HUMAN/)
-    assert.ok(r.info.notes.includes('선행 2-5 는 단계A 완료 표식(2026-12-23) — 선택 기능으로 충족 처리(stageADoneSatisfiesDeps)'), JSON.stringify(r.info.notes))
+    assert.ok(r.info.notes.includes('선행 2-5 는 단계A 완료 표식(2026-12-23) — 선택 기능으로 충족 처리(stageADoneSatisfiesDeps · 뒤 스토리 2-6·2-7)'), JSON.stringify(r.info.notes))
+    assert.deepEqual(r.info.stageADone, [{ key: '2-5-a', date: '2026-12-23', usedBy: ['2-6-b', '2-7-c'] }])
     assert.ok(r.q.validation.warnings.some((w) => w.code === 'dep-stage-a' && w.key === '2-6-b'), JSON.stringify(r.q.validation))
     assert.ok(!r.q.validation.errors.some((e) => e.code === 'unresolved-dep'), JSON.stringify(r.q.validation.errors))
   })
@@ -126,6 +154,7 @@ describe('[단계A완료] 편성기 — (가)~(마)', () => {
     assert.deepEqual(marked.info.notes, plain.info.notes)
     assert.deepEqual(marked.q.validation, plain.q.validation)
     assert.deepEqual(marked.q.batches, plain.q.batches)
+    assert.equal('stageADone' in marked.info, false)
     // 설정 값이 true 가 아니면(문자열 'true' 등) 꺼짐과 같다
     const typo = run(sprintWith('in-progress  # ⏸단계B(사람 시험) · ⏸단계A완료(2026-12-23)'), { ...BASE, stageADoneSatisfiesDeps: 'true' }, STORIES)
     assert.deepEqual(typo.info.excluded, plain.info.excluded)
@@ -148,5 +177,42 @@ describe('[단계A완료] 검증기 — 같은 잣대', () => {
   it('넘기지 않으면 종전대로 unresolved-dep', () => {
     const v = validatePlan(planOf, dagOf(), {})
     assert.deepEqual(v.errors.map((e) => e.code), ['unresolved-dep'])
+  })
+})
+
+describe('[단계A완료] sol 6.2 지적 회귀', () => {
+  it('guarded + 켜짐: BLOCKED-ON-HUMAN 선행(review·표식)은 마감 재검수로 돌지 않고, 뒤 스토리는 풀린다', () => {
+    const guarded = { ...ON, dailyCap: 30, autonomy: undefined }
+    const pred = PRED_MD.replace('Status: in-progress', 'Status: review')
+    const r = run({ '2-5-a': 'review  # ⏸단계B(사람 시험) · ⏸단계A완료(2026-12-23)', '2-7-c': 'backlog  # ⏸선행(2.5)' }, guarded, { '2-5-a': pred })
+    assert.equal(r.pick('2-5-a'), undefined)
+    assert.match(r.ex('2-5-a').why, /사람 질문 대기/)
+    assert.ok(r.pick('2-7-c'), JSON.stringify(r.info.excluded))
+  })
+  it('guarded + 꺼짐: 종전 그대로(BLOCKED 검사를 새로 하지 않는다)', () => {
+    const guarded = { ...BASE, dailyCap: 30, autonomy: undefined }
+    const pred = PRED_MD.replace('Status: in-progress', 'Status: review')
+    const r = run({ '2-5-a': 'review  # ⏸단계A완료(2026-12-23)' }, guarded, { '2-5-a': pred })
+    assert.ok(r.pick('2-5-a'), JSON.stringify(r.info.excluded))
+  })
+  it('검증 재시도에서 표식 선행이 빠져도 세 표기 경로가 같은 결과(md 선행 · ⏸선행 · 같은 파일 대기)', () => {
+    const pred = '# Story 2.5\n\nStatus: review\n\n- **선행**: 9.9\n\n## Tasks\n\n- [x] 단계 A\n\n### File List\n\n- `src/a.ts`\n\n## Dev Notes\n'
+    const epics = '### Story 2.8: 같은 파일\n\n기다림 = 2.5 done(⏸ 같은 파일)\n'
+    const root = { '2-5-a': 'review  # ⏸단계A완료(2026-12-23)', '2-6-b': 'ready-for-dev', '2-7-c': 'backlog  # ⏸선행(2.5)', '2-8-d': 'backlog', '9-9-z': 'backlog  # ⏸사람(대표 결정)' }
+    const r = runWithEpics(root, ON, { '2-5-a': pred, '2-6-b': SUCC_MD }, epics)
+    assert.equal(r.pick('2-5-a'), undefined) // 자기 선행 9-9 미충족으로 검증에서 빠진다
+    for (const k of ['2-6-b', '2-7-c', '2-8-d']) assert.ok(r.pick(k), k + ' ' + JSON.stringify(r.info.excluded))
+  })
+  it('표식 선행이 같은 계획에 들어와도(회수) dep-order 로 막지 않는다', () => {
+    const pred = '# Story 2.5\n\nStatus: in-progress\n\n## Tasks\n\n- [ ] 단계 A 보강\n\n### File List\n\n- `src/a.ts`\n\n## Dev Notes\n'
+    const r = run({ '2-5-a': 'in-progress  # ⏸단계A완료(2026-12-23)', '2-6-b': 'ready-for-dev' }, ON, { '2-5-a': pred, '2-6-b': SUCC_MD })
+    assert.ok(r.pick('2-5-a'))
+    assert.ok(r.pick('2-6-b'), JSON.stringify(r.q.validation.errors))
+    assert.ok(!r.q.validation.errors.some((e) => e.code === 'dep-order'))
+  })
+  it('뒤 스토리가 없으면 편성 기록에 충족 줄을 남기지 않는다', () => {
+    const r = run({ '2-5-a': 'in-progress  # ⏸단계A완료(2026-12-23)' }, ON, { '2-5-a': PRED_MD })
+    assert.ok(!r.info.notes.some((n) => /단계A 완료 표식/.test(n)), JSON.stringify(r.info.notes))
+    assert.deepEqual(r.info.stageADone, [{ key: '2-5-a', date: '2026-12-23', usedBy: [] }])
   })
 })

@@ -183,7 +183,7 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
   const known = constraints.knownKeys ? new Set(constraints.knownKeys.map(String)) : null
   const done = new Set((constraints.doneKeys ?? []).map(String))
   const stageA = new Set((constraints.stageADoneKeys ?? []).map(String))
-  const stageAWarn = (key, d) => warnings.push({ code: 'dep-stage-a', key, msg: `선행 ${d} 는 단계A 완료 표식 — 선택 기능으로 충족 처리` })
+  const stageAWarn = (key, d) => warnings.push({ code: 'dep-stage-a', key, dep: d, msg: `선행 ${d} 는 단계A 완료 표식 — 선택 기능으로 충족 처리` })
   const blocked = constraints.blocked ?? {}
   const streakSpent = new Set((constraints.streakSpent ?? []).map(String))
   const batchMax = Number(constraints.batchMax) || 6
@@ -248,10 +248,9 @@ export function validatePlan(plan, dag = { nodes: [], edges: [], cycles: [], byK
       if (target === key) continue // 자기 키 선행 표기는 무시(buildDag 의 from === to 와 같게 · 2026-12-21 BarosBid 자기 선행 4건)
       if (target) {
         const tb = seen.get(target)
-        if (tb === undefined) {
-          if (stageA.has(target) && !done.has(target)) stageAWarn(key, d)
-          else if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`))
-        }
+        // 단계 A 완료 표식 선행은 같은 계획에 들어와도(회수 등) 이미 충족 — 배치 순서보다 먼저 본다(파일 겹침은 ④ 충돌 검사가 막는다)
+        if (!done.has(target) && stageA.has(target)) { stageAWarn(key, d); continue }
+        if (tb === undefined) { if (!done.has(target)) errors.push(E('unresolved-dep', key, `선행 ${d} 이 done 이 아닌데 편성됐다`)) }
         else if (tb >= bi) errors.push(E('dep-order', key, `선행 ${d} 이 같은/뒤 배치(${tb + 1})에 있다 — 선행 완료 후 실행해야 한다`))
         else warnings.push({ code: 'dep-same-plan', key, msg: `선행 ${d} 을 같은 계획에서 먼저 돌린다(배치 ${tb + 1})` })
         continue
