@@ -53,7 +53,7 @@ import { makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
 import { readRetroState, retroInWorktree, retroSkillReady, runEpicRetro, runRetroWorker, writeRetroState } from './epic-retro.mjs'
 import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
-import { buildDag, parseDependsOn } from './plan-dag.mjs'
+import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
 import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
 const ENGINE = fileURLToPath(resolveAsf('auto-story-pipeline.mjs'))
@@ -893,7 +893,13 @@ async function applyOrchestrator(q, outPath) {
   // 후보 밖 선행은 규칙 편성기가 이미 「해소됨」으로 판정한 것이다(그래서 편성됐다).
   // 여기서 다시 미해소로 세면 어떤 계획도 통과하지 못한다 — done 으로 넘겨 **후보 안 순서**만 검증한다.
   const externalDeps = [...new Set(stories.flatMap((s) => s.deps).filter((d) => !inSet.has(d) && ![...inSet].some((k) => k.startsWith(`${d}-`) || k === d)))]
-  const dag = buildDag({ stories, epicOrder: Array.isArray(CFG.epicOrder) ? CFG.epicOrder : [] })
+  // 단계 A 완료 표식으로 푼 선행(선택 기능 · 규칙 편성기가 _편성.stageADone 에 남긴다)은 done 이 아니라 그 근거 그대로 넘긴다(경고 dep-stage-a)
+  //   stageAKeys = 표식이 붙은 선행 전부(같은 계획 안 순서 면제·DAG 간선 제외) · 그중 규칙 편성기가 실제로 표식으로 푼 것(usedBy)만 done 에서 뺀다
+  //   (done·full review 로 이미 충족된 선행은 종전대로 done — 경고 없음)
+  const stageAAll = (Array.isArray(q._편성?.stageADone) ? q._편성.stageADone : []).filter((s) => s && s.key)
+  const stageAKeys = stageAAll.map((s) => String(s.key))
+  const stageAUsedKeys = stageAAll.filter((s) => Array.isArray(s.usedBy) && s.usedBy.length).map((s) => String(s.key))
+  const dag = buildDag({ stories, epicOrder: Array.isArray(CFG.epicOrder) ? CFG.epicOrder : [], satisfiedDeps: stageAKeys })
 
   const noteOf = (key) => {
     const p = (q._편성?.picked ?? []).find((x) => x.key === key)
@@ -908,7 +914,7 @@ async function applyOrchestrator(q, outPath) {
       parallel: Number(q.defaults?.parallel) || null,
     },
     dag,
-    constraints: { knownKeys: keys, doneKeys: externalDeps, batchMax: PCFG.workers.batchSize },
+    constraints: { knownKeys: keys, doneKeys: externalDeps.filter((d) => !stageAUsedKeys.some((k) => k === d || shortKey(k) === d)), ...(stageAKeys.length ? { stageADoneKeys: stageAKeys } : {}), batchMax: PCFG.workers.batchSize },
     deterministic: q,
   }
 
