@@ -976,7 +976,10 @@ function collectReviewDiff(story, storyFile, scoped) {
   // (2026-12-17 BarosBid 2-5 R9 실사고) 구현이 STOP 보존 커밋으로 먼저 커밋되고 워킹트리엔 문서(_bmad-output/**)만 남으면
   // 종전엔 「워킹트리 vs HEAD」 문서 3개만 리뷰로 가 구현 5파일이 빠졌다(7·8차 같은 지적 반복) — 이때도 baseline 부터 워킹트리까지 본다.
   const docsOnly = files.length > 0 && files.every((f) => isSharedDocPath(f));
-  if ((!diff.trim() || docsOnly) && storyFile) {
+  // (2026-12-23 O3 최소 판) 회수 배치(dev+review)의 리뷰도 같은 경로 — 워킹트리만 보면 앞선 STOP 보존 커밋으로 착지한 회수 변경이
+  // 리뷰 없이 done 으로 갈 수 있다. 종전 흐름(회수 커밋 뒤 마감 재검수 baseline..HEAD · 자기 File List 한정)과 같은 범위가 된다.
+  const widen = docsOnly || (batchKind === "recovery" && files.length > 0);
+  if ((!diff.trim() || widen) && storyFile) {
     // 이미 커밋된 라운드(재검수 등) — 스토리 frontmatter 의 baseline_commit 부터 HEAD 까지. 폴백 경로도 같은 규율이다
     // (종전에는 여기서 마스킹 **이후**에 원문 diff 로 덮어써 `sk-…`·URL 자격증명이 그대로 나갔다).
     // baseline_commit 이 없으면 그 스토리 파일을 처음 추가한 커밋의 부모를 쓴다 — 스토리 작업은 파일 등재 뒤에만 생기므로 그 부모..HEAD 가
@@ -991,7 +994,7 @@ function collectReviewDiff(story, storyFile, scoped) {
       }
     }
     if (base && git(["cat-file", "-e", `${base}^{commit}`]).code === 0) {
-      const range = docsOnly ? base : `${base}..HEAD`; // 문서만 남은 워킹트리 = baseline 부터 워킹트리까지(그 문서 변경도 함께)
+      const range = widen ? base : `${base}..HEAD`; // 문서만 남은 워킹트리 · 회수 배치 = baseline 부터 워킹트리까지(미커밋 변경도 함께)
       const first = { diff, files, excludedByOwner, excludedOutside, owners };
       excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
       const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]).out).filter((f) => !isLedgerPath(f));
@@ -1015,12 +1018,14 @@ function collectReviewDiff(story, storyFile, scoped) {
       }
       files = names.filter((f) => !isSensitivePath(f));
       targetRef = `${base.slice(0, 7)}..HEAD`;
-      if (docsOnly) {
-        if (!diff.trim()) ({ diff, files, excludedByOwner, excludedOutside, owners } = first); // 넓혀도 비면 종전 문서 diff 그대로(새 STOP 금지)
+      if (widen) {
+        if (!diff.trim()) ({ diff, files, excludedByOwner, excludedOutside, owners } = first); // 넓혀도 비면 종전 워킹트리 diff 그대로(새 STOP 금지)
         else {
           diff += untrackedDiff; files.push(...untrackedFiles.filter((f) => !files.includes(f)));
-          targetRef = `${base.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 문서)`;
-          note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
+          targetRef = `${base.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 ${docsOnly ? "문서" : "변경"})`;
+          note(docsOnly
+            ? `[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`
+            : `[${story}] review: 회수 배치 — 앞서 커밋된 회수 변경도 함께 ${targetRef} 를 리뷰한다`);
         }
       }
     }

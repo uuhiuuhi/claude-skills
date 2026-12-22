@@ -1258,3 +1258,62 @@ describe('[engine-e2e][codexDev.review] astra 구현 → opus 리뷰가 라우�
     assert.notEqual(r.manifest('2-1-a')?.completion?.verdict, 'ready')
   })
 })
+
+// (2026-12-23 O3 최소 판) 회수 배치가 dev+review 가 되면서, 리뷰가 「워킹트리 vs HEAD」만 보면 앞선 STOP 보존 커밋으로 착지한 회수 변경이
+// 리뷰 없이 done 으로 갈 수 있다 — 회수 리뷰도 docsOnly 와 같은 「baseline 부터 워킹트리까지」 경로를 탄다(종전 마감 재검수와 같은 범위).
+describe('[engine-e2e][리뷰 최소 판] 회수 배치 리뷰 = baseline 부터 워킹트리까지(보존 커밋 + 미커밋 회수 변경)', { timeout: 300_000 }, () => {
+  const base1 = () => {
+    const fx = makeFixture()
+    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    const md = join(fx.art, '2-1-a.md')
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\n')
+    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1'))
+    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 구현']), 'commit')
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const rA = 2\n')
+    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 회수 A']), 'commit')
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const rA = 2\nexport const rB = 3\n') // 미커밋 회수 B
+    return fx
+  }
+  it('① 회수 배치: 앞선 보존 커밋 A 와 미커밋 회수 B 가 둘 다 리뷰 diff 에 있다', () => {
+    const fx = base1()
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex', '--batch-kind', 'recovery'] })
+    // 리뷰 뒤 qa 재검증은 스텁 픽스처가 미커밋 코드에 시험 증거를 요구해 RED 가 날 수 있다 — 리뷰 diff 범위만 본다
+    assert.ok(r.reviewDiff.trim(), r.out.slice(-2000))
+    assert.match(r.reviewDiff, /^\+export const rA = 2/m, '앞서 보존된 회수 커밋 A 가 리뷰에서 빠졌다')
+    assert.match(r.reviewDiff, /^\+export const rB = 3/m, '미커밋 회수 B 가 빠졌다')
+    assert.match(r.log('run-summary.log'), /회수 배치 — 앞서 커밋된 회수 변경도 함께/)
+  })
+  it('② 회수 배치: 미추적 새 파일도 함께 실린다', () => {
+    const fx = base1()
+    writeFileSync(join(fx.proj, 'src', 'a-new.ts'), 'export const fresh = 9\n')
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex', '--batch-kind', 'recovery'] })
+    assert.match(r.reviewDiff, /^\+export const rA = 2/m, r.out.slice(-2000))
+    assert.match(r.reviewDiff, /^\+export const fresh = 9/m, '미추적 새 파일이 빠졌다')
+  })
+  it('④ File List 밖 파일: 미커밋 추적 파일은 종전 흐름(회수 커밋 뒤 마감 재검수)과 똑같이 빠지고 · 미추적 새 파일은 실린다(종전보다 덜 보지 않음)', () => {
+    const prep = () => {
+      const fx = base1()
+      writeFileSync(join(fx.proj, 'src', 'other.ts'), 'export const o = 0\n')
+      ok(git(fx.proj, ['add', '-A', '--', 'src/other.ts']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '기존 파일']), 'commit')
+      writeFileSync(join(fx.proj, 'src', 'other.ts'), 'export const o = 0\nexport const OUTSIDE_TRACKED = 1\n') // File List 밖 · 추적
+      writeFileSync(join(fx.proj, 'src', 'stray.ts'), 'export const OUTSIDE_NEW = 1\n') // File List 밖 · 미추적
+      return fx
+    }
+    const now = runEngine(prep(), { args: ['--stages', 'review', '--review-model', 'codex', '--batch-kind', 'recovery'] })
+    assert.match(now.reviewDiff, /^\+export const rB = 3/m, now.out.slice(-2000))
+    // 종전 흐름 — 회수 변경이 커밋된 뒤 다음 편성의 마감 재검수(baseline..HEAD · 자기 File List 한정)
+    const fxOld = prep()
+    ok(git(fxOld.proj, ['add', '-A']), 'add'); ok(git(fxOld.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 회수 B']), 'commit')
+    const old = runEngine(fxOld, { args: ['--stages', 'review', '--review-model', 'codex', '--batch-kind', 'closeout'] })
+    assert.match(old.reviewDiff, /^\+export const rB = 3/m, old.out.slice(-2000))
+    assert.equal(/OUTSIDE_TRACKED/.test(now.reviewDiff), /OUTSIDE_TRACKED/.test(old.reviewDiff), '미커밋 추적 File List 밖 파일 — 종전 흐름과 다르게 다뤘다')
+    assert.ok(!/OUTSIDE_TRACKED/.test(now.reviewDiff), 'File List 밖 추적 파일은 종전처럼 빠진다(표식만)')
+    assert.match(now.reviewDiff, /OUTSIDE_NEW/, '미추적 새 파일은 회수 리뷰에 실린다')
+  })
+  it('③ 대조: 신규 배치(기본 batch-kind)는 종전대로 워킹트리 vs HEAD 만', () => {
+    const fx = base1()
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'] })
+    assert.match(r.reviewDiff, /^\+export const rB = 3/m, r.out.slice(-2000))
+    assert.ok(!/^\+export const rA = 2/m.test(r.reviewDiff), '신규 배치 범위가 바뀌었다')
+  })
+})
