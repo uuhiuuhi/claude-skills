@@ -1028,9 +1028,7 @@ function collectReviewDiff(story, storyFile, scoped) {
         // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
         // 다른 스토리 변경이 대부분이라 본문을 싣지 않고 표식만 — 필수 열람 대상도 아니다(isSharedDocPath · 직접 열어 확인).
         // 범위 안 본문이 비면(공용 문서만 남음 등) 종전 경로로 — 리뷰 대상 없음 STOP 을 새로 만들지 않는다.
-        let scopedDiff = strict ? trackedDiffForPaths(nm.filter((f) => !isSharedDocPath(f, own)), range) : "";
-        if (diffGitFailed !== failedBefore) { scopedDiff = ""; } // (12-23) 경로별 본문이 실패하면 버리고 아래 전체 본문으로 — 성공한 전체 본문이면 불완전 아님
-        const failedScoped = diffGitFailed;
+        const scopedDiff = strict ? trackedDiffForPaths(nm.filter((f) => !isSharedDocPath(f, own)), range) : "";
         let d;
         if (scopedDiff.trim()) {
           const shared = nm.filter((f) => isSharedDocPath(f, own));
@@ -1043,7 +1041,8 @@ function collectReviewDiff(story, storyFile, scoped) {
         } else {
           d = !scoped || nm.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
         }
-        if (diffGitFailed !== failedScoped) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
+        // 경로별·전체 본문 중 하나라도 git 이 실패하면 불완전 — 폴백 본문은 크기 한도로 잘릴 수 있어 「폴백 성공 = 다 봤다」를 확실히 말할 수 없다(모르면 리뷰 대기)
+        if (diffGitFailed !== failedBefore) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
         let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
         if (toWorktree) {
           if (!r.diff.trim()) {
@@ -1490,9 +1489,8 @@ function runClaude(stage, story, variant = null) {
           // (2026-12-23 sol 6.2 재확인 H4) 이관 원장 기록이 실패하면 표식 줄을 **전부 열린 지적으로** 되돌린다 — 종전엔 표식이 남아 계수에서 빠졌고,
           // 같은 블록의 소유 미상·자기 경로 표식 풀기도 저장되지 않아 high 가 세지지 않았다. 모르면 열어 둔다.
           const reopenAll = routeForeignFindings(mdTail, { date: today(), ownerOf: () => '', isOwn: () => false });
-          try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; }
+          try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`); }
           catch (e2) { reviewIncomplete.add(story); note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) + 스토리 파일 쓰기도 실패(${e2?.code ?? e2?.message}) — 표식이 남은 채라 이 리뷰로는 done 판정하지 않는다(리뷰 대기 · 사람 확인: 디스크·파일 잠금)`); } // (12-23) 모르면 리뷰 대기
-          if (!reviewIncomplete.has(story)) note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`);
         }
       }
     }

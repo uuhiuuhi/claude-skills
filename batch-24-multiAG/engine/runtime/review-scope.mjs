@@ -35,20 +35,13 @@ export function parseFileListLoose(md, { forOwner = false } = {}) {
     if (!inList) continue
     const b = /^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/.exec(line)
     if (!b) continue
-    // (2026-12-23 sol 6.2 재확인) 틀리는 쪽이 덜 위험하게 두 갈래로 읽는다 — 「모르면 리뷰 범위에 남긴다」:
-    //  · 자기 스토리(기본): 한 줄의 백틱 경로를 **전부** 읽는다(`- 수정: \`a\` 및 \`b\`` 의 b 도) — 더 읽으면 리뷰가 조금 넓어질 뿐, 덜 읽으면 자기 파일이 범위·소유에서 빠진다.
-    //  · 남의 스토리 소유(forOwner): 줄 머리에 쉼표·「및」 등으로만 이어진 백틱 경로, 백틱이 없으면 줄 머리 낱말(경로 모양일 때)만 — 괄호·대시·콜론 뒤
-    //    「참고 \`src/guard.ts\`」는 소유가 아니다(남의 소유로 잘못 읽으면 이 스토리의 그 파일 지적이 이관·범위 제외로 닫힌다). 머리가 경로가 아니면 소유 없음.
-    const bare = /^\s*[^\s`]+/.exec(b[1])?.[0] ?? '' // 괄호 든 경로(app/(auth)/page.tsx)도 한 낱말
-    let codes
-    const bareIsPath = /[/\\.]/.test(bare) && !/:$/.test(bare.trim())
-    if (!forOwner) codes = [...(bareIsPath ? [bare] : []), ...[...b[1].matchAll(/`([^`]+)`/g)].map((c) => c[1])]
-    else {
-      const head = /^\s*(?:`[^`]+`\s*(?:(?:[,，、;&+]|and|및|와|과)\s*)?)+/.exec(b[1])
-      codes = head ? [...head[0].matchAll(/`([^`]+)`/g)].map((c) => c[1]) : (bareIsPath ? [bare] : [])
-      if (!codes.length) continue
-    }
-    for (let raw of codes.length ? codes : [b[1].split(/[\s(]/)[0]]) {
+    // (2026-12-23 sol 6.2 재확인 · O3 「범위가 커지면 안전한 쪽」) 설명 문법(괄호·대시·콜론·굵은 글씨 …)을 하나씩 가르는 판정은 예외가 끝없이 나와 뺐다.
+    // 남의 스토리 소유(forOwner) = **원래 규칙 그대로**(첫 백틱 · 없으면 첫 낱말) — 이 변경 전과 같은 소유 판정.
+    // 자기 스토리(기본) = 원래 규칙 + 한 줄의 나머지 백틱 경로까지 — 더 읽으면 자기 리뷰가 조금 넓어질 뿐, 덜 읽으면 자기 파일이 범위·소유에서 빠진다(모르면 리뷰에 남긴다).
+    const first = /`([^`]+)`/.exec(b[1])
+    const codes = [first ? first[1] : b[1].split(/[\s(]/)[0]]
+    if (!forOwner && first) codes.push(...[...b[1].matchAll(/`([^`]+)`/g)].slice(1).map((c) => c[1]), ...(first.index > 0 ? [b[1].split(/[\s(]/)[0]] : [])) // 자기: 나머지 백틱 + 백틱 앞 첫 낱말
+    for (let raw of codes) {
       raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
       if (raw && !raw.startsWith('~~')) out.push(raw)
     }
