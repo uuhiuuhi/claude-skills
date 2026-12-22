@@ -272,7 +272,10 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (((r.status === 'review' && s.unfinishedTasks === 0) || (recovery && awaitingReview(r.key))) && s.openPatches === 0 && !s.openDecision) { kind = 'closeout'; stages = ['review'] }
     else {
       kind = recovery ? 'recovery' : 'new'
-      stages = kind === 'recovery' ? ['dev'] : ['create', 'dev', 'review']
+      // (2026-12-22 Baroos done 0건 · 「편성은 증폭기」) 회수도 dev 뒤 같은 배치에서 바로 리뷰한다 — 종전 ['dev'] 단독은
+      // exit 8(리뷰 대기) → 다음 편성 마감 재검수 → 지적 → 다시 회수로 한 바퀴에 배치 2개가 들었고, 재검수가 커밋된 baseline..HEAD 전체를 읽었다.
+      // 같은 배치의 리뷰는 아직 커밋 전인 이번 회수 변경분(워킹트리 vs HEAD)을 본다. 리뷰가 지적을 남기면 exit 8(회수 대기 · recoveryPendingOnly)로 종전과 같다.
+      stages = kind === 'recovery' ? ['dev', 'review'] : ['create', 'dev', 'review']
       const why = []
       if (s.openDecision) why.push('AI 결정 ' + s.openDecisions + '건 채택')
       if (s.unfinishedTasks === 0 && s.openPatches > 0) why.push('회수 라운드 개방(열린 Patch ' + s.openPatches + ')')
@@ -291,6 +294,12 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     // 0열에 `REVIEW-CAP-RESET: <날짜> — <사유>` 한 줄을 적는다(그 뒤부터 다시 센다).
     const reviewGate = reviewCap > 0 ? reviewCap * (Number(autoCfg.maxReplansPerStory) + 1) : 0
     const reviewsTotal = Number(s.reviewsTotal ?? s.codexReviewsTotal ?? 0)
+    // (2026-12-22 sol 6.2 M4) 회수에 review 를 붙이면서 총량 상한이 회수 dev 까지 막게 됐다 — 종전처럼 회수는 dev 만 돌리고(리뷰 빼기)
+    // 상한 질문은 그다음 리뷰 편성(마감 재검수)에서 낸다.
+    if (reviewGate > 0 && kind === 'recovery' && stages.includes('review') && reviewsTotal >= reviewGate) {
+      stages = stages.filter((x) => x !== 'review')
+      notes.push('리뷰 총량 상한 ' + reviewsTotal + '/' + reviewGate + ' — 회수는 dev 만(상한 질문은 다음 리뷰 편성에서)')
+    }
     if (reviewGate > 0 && stages.includes('review') && reviewsTotal >= reviewGate) {
       return gateOut(r.key, 'question', '자율 한계 — 리뷰 ' + reviewsTotal + '회(모든 리뷰어 · 총량 상한 ' + reviewGate + ' = 리뷰 ' + reviewCap + '회 × replan ' + (Number(autoCfg.maxReplansPerStory) + 1) + '회) · 원인이 코드 밖일 수 있다 — 사람 판단 후 스토리 파일에 `REVIEW-CAP-RESET: <날짜> — <사유>` 줄로 해제')
     }
@@ -397,7 +406,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     // 체인 게이트: 미머지 체인이 길면 신규 착수만 보류한다(회수·마감 재검수는 계속).
     if (kind === 'new' && chainBlocksNew) return exclude(r.key, CHAIN_WHY()), null
     if (kind === 'closeout') return { ...r, kind, files: s.files, stages: ['review'], force: true }
-    return { ...r, kind, files: s.files, stages: kind === 'recovery' ? ['dev'] : ['create', 'dev', 'review'], force: kind === 'recovery' }
+    return { ...r, kind, files: s.files, stages: kind === 'recovery' ? ['dev', 'review'] : ['create', 'dev', 'review'], force: kind === 'recovery' } // 회수 = dev+review(2026-12-22 · 위 judgeAuto 와 같은 이유)
   }
 
   // 규칙 1: 순서상 첫 「후보 보유」 에픽까지만 편성한다. 전부 막힌 에픽은 다음 에픽에 길을 내준다.
@@ -467,7 +476,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   //   신규 dev=최상위/review=차상위 · 회수 dev=차상위/review=최상위(상위 교차) · 마감 재검수 review=차상위.
   // 한도는 엔진 품질 사다리(자동 강등 · dev 모델 회피)가 흡수한다.
   // Codex 교차 리뷰(2026-09-02 다중 프로바이더): providers.codex.enabled + roles 에 review + kind 가 reviewKinds 에 있으면
-  // review 스펙을 "codex" 로 둔다(구현 Claude → 리뷰 Codex = 다른 벤더의 눈). recovery 는 review 단계가 없어 대상이 아니다.
+  // review 스펙을 "codex" 로 둔다(구현 Claude → 리뷰 Codex = 다른 벤더의 눈). recovery 는 대상이 아니다 — (2026-12-22) 회수에 review 단계가 생겼지만
+  // 그 리뷰어는 models.recovery.review(프로젝트가 적은 것 · 예 Baroos codex:gpt-5.6-sol)를 그대로 쓴다(여기서 'codex' 로 덮으면 적은 모델이 지워진다).
   // 가용성(미설치·미인증·한도)은 엔진이 실행 시점에 판정해 claude 로 폴백한다 — 편성기는 의도만 적는다.
   const codexCfg = cfg.providers?.codex ?? null
   const codexReviewFor = (kind) => Boolean(codexCfg?.enabled) &&
