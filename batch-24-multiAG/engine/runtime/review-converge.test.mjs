@@ -77,6 +77,16 @@ describe('[수렴] Codex 기재 — 엔진은 낮추지 않고, 보호 신호가
     assert.equal(codex(f).counts.patch, 0)
     assert.equal(codex(f, [], { noDeferPaths: ['(^|/)ledger/'] }).counts.patch, 1)
   })
+  it('(12-23) file 칸에만 있는 보호 경로로 승격된 지적은 [5범주] 표식이 붙어 같은 라운드 꼬리 이월(3차~)에서 다시 닫히지 않는다', () => {
+    const r = codex([{ kind: 'optional', severity: 'medium', title: '정렬 순서', detail: '사소', file: 'ledgerctl', line: 0 },
+      { kind: 'patch', severity: 'medium', title: '이름', detail: '사소', file: 'src/a.ts', line: 1 }], [], { noDeferPaths: ['^ledgerctl$'] })
+    assert.equal(r.counts.promoted, 1)
+    assert.match(r.block, /\[ledgerctl\] — 사소 \[5범주\]/)
+    const t = applyReviewTailBlock(r.block.replace(/^### Review Findings — Codex 교차리뷰 \(([^)]*)\)/m, '## Review Findings — 3차 ($1)'), { round: 3, date: '2026-12-23', story: 'x', noDeferPaths: ['^ledgerctl$'] })
+    assert.equal(t.applied, true)
+    assert.equal(t.deferred.length, 1, '보호 신호 없는 medium 은 종전대로 이월')
+    assert.deepEqual(t.kept.map((k) => k.why), ['5범주 표식'])
+  })
 })
 
 describe('[수렴] 지시문 — 2차 이상 규율 · 시험 지적 규칙', () => {
@@ -128,8 +138,9 @@ describe('[수렴 · sol 6.2 재확인] File List 소유 판정', () => {
     assert.deepEqual(parseFileListLoose(md), ['src/a.ts', 'src/b.ts', 'src/c.ts'])
   })
   it('(12-23) 설명 괄호·대시 뒤 백틱 경로는 소유가 아니다 — 남의 파일 지적이 자기 지적으로 바뀌지 않게', () => {
-    const md = ['## File List', '- `src/ui.ts` (참고: `src/guard.ts`)', '- `app/(auth)/page.tsx` — 참고 `src/x.ts`', ''].join('\n')
-    assert.deepEqual(parseFileListLoose(md), ['src/ui.ts', 'app/(auth)/page.tsx'])
+    const md = ['## File List', '- `src/ui.ts` (참고: `src/guard.ts`)', '- `app/(auth)/page.tsx` — 참고 `src/x.ts`', '- `src/u2.ts`: 참고 `src/g2.ts`',
+      '- `src/m.ts` 및 `src/n.ts`', '- 수정: `src/k.ts`', ''].join('\n')
+    assert.deepEqual(parseFileListLoose(md), ['src/ui.ts', 'app/(auth)/page.tsx', 'src/u2.ts', 'src/m.ts', 'src/n.ts', 'src/k.ts'])
   })
 })
 

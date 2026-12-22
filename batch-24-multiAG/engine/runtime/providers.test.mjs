@@ -254,7 +254,8 @@ describe('[codex] 리뷰 결과 렌더 — 원장 형식 계약(story-ledger 파
     for (const l of lines) if (/^- \[x\] \[Review\]\[(Patch|Decision)/.test(l)) assert.match(l, /~~|✅|⏭️|❌/, '닫힌 [x] 는 닫힘 기호 필수(story-ledger-guard)')
   })
   it('preExisting 은 kind 와 무관하게 defer 로 분리(이번 스토리의 findings 가 아니다) · 집계·상태 전이', () => {
-    assert.deepEqual(r.counts, { decision: 1, patch: 1, defer: 1, optional: 1, high: 1, promoted: 0 })
+    // (2026-12-23) AC-2 fail 은 대응 지적 유무와 무관하게 엔진이 열린 high Patch 를 덧붙인다(AC 실패는 고쳐질 때까지 열린 high)
+    assert.deepEqual(r.counts, { decision: 1, patch: 2, defer: 1, optional: 1, high: 2, promoted: 0 })
     assert.equal(r.newStatus, 'in-progress')
     assert.equal(r.deferred.length, 1)
     assert.deepEqual(r.decisions, ['정책 갈림 — 무엇을 택할지'])
@@ -273,14 +274,14 @@ describe('[codex] 리뷰 결과 렌더 — 원장 형식 계약(story-ledger 파
     assert.ok(z.block.split('\n').filter((l) => l.includes('(이월 금지 5범주 — 엔진 승격)')).length === 2)
     assert.ok(/보안|권한|개인정보|손실|결제|청구|발송|배포/.test(NO_DEFER_RE.source))
   })
-  it('story-ledger 파서가 그대로 센다 — 열린 Patch 1 · Decision 1 · Tasks 절 안이면 미완 일감 2', () => {
-    assert.equal(openFindings(r.block, 'Patch'), 1)
+  it('story-ledger 파서가 그대로 센다 — 열린 Patch 2(AC 실패 엔진 기재 포함) · Decision 1 · Tasks 절 안이면 미완 일감 3', () => {
+    assert.equal(openFindings(r.block, 'Patch'), 2)
     assert.equal(openFindings(r.block, 'Decision'), 1)
     const md = '# S\nStatus: review\n\n## Tasks / Subtasks\n\n- [x] T1\n\n' + r.block + '\n\n## Dev Notes\n'
     const s = readStorySignals(md)
-    assert.equal(s.openPatches, 1)
+    assert.equal(s.openPatches, 2)
     assert.equal(s.openDecision, true)
-    assert.equal(s.unfinishedTasks, 2)
+    assert.equal(s.unfinishedTasks, 3)
   })
   it('0건이면 체크박스 없는 라운드 기록(NO-OP 방지)과 done', () => {
     const z = renderReviewFindings({ story: 's', date: 'd', result: { summary: '깨끗', verdict: 'clean', acVerdicts: [], findings: [] } })

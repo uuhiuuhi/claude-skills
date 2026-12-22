@@ -793,7 +793,9 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
     // (종전엔 title·detail 어휘만 봐 근거에만 있는 보호 경로·표식이 닫힌 Optional 로 남았다).
     const guarded = NO_DEFER_RE.test(text) || GUARD_TAG_RE.test(text) || pathGuarded(text, pathRes, f.file ? [String(f.file)] : [])
     if ((kind === 'defer' || kind === 'optional') && guarded) { kind = 'patch'; promoted = true }
-    return { ...f, kind, promoted }
+    // (2026-12-23 sol 6.2 재확인) 보호 신호가 구조화 칸(file)에만 있으면 기재 뒤 꼬리 정책(3차~)이 못 읽는다(`[ledgerctl]` 처럼 줄 번호 없는 위치) —
+    // 기재 줄에 [5범주] 표식을 남겨 같은 라운드에서 이월로 다시 닫히지 않게 한다
+    return { ...f, kind, promoted, guardTag: guarded && !GUARD_TAG_RE.test(text) }
   }
   const fs = all.map(norm)
   const decision = fs.filter((f) => f.kind === 'decision')
@@ -811,7 +813,7 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   lines.push(`> 출처 = OpenAI Codex(\`codex exec\` · read-only 샌드박스 · 3렌즈: Blind Hunter · Edge Case Hunter · Acceptance Auditor) · 대상 = ${targetRef || '이번 라운드 변경'} · 엔진(node)이 JSON 결과를 이 형식으로 기재했다(코드 수정 0 · 커밋 0). ${oneLine(result?.summary ?? '')}`)
   lines.push('')
   for (const f of decision) lines.push(`- [ ] [Review][Decision] ${oneLine(f.title)} — ${oneLine(f.detail)}${loc(f)}`)
-  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
+  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.guardTag ? ' [5범주]' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
   for (const f of defer) lines.push(`- [x] [Review][Defer] ${oneLine(f.title)}${loc(f)} — ⏭️ deferred, pre-existing — ${oneLine(f.detail)}`)
   for (const f of optional) lines.push(`- [x] [Review][Optional] ${oneLine(f.title)}${loc(f)} — ⏭️ optional(정확성·명시 요구사항 영향 없음) — ${oneLine(f.detail)}`)
   if (decision.length + patch.length + defer.length + optional.length === 0) lines.push('- ✅ Clean review — 발견 0건(3렌즈 통과 · 재오픈 불요)')

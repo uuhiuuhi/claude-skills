@@ -274,7 +274,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       stages = kind === 'recovery' ? ['dev', 'review'] : ['create', 'dev', 'review']
       // (2026-12-23 sol 6.2 재확인 M5) 정책 모드(modelPolicy.enabled)에서는 실행 시점 배정기(assign.mjs)가 교차·가용성 기준으로 리뷰어를 다시 고른다 —
       // models.recovery.review 는 선호값으로 넘어가지 않는다. 설정이 덮인다는 사실을 편성 기록에 남긴다(조용히 무시하지 않게).
-      if (kind === 'recovery' && cfg.modelPolicy?.enabled && models?.recovery?.review) notes.push('정책 모드 — 회수 리뷰어는 models.recovery.review(' + models.recovery.review + ')가 아니라 교차·가용성 정책이 고른다')
+      if (kind === 'recovery' && cfg.modelPolicy?.enabled && models?.recovery?.review) notes.push('정책 모드 — 회수 리뷰어 models.recovery.review(' + models.recovery.review + ')는 선호값일 뿐 · 실제 리뷰어는 교차·가용성 정책이 고른다(병렬 배정은 이 값을 쓰지 않는다)')
       const why = []
       if (s.openDecision) why.push('AI 결정 ' + s.openDecisions + '건 채택')
       if (s.unfinishedTasks === 0 && s.openPatches > 0) why.push('회수 라운드 개방(열린 Patch ' + s.openPatches + ')')

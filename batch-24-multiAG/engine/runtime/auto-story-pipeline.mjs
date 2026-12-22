@@ -301,7 +301,7 @@ function markDone(story, stage) {
     state.workers ??= {};
     const spec = parseModelSpec(models[stage]);
     state.workers[key(story, stage)] = { model: models[stage], provider: spec.provider, at: stamp() };
-    if (stage === 'review' && reviewResults[story]) {
+    if (stage === 'review' && reviewResults[story] && !reviewIncomplete.has(story)) { // (12-23) 부분 리뷰 결과는 재사용 근거로 남기지 않는다
       state.reviews ??= {}; state.reviews[story] = { fingerprint: codeFingerprint(), result: reviewResults[story] };
     }
   }
@@ -904,10 +904,14 @@ const splitLines = (s) => String(s).split("\n").map((l) => l.trim()).filter(Bool
 // T7 STOP 이 연쇄했다(2026-09-26 22:4x 4-12·4-14·4-15 마감 재검수 실사고). 장부를 빼고 나서 비면 아래 baseline..HEAD 폴백이 탄다.
 const LEDGER_DIR = "_bmad-output/implementation-artifacts/auto-pipeline-logs";
 const isLedgerPath = (f) => String(f).replace(/\\/g, "/").includes("auto-pipeline-logs/");
+// (2026-12-23 sol 6.2 재확인 H6) 본문 생성 git 실패를 호출부가 알 수 있게 남긴다 — 일부만 출력하고 실패한 diff 로 done 판정하지 않게
+let diffGitFailed = 0;
 function trackedDiffExcludingSensitive(names, ref) {
   const excl = [...names.filter(isSensitivePath).map((f) => `:(exclude,top)${f}`), `:(exclude,top)${LEDGER_DIR}`];
   const base = ref ? [ref] : ["HEAD"];
-  return git(["diff", ...base, "--", ":(top)", ...excl]).out;
+  const r = git(["diff", ...base, "--", ":(top)", ...excl]);
+  if (r.code !== 0) diffGitFailed++;
+  return r.out;
 }
 /** 커밋된 라운드(ownOnly 가 실제로 적용된 경우) 전용 — 범위 안 경로만 pathspec 으로 뽑는다(2026-11-12 7-23 후속).
  *  종전엔 baseline..HEAD 전체를 뽑은 뒤 본문 단계에서 빼서 표식 줄 수백 개 + 공용 기록 문서 본문(sprint-status 85KB·deferred-work 49KB —
@@ -915,7 +919,9 @@ function trackedDiffExcludingSensitive(names, ref) {
 function trackedDiffForPaths(paths, ref) {
   const keep = paths.filter((f) => !isSensitivePath(f) && !isLedgerPath(f)).map((f) => `:(top,literal)${f}`);
   if (!keep.length) return "";
-  return git(["-c", "core.quotepath=false", "diff", ref, "--", ...keep]).out;
+  const r = git(["-c", "core.quotepath=false", "diff", ref, "--", ...keep]);
+  if (r.code !== 0) diffGitFailed++;
+  return r.out;
 }
 
 // (2026-10-02 5-18·4-18 오귀속 실사고) 리뷰 범위 좁히기 — 「이 스토리 File List 밖 + 경로에 스토리 키 없음 + 다른 활성 스토리 File List 소유」만 뺀다.
@@ -992,14 +998,16 @@ function collectReviewDiff(story, storyFile, scoped) {
     let base = /^baseline_commit:\s*([0-9a-f]{7,40})/m.exec(readFileSync(storyFile, "utf8"))?.[1];
     if (base && !usable(base)) { note(`⚠ [${story}] review: baseline_commit ${base.slice(0, 7)} 이 없거나 HEAD 의 조상이 아니다(리베이스 등) — 스토리 파일 첫 커밋의 부모로 대신한다`); base = undefined; }
     if (!base) {
-      const added = splitLines(git(["log", "--diff-filter=A", "--format=%H", "--", storyFile]).out).pop();
+      const logRes = git(["log", "--diff-filter=A", "--format=%H", "--", storyFile]);
+      if (logRes.code !== 0) { incomplete = true; note(`⚠ [${story}] review: 스토리 파일 첫 커밋 조회 실패(git exit ${logRes.code}) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); } // (12-23 H6)
+      const added = splitLines(logRes.out).pop();
       const parent = added ? git(["rev-parse", "--verify", "-q", `${added}^`]) : null;
       if (parent?.code === 0 && usable(parent.out.trim())) {
         base = parent.out.trim();
         note(`⚠ [${story}] review: baseline_commit 없음 — 스토리 파일을 처음 추가한 커밋(${added.slice(0, 7)})의 부모 ${base.slice(0, 7)} 를 기준점으로 쓴다`);
       }
     }
-    if (!base && toWorktree) {
+    if (!base && (toWorktree || incomplete)) {
       incomplete = true;
       note(`⚠ [${story}] review: 전체 범위 기준점을 복원하지 못했다(baseline_commit·스토리 첫 커밋 모두 못 씀) — 워킹트리 변경만 리뷰하고, 이 리뷰로는 done 판정하지 않는다(리뷰 대기 · 사람 확인: baseline_commit)`);
     }
@@ -1010,9 +1018,10 @@ function collectReviewDiff(story, storyFile, scoped) {
       const fromBase = (b) => {
         const range = toWorktree ? b : `${b}..HEAD`; // 문서만 남은 워킹트리 · 회수 = 기준점부터 워킹트리까지(미커밋 변경도 함께)
         excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
+        const failedBefore = diffGitFailed;
         const nameRes = git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]);
-        // (2026-12-23 sol 6.2 재확인 H6) 전체 범위 계산 자체가 실패하면(git 오류) 그 결과를 믿지 않는다 — 부분 diff 로 done 판정하지 않게 표시
-        if (nameRes.code !== 0 && toWorktree) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 계산 실패(git exit ${nameRes.code}) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
+        // (2026-12-23 sol 6.2 재확인 H6) 전체 범위 계산 자체가 실패하면(git 오류 · 이름 목록이든 본문이든) 그 결과를 믿지 않는다 — 부분 diff 로 done 판정하지 않게 표시
+        if (nameRes.code !== 0) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 파일 목록 계산 실패(git exit ${nameRes.code}) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
         const committed = splitLines(nameRes.out).filter((f) => !isLedgerPath(f));
         const kept = narrow(committed, true);
         const nm = committed.filter((f) => kept.has(f));
@@ -1032,6 +1041,7 @@ function collectReviewDiff(story, storyFile, scoped) {
         } else {
           d = !scoped || nm.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
         }
+        if (diffGitFailed !== failedBefore) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
         let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
         if (toWorktree) {
           if (!r.diff.trim()) {
@@ -1047,7 +1057,7 @@ function collectReviewDiff(story, storyFile, scoped) {
       };
       // (2026-12-23 sol 6.2 재확인 H5) 2차 이상 재검수를 「직전 리뷰 커밋의 부모 이후」로 좁히던 것은 끈다 — 직전 리뷰와 구현이 같은 커밋에 있고
       // 뒤의 STOP 변경이 그 구현 일부를 부모 상태로 되돌리면 좁힌 diff 에 그 회귀가 보이지 않는다. 리뷰가 실제로 읽은 스냅샷을 기록하는 구조가
-      // 생기기 전까지는 **전체 범위(baseline..)** 로 본다(안전한 쪽). 수렴은 재검수 지시문(RECHECK_RULE)과 시험 전용 지적 medium 이 맡는다.
+      // 생기기 전까지는 **전체 범위(baseline..)** 로 본다(안전한 쪽). 수렴은 재검수 지시문(RECHECK_RULE·TEST_FINDING_RULE)만 맡는다(엔진 자동 낮추기 없음).
       const picked = fromBase(base);
       ({ diff, files, targetRef, excludedByOwner, excludedOutside, owners } = picked);
       if (docsOnly && picked.targetRef.includes("워킹트리")) note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
@@ -1478,7 +1488,8 @@ function runClaude(stage, story, variant = null) {
           // (2026-12-23 sol 6.2 재확인 H4) 이관 원장 기록이 실패하면 표식 줄을 **전부 열린 지적으로** 되돌린다 — 종전엔 표식이 남아 계수에서 빠졌고,
           // 같은 블록의 소유 미상·자기 경로 표식 풀기도 저장되지 않아 high 가 세지지 않았다. 모르면 열어 둔다.
           const reopenAll = routeForeignFindings(mdTail, { date: today(), ownerOf: () => '', isOwn: () => false });
-          try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; } catch { /* 스토리 쓰기도 실패 — 아래 계수는 원문 기준 */ }
+          try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; }
+          catch (e2) { reviewIncomplete.add(story); note(`⚠ [${story}][CLAUDE][REVIEW] 스토리 파일 쓰기도 실패(${e2?.code ?? e2?.message}) — 이관 표식이 남은 채라 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); } // (12-23) 모르면 리뷰 대기
           note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`);
         }
       }
@@ -1732,7 +1743,7 @@ function runRoutedStage(stage, story, variant) {
         router.record(selected.model, 'success', { role: stage, story, startedAt: requestStarted });
         state.workers ??= {};
         state.workers[key(story, stage)] = { model: selected.model, provider: selected.provider, at: stamp() };
-        if (stage === 'review' && reviewResults[story]) {
+        if (stage === 'review' && reviewResults[story] && !reviewIncomplete.has(story)) { // (12-23) 부분 리뷰 결과는 재사용 근거로 남기지 않는다
           state.reviews ??= {};
           state.reviews[story] = { fingerprint: codeFingerprint(), result: reviewResults[story] };
         }
@@ -2176,6 +2187,9 @@ for (const story of stories) {
 
     try { runStage(stage, story); } // 실패 시 내부에서 exit (인증 오류는 대기 모드 시 자동 재시도)
     catch (e) { if (e instanceof RecoveryReviewDeferred) continue; throw e; } // 회수 리뷰를 미룸 — 아래 완주 판정이 리뷰 대기(exit 8)로 보낸다
+    // (2026-12-23 sol 6.2 재확인) 전체 범위를 못 본 부분 리뷰는 **완료로 적지 않는다** — state 의 review 완료·리뷰 결과·매니페스트 T6 근거를 모두 비워
+    // 중간에 끊겨 다시 돌아도 review 를 건너뛰지 않고, 매니페스트에도 리뷰 통과가 남지 않게 한다(아래 완주 판정이 리뷰 대기 exit 8 로 보낸다).
+    if (stage === 'review' && !dryRun && reviewIncomplete.has(story)) { delete reviewResults[story]; invalidate(story, 'review'); holdStory(story); continue; }
     if (!dryRun) holdStory(story);
     markDone(story, stage);
     if (stage === 'review' && !dryRun && state.quality?.[story]?.fingerprint !== codeFingerprint()) {

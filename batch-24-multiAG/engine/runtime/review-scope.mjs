@@ -36,10 +36,10 @@ export function parseFileListLoose(md) {
     const b = /^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/.exec(line)
     if (!b) continue
     // (2026-12-23 sol 6.2 재확인 H4) 한 줄에 백틱 경로가 여럿이면 전부 — 종전엔 첫 경로만 읽어 둘째 파일이 리뷰 범위·소유 판정에서 빠졌다(원장은 전부 읽는다)
-    // (12-23 sol 6.2 재확인) 설명 속 경로(`- \`src/ui.ts\` (참고: \`src/guard.ts\`)` · ` — 참고 …`)는 소유가 아니다 — 백틱 밖의 첫 `(`·` — ` 앞 경로만
-    const masked = b[1].replace(/`[^`]*`/g, (c) => ' '.repeat(c.length))
-    const descAt = Math.min(...['(', ' — ', ' – ', ' -- '].map((d) => masked.indexOf(d)).filter((x) => x >= 0), b[1].length)
-    const codes = [...b[1].matchAll(/`([^`]+)`/g)].filter((c) => c.index < descAt).map((c) => c[1])
+    // (12-23 sol 6.2 재확인) 설명 속 경로(괄호·대시·콜론 뒤 「참고 \`src/guard.ts\`」)는 소유가 아니다 — **줄 머리에 쉼표·「및」 등으로만 이어진 백틱 경로**만 읽는다
+    // (모르면 소유로 치지 않는다: 남의 경로를 자기 것으로 읽으면 그 파일 지적이 이관·범위 제외로 닫힐 수 있다)
+    const head = /^\s*(?:`[^`]+`\s*(?:(?:[,，、;&+]|and|및|와|과)\s*)?)+/.exec(b[1])
+    const codes = head ? [...head[0].matchAll(/`([^`]+)`/g)].map((c) => c[1]) : [/`([^`]+)`/.exec(b[1])?.[1]].filter(Boolean) // 줄 머리가 경로가 아니면 종전대로 첫 백틱만
     for (let raw of codes.length ? codes : [b[1].split(/[\s(]/)[0]]) {
       raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
       if (raw && !raw.startsWith('~~')) out.push(raw)

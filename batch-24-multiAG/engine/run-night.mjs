@@ -1800,8 +1800,9 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
       // review 전용 배치는 dev 가 돌지 않았다 — dev 성적을 적으면 다음 배정이 없는 실패/성공을 근거로 삼는다
       const rows = reviewOnly ? [] : [{ story: wt.story, provider: wt.devProvider ?? 'claude', role: 'dev', ok: okStory, rounds: 1 }]
       // (2026-12-22) dev+review 회수의 exit 8(회수 대기)은 리뷰가 실제로 돌았다 — 배정 이력에 리뷰 행을 남긴다
-      // (2026-12-23 sol 6.2 재확인) 단 리뷰어를 못 써 리뷰를 미룬 exit 8(exit-info kind review-deferred)은 리뷰가 돌지 않았다 — 성공으로 적지 않는다
-      const reviewRan = !isReviewPendingExit(storyCode) || ((batch.stages ?? []).includes('review') && wt.exitKind !== 'review-deferred')
+      // (2026-12-23 sol 6.2 재확인) 단 exit 8 은 종료 기록이 「리뷰가 돌고 지적을 남김(recovery-pending)」일 때만 리뷰 행을 적는다 —
+      // 리뷰 미룸(review-deferred)·부분 리뷰(review-incomplete)·종료 기록을 못 읽음은 리뷰 성공 근거가 아니다(모르면 적지 않는다)
+      const reviewRan = !isReviewPendingExit(storyCode) || ((batch.stages ?? []).includes('review') && wt.exitKind === 'recovery-pending')
       if (wt.review && reviewRan) rows.push({ story: wt.story, provider: wt.reviewProvider ?? specProvider(wt.review), role: 'review', ok: okStory, rounds: 1 })
       return rows
     }))
