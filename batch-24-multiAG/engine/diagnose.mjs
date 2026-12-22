@@ -317,7 +317,7 @@ export function readProject(root, { config = null, maxLogBytes = 262144, now = n
   // ── sprint-status.yaml ────────────────────────────────────────────────────
   const sprintPath = `${P.impl}/sprint-status.yaml`
   const sprintText = readTextSafe(abs(sprintPath)) ?? ''
-  const sprintRows = parseSprint(sprintText) // 단일 소스 — 2칸 들여쓰기 스토리 행만
+  const sprintRows = parseSprint(sprintText, { stageADone: rawCfg.stageADoneSatisfiesDeps === true }) // 단일 소스 — 2칸 들여쓰기 스토리 행만 · 단계 A 표식은 선택 기능을 켠 프로젝트만
   const sprintLines = []
   sprintText.split('\n').forEach((line, i) => {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b(.*)$/.exec(line)

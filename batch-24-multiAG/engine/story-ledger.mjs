@@ -136,6 +136,41 @@ export function parseGateMarks(comment) {
   for (const b of depBodies) if (expandShortKeys(b).length === 0) human.push('선행 표식 해석 불가: ' + b)
   return { deps, stageB, human }
 }
+/** 단계 A 완료 표식(선택 기능 · 👤 2026-12-23 BarosBid 「인정 — 러너 다시 돌리기」) — `⏸단계A완료(YYYY-MM-DD)` 의 날짜, 없으면 null.
+ *  지휘 창이 사람 결정 뒤에만 붙인다. 취소선(~~…~~) 안의 표식은 무효 · 날짜를 못 읽으면 무효(오타로 선행이 풀리지 않게).
+ *  `⏸단계B(…)` 는 「단계 B 몫이 있다」는 뜻일 뿐 단계 A 완료가 아니다 — 이 표식만 근거다. */
+export function parseStageADone(comment) {
+  const c = String(comment ?? '')
+  for (const m of c.matchAll(/⏸\s*단계\s*A\s*완료\(\s*(\d{4})-(\d{2})-(\d{2})\s*\)/g)) {
+    // 앞쪽을 한 글자씩 훑는다 — 취소선 안(닫히지 않은 ~~ 포함)이면 무효 · 취소선 밖 괄호 깊이가 0 이 아니면(다른 표식·괄호 안 인용) 무효
+    let struck = false, depth = 0
+    for (let i = 0; i < m.index; i++) {
+      if (c[i] === '~' && c[i + 1] === '~') { struck = !struck; i++; continue }
+      if (struck) continue
+      if (c[i] === '(') depth++
+      else if (c[i] === ')') depth = Math.max(0, depth - 1)
+    }
+    if (struck || depth > 0) continue
+    const [, y, mo, d] = m
+    const t = new Date(Date.UTC(+y, +mo - 1, +d))
+    if (t.getUTCFullYear() !== +y || t.getUTCMonth() !== +mo - 1 || t.getUTCDate() !== +d) continue // 달력에 없는 날짜
+    return y + '-' + mo + '-' + d
+  }
+  return null
+}
+/** 선행 충족 판정 — 편성기 후보 선정(①·같은 파일 대기)과 계획 검증기가 **같은 잣대**로 쓴다.
+ *  base   = done(+ full 모드는 review · 코드 실재)
+ *  stageA = 선택 기능(auto.config.json `stageADoneSatisfiesDeps: true`)이 켜졌을 때만 — 상태 in-progress·review 이고
+ *           `⏸단계A완료(날짜)` 표식이 있는 키(base 와 겹쳐도 둔다 — 검증 재시도에서 base 가 빠져도 표식 근거는 남는다).
+ *           rows 는 parseSprint(text, { stageADone: true }) 로 읽은 것이어야 한다. 선행 자신의 BLOCKED-ON-HUMAN·봉쇄는 여기서 보지 않는다
+ *           (그 줄은 「선행 자신을 다시 편성하지 말라」는 뜻 — 선행 자신의 편성 제외는 종전대로 judge 가 한다). */
+export function depSatisfaction(rows, { auto = false, stageADone = false } = {}) {
+  const base = rows.filter((r) => r.status === 'done' || (auto && r.status === 'review')).map((r) => r.key)
+  const stageA = stageADone
+    ? rows.filter((r) => (r.status === 'in-progress' || r.status === 'review') && r.stageADone).map((r) => ({ key: r.key, date: r.stageADone }))
+    : []
+  return { base, stageA }
+}
 /** 「1.3·2.1~2.4」 → ['1-3','2-1','2-2','2-3','2-4'] (점·대시 모두 · 같은 에픽 범위만 펼친다) */
 export function expandShortKeys(body) {
   const out = []
@@ -151,7 +186,7 @@ export function expandShortKeys(body) {
 }
 
 /** sprint-status.yaml → [{key, status, epic}] (스토리 키 행만 — 주석·벌크 무시) */
-export function parseSprint(text) {
+export function parseSprint(text, { stageADone: readStageA = false } = {}) {
   // Concurrent story updates can leave duplicate YAML keys. Treat the last row
   // as authoritative (the same effective value most YAML consumers expose) so
   // one story is never scheduled twice and then removed entirely by validation.
@@ -159,12 +194,21 @@ export function parseSprint(text) {
   for (const line of text.split('\n')) {
     const m = /^ {2}(\d+-\d+[^:]*): *(backlog|ready-for-dev|in-progress|review|done)\b/.exec(line)
     // 값 줄 주석의 「⏸ 러너 편성 제외」 = 대화형 창 전담(2026-11-12 1-180 실사고) — 편성기가 뺀다(있을 때만 필드를 붙인다)
-    if (!m) continue
+    if (!m) {
+      // 같은 키의 마지막 줄이 읽지 못하는 상태값(deferred 등)이면 앞 줄의 단계 A 표식을 근거로 쓰지 않는다
+      const other = readStageA ? /^ {2}(\d+-\d+[^:\s]*)\s*:/.exec(line) : null
+      if (other && rows.get(other[1])?.stageADone) { const { stageADone: _drop, ...rest } = rows.get(other[1]); rows.set(other[1], rest) }
+      continue
+    }
     // 3분류 표식(①②③)이 있을 때만 gates 필드를 붙인다(옛 표식만 있는 줄은 종전 모양 그대로)
     const hash = line.indexOf('#')
     const g = hash >= 0 ? parseGateMarks(line.slice(hash)) : null
-    rows.set(m[1], { key: m[1], status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
-      ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}) })
+    // 단계 A 완료 표식 — 선택 기능을 켠 호출만 읽는다(꺼지면 행 모양 그대로) · 상태값 바로 뒤 공백 + # 인 진짜 주석만(in-progress-paused·in-progress# 은 무효)
+    const cm = readStageA ? /^ {2}[^:\s]+\s*: *(?:backlog|ready-for-dev|in-progress|review|done)[ \t]+(#.*)$/.exec(line.replace(/\r$/, '')) : null // CRLF 상태표도 같은 결과
+    const stageADone = cm ? parseStageADone(cm[1]) : null
+    const key = readStageA ? m[1].trimEnd() : m[1] // 켠 호출만 「키 : 상태」(쌍점 앞 공백)를 같은 키로 — 마지막 행이 앞 표식을 덮는다
+    rows.set(key, { key, status: m[2], epic: Number(m[1].split('-')[0]), ...(/#.*⏸\s*러너 편성 제외/.test(line) ? { optOut: true } : {}),
+      ...(g && (g.deps.length || g.stageB.length || g.human.length) ? { gates: g } : {}), ...(stageADone ? { stageADone } : {}) })
   }
   return [...rows.values()]
 }

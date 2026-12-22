@@ -29,7 +29,7 @@ import * as RULES from './runner-rules.mjs'
 // 해석 규칙을 고칠 일이 있으면 story-ledger.mjs 한 곳만 고친다. 종전 소비자 호환을 위해 재수출한다.
 import {
   MOCKUP_GATE_DEFAULT, openFindings, isHumanGateLine,
-  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries,
+  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction,
 } from './story-ledger.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
@@ -175,8 +175,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   const chainAgeDays = Math.max(0, Number(readJson(join(stateDir, 'chain-info.json')).ageDays ?? 0) || 0)
   const chainBlocksNew = AUTO ? false : !allowNewUnderChain(chainAgeDays) // full: 체인은 알림만(머지는 사람 몫)
 
-  const allRows = parseSprint(sprintText)
-  const doneKeys = allRows.filter((r) => r.status === 'done').map((r) => r.key)
+  const STAGE_A_OPT = cfg.stageADoneSatisfiesDeps === true // 선택 기능(👤 2026-12-23 BarosBid · 기본 꺼짐) — 아래 depSatisfaction
+  const allRows = parseSprint(sprintText, { stageADone: STAGE_A_OPT })
   const rows = allRows.filter((r) => r.status !== 'done')
   // full: 에픽 순서는 우선순위일 뿐 — 적힌 에픽 뒤에 나머지 에픽을 번호순으로 잇는다(epicScope 'listed' 면 종전처럼 자른다).
   const allEpics = [...new Set(allRows.map((r) => r.epic))].sort((a, b) => a - b)
@@ -184,7 +184,11 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   const LISTED = autoCfg.epicScope === 'listed' || autoCfg.epicScope === 'listed-next'
   let EPIC_ORDER_EFF = AUTO && !LISTED ? [...EPIC_ORDER, ...allEpics.filter((e) => !EPIC_ORDER.includes(e))] : EPIC_ORDER
   // full: 선행이 review(코드 실재)면 후속을 허용한다 — done 만 기다리면 3주 표류(2-1) 뒤의 후속이 영영 막힌다.
-  const depSatisfiedKeys = AUTO ? allRows.filter((r) => r.status === 'done' || r.status === 'review').map((r) => r.key) : doneKeys
+  // 선택 기능(👤 2026-12-23 BarosBid · 기본 꺼짐): `stageADoneSatisfiesDeps: true` 면 in-progress·review + `⏸단계A완료(날짜)` 표식 선행도 충족.
+  //   검증기에도 같은 목록(stageADoneKeys)을 넘긴다 — 후보 선정과 계획 검증이 한 잣대(story-ledger.depSatisfaction).
+  const depSat = depSatisfaction(allRows, { auto: AUTO, stageADone: STAGE_A_OPT })
+  const depSatisfiedKeys = depSat.base
+  const stageADoneKeys = depSat.stageA.map((s) => s.key)
   // 스토리 md 의 선행 표기(「선행: 2.1」 · 「depends-on: 11-3」) — DAG 간선 재료.
   // 줄머리 라벨만 인정한다(본문에 스친 「선행」을 의존으로 읽으면 멀쩡한 스토리가 통째로 빠진다).
   const depsOf = new Map()
@@ -325,12 +329,21 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
 
   // 사람 게이트 3분류(2026-12-15): ③ 제외 + human-gates · ① 선행이 끝날 때까지만 제외(사람 불필요) · ② 단계 A 만 편성 + 단계 B human-gates
   const satisfiedShort = new Set(depSatisfiedKeys.map(shortOf))
+  const stageAShort = new Set(stageADoneKeys.map(shortOf))
+  const stageAUsed = new Map() // 선행 짧은키 → 단계 A 표식으로만 풀린 뒤 스토리 키들(편성 기록 재료 · 최종 계획에 남은 것만 적는다)
+  const depMet = (k, succ) => {
+    if (satisfiedShort.has(k)) return true
+    if (!stageAShort.has(k)) return false
+    if (!stageAUsed.has(k)) stageAUsed.set(k, new Set())
+    stageAUsed.get(k).add(succ)
+    return true
+  }
   const knownShort = new Set(allRows.map((r) => shortOf(r.key)))
   const judge = (r) => {
     const g = r.gates
     if (r.optOut && !g?.human?.length) return gateOut(r.key, 'gate', 'sprint-status ⏸ 러너 편성 제외 주석 — 대화형 창 전담', 3)
     if (g?.human?.length) return gateOut(r.key, 'gate', '③ 사람 몫 — ' + g.human.join(' · ') + ' (표식은 지휘 창만 푼다)', 3)
-    const waitOn = (g?.deps ?? []).filter((k) => !satisfiedShort.has(k))
+    const waitOn = (g?.deps ?? []).filter((k) => !depMet(k, r.key))
     if (waitOn.length) return exclude(r.key, '① 선행 대기: ' + waitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn }), null
     const got = judgeCore(r)
     if (!got || !g?.stageB?.length) return got
@@ -343,7 +356,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     const waitKeys = [...epicSection(epicsText, r.key).matchAll(fileWait)].flatMap((m) => m[1].match(/\d+\.\d+/g) ?? []).map((k) => k.replace('.', '-'))
     const section = epicSection(epicsText, r.key).replace(fileWait, '')
     if (/⏸|이연 확정/.test(section)) return exclude(r.key, 'epics 이연 확정 문언(⏸) — 편성 제외(규칙 1)'), null
-    const fileWaitOn = waitKeys.filter((k) => !satisfiedShort.has(k))
+    const fileWaitOn = waitKeys.filter((k) => !depMet(k, r.key))
     if (fileWaitOn.length) return exclude(r.key, '① 선행 대기(같은 파일): ' + fileWaitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn: fileWaitOn }), null
     const text = readIf(join(ART, r.key + '.md'))
     if (AUTO) return judgeAuto(r, section, text)
@@ -358,6 +371,9 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     }
     const s = readStorySignals(text)
     depsOf.set(r.key, depsFrom(r.key, text))
+    // 선택 기능을 켜면 guarded 도 full 처럼 「사람 질문 대기」 표식 스토리 자신은 편성하지 않는다 — 단계 B 대기 선행이 표식으로 뒤 스토리를 풀어 주면서
+    // 자기는 마감 재검수로 다시 도는 일을 막는다(sol 6.2 H · 꺼지면 종전 그대로).
+    if (STAGE_A_OPT && r.stageADone && (r.status === 'in-progress' || r.status === 'review') && s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman) // 표식 붙은 스토리만(표식 없는 스토리는 종전 그대로)
     if (s.openDecision) {
       const short = r.key.split('-').slice(0, 2).join('.')
       const inInbox = inboxText.includes(short) || inboxText.includes(r.key)
@@ -558,10 +574,12 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     buildDag({
       stories: batches.flat().map((c) => ({ key: c.key, epic: c.epic, kind: c.kind, files: c.files ?? [], deps: depsOf.get(c.key) ?? [] })),
       epicOrder: EPIC_ORDER_EFF,
+      satisfiedDeps: [...stageAShort], // 선택 기능이 꺼지면 빈 목록 = 종전 그대로
     }),
     {
       knownKeys: allRows.map((r) => r.key),
       doneKeys: depSatisfiedKeys.filter((k) => !droppedKeys.has(k)),
+      stageADoneKeys, // 표식은 원장 근거라 이번 검증에서 뺀 키여도 그대로(상태표 ⏸선행·같은 파일 대기 경로와 같은 잣대)
       epicOrder: EPIC_ORDER_EFF,
       currentEpic,
       parallelAllow: PARALLEL_ALLOW,
@@ -586,6 +604,18 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     round = check()
     validation.errors.push(...round.errors.filter((e) => !validation.errors.some((v) => v.code === e.code && v.key === e.key)))
     validation.warnings = round.warnings
+  }
+  // 편성 기록 — 최종 계획에 남은 뒤 스토리가 실제로 단계 A 표식으로 푼 선행만, 선행당 한 줄
+  const finalKeys = new Set(batches.flat().map((c) => c.key))
+  for (const w of validation.warnings) {
+    if (w.code !== 'dep-stage-a' || !w.dep) continue
+    const k = shortOf(w.dep)
+    if (!stageAUsed.has(k)) stageAUsed.set(k, new Set())
+    stageAUsed.get(k).add(w.key)
+  }
+  const stageAInfo = depSat.stageA.map((s) => ({ ...s, usedBy: [...(stageAUsed.get(shortOf(s.key)) ?? [])].filter((k) => finalKeys.has(k)).sort() }))
+  for (const s of stageAInfo) {
+    if (s.usedBy.length) gateNotes.push('선행 ' + shortOf(s.key) + ' 는 단계A 완료 표식(' + s.date + ') — 선택 기능으로 충족 처리(stageADoneSatisfiesDeps · 뒤 스토리 ' + s.usedBy.map(shortOf).join('·') + ')')
   }
 
   const KIND_LABEL = { recovery: (c) => '회수(' + c.status + ')', closeout: () => '마감 재검수(review→done 후보 · 규칙 10)', new: () => '신규(backlog)' }
@@ -621,7 +651,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     validation,
     // cap = 실효 상한(기본 + /extend 연장) · capBonus = 연장분 · chainAgeDays = 미머지 체인 나이
     // notes = 스토리별이 아닌 편성 전체의 단서(예: 목업 게이트 미구성)
-    _편성: { date: today, mode: AUTO ? 'full' : 'guarded', picked, excluded, humanGates, ...(zero ? { zero } : {}), notes: gateNotes, cap: Number.isFinite(cap) ? cap : null, capBonus, chainAgeDays, alreadyPlannedToday: day.planned.length },
+    _편성: { date: today, mode: AUTO ? 'full' : 'guarded', picked, excluded, humanGates, ...(zero ? { zero } : {}), notes: gateNotes, ...(STAGE_A_OPT ? { stageADone: stageAInfo } : {}), cap: Number.isFinite(cap) ? cap : null, capBonus, chainAgeDays, alreadyPlannedToday: day.planned.length },
   }
   return { queue, state, statePath, day }
 
