@@ -26,7 +26,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { assertSafeConfig, assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
-import { FOREIGN_MARK_RE, foreignScopeBrief, pathTokens, testOnlyAdequacy, RECHECK_RULE, TEST_FINDING_RULE } from '../review-scope.mjs'
+import { FOREIGN_MARK_RE, foreignScopeBrief } from '../review-scope.mjs'
 
 export const CODEX_REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
@@ -665,7 +665,7 @@ export const GATES_BRIEF = Object.freeze([
   '수리 중이라면 지금 걸린 관문 하나만 고치고 끝내지 말고, 나머지 관문도 같은 라운드에 확인한다.',
 ])
 
-export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [], round = 0, fullRef = '' }) {
+export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [] }) {
   const files = changedFiles.length ? changedFiles.map((f) => `  - ${f}`).join('\n') : '  (diff 파일 참조)'
   return [
     `# 적대적 코드 리뷰 — 스토리 ${story}`,
@@ -678,7 +678,6 @@ export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [
     '## 입력',
     `- 스토리 파일(AC · Tasks · Dev Notes · Dev Agent Record · File List): \`${storyFile}\``,
     `- 리뷰 대상 diff(통합 diff 파일 · ${targetRef || '이번 라운드 변경'}): \`${diffFile}\``,
-    fullRef ? `- 이번 diff 는 **직전 리뷰 이후 변경분**이다(스토리 전체 범위 = ${fullRef} — 직전 지적 해소 확인에 필요한 파일만 직접 열어 본다).` : null,
     '- 변경 파일:',
     files,
     extraContext ? `- 추가 맥락: ${extraContext}` : '',
@@ -694,11 +693,8 @@ export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [
     '- 이번 diff 가 만든 회귀가 **아닌** 기존 문제는 kind=defer + preExisting=true 로 분리한다(이 스토리의 findings 가 아니다).',
     '- 테스트가 결함 위에 서 있는 패턴(결함을 재현하지 못하는 테스트 · 같은 인스턴스만 rerender · 항상 통과하는 단언)을 특히 의심하라.',
     '- 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 문제는 심각도와 무관하게 patch 또는 decision 으로 낸다(이월 금지 5범주 — defer/optional 로 내면 엔진이 patch 로 승격한다). · 👤 2026-09-07: severity=high 로 매기고 title 앞에 [5범주] 를 붙여라 — 엔진의 꼬리 이월 정책이 이 표식·파일 경로·범주 어휘로 유지 여부를 정하니 에둘러 쓰지 마라).',
-    `- ${TEST_FINDING_RULE}`,
     '- 발견 0건이면 verdict=clean 이고 findings 는 빈 배열이다 — 억지로 만들지 마라. 확실하지 않으면 severity=low + kind=optional.',
-    round >= 2
-      ? `- **이 리뷰는 ${round}차다.** ${RECHECK_RULE} (Patch/Decision 이 아닌 새 지적 = kind=optional)`
-      : '- **재검토(스토리 파일 Review Findings 절에 앞선 라운드가 있으면)**: 앞선 라운드를 먼저 읽는다. 새로 내는 patch 는 ① 앞선 지적이 실제로 고쳐지지 않은 것 ② 이번 수리가 만든 회귀 ③ 제품·DB·Edge Function 경로의 실제 5범주 결함(severity=high) 뿐이다. 그 밖의 새 지적은 kind=optional 로 적는다 — 라운드마다 한 겹 더 깊게 파면 검토가 끝나지 않는다.',
+    '- **재검토(이 스토리가 이미 검토를 받은 적이 있을 때)**: 스토리 파일 Review Findings 절의 앞선 라운드를 먼저 읽는다. 새로 내는 patch 는 ① 앞선 지적이 실제로 고쳐지지 않은 것 ② 이번 수리가 만든 회귀 ③ severity=high(이월 금지 5범주 포함) 뿐이다. 앞선 라운드에 없던 medium·low 는 kind=optional 로 적는다 — 라운드마다 새 사소한 지적을 더하면 검토가 끝나지 않는다. 새 중대 결함(high)은 몇 차 라운드든 반드시 낸다.',
     `- ${foreignScopeBrief(excludedByOwner, { codex: true })}`,
     '- 각 finding 의 detail 은 재현 조건 → 결과 → 왜 문제인지 순으로 한 단락. evidence 는 코드 인용(짧게). 한국어로 쓴다.',
     '',
@@ -788,12 +784,8 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   const norm = (f) => {
     let kind = f.preExisting && f.kind !== 'decision' ? 'defer' : f.kind
     let promoted = false
-    // (2026-12-22) 시험 전용 적정성 지적(변형 미검출·증거 형식 · 가리키는 경로 전부 비제품 · 실제 피해 문구 없음)은 5범주 승격 대상이 아니고 high 를 medium 으로 내린다
-    const text = `${f.title ?? ''} ${f.detail ?? ''} ${f.evidence ?? ''}`
-    const testOnly = testOnlyAdequacy({ paths: [...(f.file ? [String(f.file)] : []), ...pathTokens(text)], text })
-    if (!testOnly && (kind === 'defer' || kind === 'optional') && NO_DEFER_RE.test(`${f.title} ${f.detail}`)) { kind = 'patch'; promoted = true }
-    const lowered = testOnly && kind === 'patch' && (f.severity === 'high' || f.severity === 'critical')
-    return { ...f, kind, promoted, ...(lowered ? { severity: 'medium', lowered: true } : {}) }
+    if ((kind === 'defer' || kind === 'optional') && NO_DEFER_RE.test(`${f.title} ${f.detail}`)) { kind = 'patch'; promoted = true }
+    return { ...f, kind, promoted }
   }
   const fs = all.map(norm)
   const decision = fs.filter((f) => f.kind === 'decision')
@@ -811,7 +803,7 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   lines.push(`> 출처 = OpenAI Codex(\`codex exec\` · read-only 샌드박스 · 3렌즈: Blind Hunter · Edge Case Hunter · Acceptance Auditor) · 대상 = ${targetRef || '이번 라운드 변경'} · 엔진(node)이 JSON 결과를 이 형식으로 기재했다(코드 수정 0 · 커밋 0). ${oneLine(result?.summary ?? '')}`)
   lines.push('')
   for (const f of decision) lines.push(`- [ ] [Review][Decision] ${oneLine(f.title)} — ${oneLine(f.detail)}${loc(f)}`)
-  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}${f.lowered ? ' (시험 전용 적정성 지적 — 엔진이 high→medium)' : ''}`)
+  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
   for (const f of defer) lines.push(`- [x] [Review][Defer] ${oneLine(f.title)}${loc(f)} — ⏭️ deferred, pre-existing — ${oneLine(f.detail)}`)
   for (const f of optional) lines.push(`- [x] [Review][Optional] ${oneLine(f.title)}${loc(f)} — ⏭️ optional(정확성·명시 요구사항 영향 없음) — ${oneLine(f.detail)}`)
   if (decision.length + patch.length + defer.length + optional.length === 0) lines.push('- ✅ Clean review — 발견 0건(3렌즈 통과 · 재오픈 불요)')

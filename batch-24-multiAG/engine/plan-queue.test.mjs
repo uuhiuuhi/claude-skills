@@ -189,7 +189,7 @@ describe('[OPS-1] 편성 규칙 8종', () => {
     const byStages = (st) => queue.batches.filter((b) => b.stages.join() === st)
     assert.equal(queue.batches.length, 2, JSON.stringify(queue.batches))
     assert.deepEqual(byStages('review')[0].stories.sort(), ['2-1-a', '3-1-c'])
-    assert.deepEqual(byStages('dev,review')[0].stories.sort(), ['2-2-b', '3-2-d']) // 회수 = dev+review(2026-12-22)
+    assert.deepEqual(byStages('dev')[0].stories.sort(), ['2-2-b', '3-2-d'])
     assert.equal((queue.validation?.errors ?? []).length, 0, JSON.stringify(queue.validation))
   })
 
@@ -254,16 +254,16 @@ describe('[OPS-1] 편성 규칙 8종', () => {
     }
     const dev = '2026-10-06T01:00:00.000Z', qa = '2026-10-06T01:05:00.000Z'
     const ready = { [key]: { result: { qaExit: 0, policy: { verdict: 'ready' } } } }
-    // 대조 — 원장이 없으면 종전대로 회수(dev+review · 2026-12-22)
-    assert.deepEqual(withLedger(null).stages, ['dev', 'review'])
+    // 대조 — 원장이 없으면 종전대로 회수(dev)
+    assert.deepEqual(withLedger(null).stages, ['dev'])
     // dev·qa 완료 + qa ready + 그 뒤 리뷰 없음 = 리뷰 대기 → 마감 재검수(review 만)
     assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa }, quality: ready }).stages, ['review'])
     // qa 가 ready 가 아니면 회수 그대로
-    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa }, quality: { [key]: { result: { qaExit: 1, policy: { verdict: 'not-ready' } } } } }).stages, ['dev', 'review'])
+    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa }, quality: { [key]: { result: { qaExit: 1, policy: { verdict: 'not-ready' } } } } }).stages, ['dev'])
     // qa 기록이 없으면 회수 그대로
-    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev }, quality: ready }).stages, ['dev', 'review'])
+    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev }, quality: ready }).stages, ['dev'])
     // 그 dev 뒤에 리뷰가 이미 돌았으면(지적을 남긴 뒤의 회수) 회수 그대로
-    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa, [`${key}::review`]: '2026-10-06T02:00:00.000Z' }, quality: ready }).stages, ['dev', 'review'])
+    assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa, [`${key}::review`]: '2026-10-06T02:00:00.000Z' }, quality: ready }).stages, ['dev'])
     // 그 리뷰가 열람 근거 미달 등으로 무효(not-run)면 리뷰로 세지 않는다 → 다시 마감 재검수
     assert.deepEqual(withLedger({ done: { [`${key}::dev`]: dev, [`${key}::qa`]: qa, [`${key}::review`]: '2026-10-06T02:00:00.000Z' }, quality: ready, reviews: { [key]: { result: { result: 'not-run(missing read evidence)' } } } }).stages, ['review'])
   })
@@ -277,7 +277,7 @@ describe('[OPS-1] 편성 규칙 8종', () => {
     assert.ok(queue._편성.excluded[0].why.includes('헛돈다'))
     assert.deepEqual(queue.batches[0].stages, ['create', 'dev', 'review'])
     const rec = run({ sprint: '  2-1-a: review\n', stories: { '2-1-a': story({ findings: '- [ ] [Review][Patch] a' }) } })
-    assert.deepEqual(rec.queue.batches[0].stages, ['dev', 'review'])
+    assert.deepEqual(rec.queue.batches[0].stages, ['dev'])
     assert.equal(rec.queue.batches[0].force, true)
   })
 
@@ -617,37 +617,5 @@ describe('[codexDev.review] 👤 2026-09-26 20:5x 「opus 를 astra 로 대체 �
     assert.deepEqual(at({ sprint: '  2-1-a: review\n', stories: { '2-1-a': risky } }, CFG).queue.batches[0].models, { dev: ASTRA, review: 'opus' })
     assert.deepEqual(at({ sprint: '  2-1-b: backlog\n', stories: {} }, CFG).queue.batches[0].models, { dev: ASTRA, review: 'opus' })
     assert.deepEqual(at({ sprint: '  2-1-c: review\n', stories: { '2-1-c': story() } }, CFG).queue.batches[0].models, { review: 'opus' })
-  })
-})
-
-// ── 2026-12-22 Baroos done 0건 판정 「편성은 증폭기」 — 회수 배치는 dev 뒤 같은 배치에서 리뷰한다 ─────────────────────
-describe('[회수 = dev+review] 2026-12-22 — 회수도 같은 배치에서 리뷰(exit 8 → 다음 편성 재검수의 한 바퀴를 없앤다)', () => {
-  const at = (fx, config) => plan({ ...fixture(fx), config, max: 12, today: '2026-08-26' })
-  it('회수 = [dev, review] + force · 신규·마감 재검수는 그대로', () => {
-    const rec = at({ sprint: '  2-1-a: review\n', stories: { '2-1-a': story({ findings: '- [ ] [Review][Patch] a' }) } }, CONFIG)
-    assert.deepEqual(rec.queue.batches[0].stages, ['dev', 'review'])
-    assert.equal(rec.queue.batches[0].force, true)
-    assert.deepEqual(at({ sprint: '  2-1-b: backlog\n', stories: {} }, CONFIG).queue.batches[0].stages, ['create', 'dev', 'review'])
-    assert.deepEqual(at({ sprint: '  2-1-c: review\n', stories: { '2-1-c': story() } }, CONFIG).queue.batches[0].stages, ['review'])
-  })
-  it('회수 리뷰어 = 프로젝트가 적은 models.recovery.review 그대로(codex 로 덮지 않는다) · dev ≠ review', () => {
-    const SOL = 'codex:gpt-5.6-sol'
-    const cfg = { ...CONFIG, exhaustedModels: [], models: { ...CONFIG.models, recovery: { dev: 'opus', review: SOL } },
-      providers: { claude: { enabled: true, max: 4 }, codex: { enabled: true, max: 3, roles: ['review', 'dev'], reviewKinds: ['new', 'closeout'] } } }
-    const rec = at({ sprint: '  2-1-a: review\n', stories: { '2-1-a': story({ findings: '- [ ] [Review][Patch] a' }) } }, cfg)
-    assert.deepEqual(rec.queue.batches[0].models, { dev: 'opus', review: SOL }, JSON.stringify(rec.queue.batches[0]))
-  })
-})
-
-describe('[회수 = dev+review · sol 6.2 M4] 리뷰 총량 상한에 닿은 회수는 종전처럼 dev 만(사람 질문으로 막지 않는다)', () => {
-  it('reviewsTotal ≥ 상한 + 회수 → stages 에서 review 를 뺀다 · 마감 재검수는 종전대로 자율 한계 질문', () => {
-    const rounds = Array.from({ length: 6 }, (_, i) => `### Review Findings — ${i + 1}차 (2026-12-0${i + 1})\n- x`).join('\n')
-    const cfg = { ...CONFIG, autonomy: { mode: 'full', maxReviewRoundsPerStory: 2, maxReplansPerStory: 2 } }
-    const rec = plan({ ...fixture({ sprint: '  2-1-a: in-progress\n', stories: { '2-1-a': story({ tasks: '- [ ] T1 남은 일', findings: rounds }) } }), config: cfg, max: 12, today: '2026-08-26' })
-    const b = rec.queue.batches.find((x) => x.stories.includes('2-1-a'))
-    assert.ok(b, JSON.stringify(rec.queue._편성.excluded))
-    assert.ok(!b.stages.includes('review'), JSON.stringify(b.stages))
-    assert.ok(b.stages.includes('dev'))
-    assert.match(JSON.stringify(rec.queue._편성.picked.find((p) => p.key === '2-1-a')), /리뷰 총량 상한 6\/6/)
   })
 })

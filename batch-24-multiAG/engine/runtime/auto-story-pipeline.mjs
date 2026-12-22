@@ -96,7 +96,7 @@ import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds, recoveryReviewPromotion } from '../story-ledger.mjs';
 import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath, RECHECK_RULE, TEST_FINDING_RULE, parseFileListLoose, entryMatches, pathHasStoryKey } from './review-scope.mjs';
+import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
@@ -836,19 +836,19 @@ const AUTO_REVIEW = FULL ? " [자율운전] Decision 을 남길 때는 각 Decis
 // 리뷰 정책 문단(👤 2026-09-07 「리뷰 횟수 최적화」 · 09-01 리뷰 라운드 중단 지침 ②③④ 의 집행판 — Codex 지시문(providers/codex.mjs)과 같은 4원칙).
 // 종전 지시문은 「적대적으로」뿐이라 리뷰어가 매 라운드 취향·스타일 지적 10~20건을 만들었고(11-6 6차 · 11-7 11차), 심각도 표기가 없어
 // 엔진이 high 와 low 를 구분하지 못했다(열린 Patch 100건 중 표기 5건 실측).
-const REVIEW_POLICY = (s, fullRef = '') => {
+const REVIEW_POLICY = (s) => {
   let n = 1;
   try { const sf = findStoryFile(s); if (sf) n = countReviewRounds(readFileSync(sf, "utf8")).reviewsAll + 1; } catch { /* 스토리 없음 = 1차 */ }
   const tail = deferTailFromRound > 0
     ? `${deferTailFromRound}차부터 엔진이 high 가 아닌 Patch 를 자동 이월(⏭️ Defer · 이월 금지 5범주 제외)하고 done 을 허용한다 — ${n >= deferTailFromRound ? "지금이 그 라운드다: " : ""}정말 막아야 할 것만 high 로 낸다.`
     : "꼬리 이월 정책은 꺼져 있다.";
-  const again = n >= 2 ? ` ${RECHECK_RULE}${fullRef ? ` 이번 리뷰 diff 는 직전 리뷰 이후 변경분이다(스토리 전체 = ${fullRef} — 직전 지적 해소 확인에 필요한 파일만 직접 연다).` : ''}` : '';
-  return `${again} [리뷰 정책 · 2026-09-07] 이 스토리는 ${n}차 리뷰다. ① 정확성·명시 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만 \`- [ ] [Review][Patch][high|medium|low] <제목> [file:line] — <상세>\` 또는 \`- [ ] [Review][Decision] …\` 으로 낸다 — 심각도 표기는 필수(high = AC 실패·데이터 오염·사용자 차단 · 표기 없는 Patch 는 medium 으로 본다). ② 취향·스타일·과잉 방어·리팩터링 제안은 \`- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)\` 로 적는다. ③ 이번 diff 가 만든 회귀가 아닌 기존 문제는 \`- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing\` 으로 분리한다. ④ 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 지적은 Patch/Decision 으로 내되 **심각도를 high 로 매기고 줄 끝에 \`[5범주]\` 표식을 붙인다**(엔진은 이 표식·해당 파일 경로·5범주 어휘 중 하나만 있어도 이월하지 않는다 — 에둘러 쓰지 말고 범주를 그대로 적어라). ${TEST_FINDING_RULE} ⑤ 발견 0건이면 억지로 만들지 말고 \`- ✅ Clean review — 발견 0건\` 한 줄만 남긴다. ⑥ ${tail} ⑦ 이번 라운드 기록은 스토리 파일 Tasks 절 안에 **반드시 새 헤딩 \`### Review Findings — ${n}차 (${today()} · bmad-code-review)\`** 을 열고 그 아래에 적는다 — 엔진이 이 헤딩으로 라운드를 세고 꼬리 정책을 적용한다(헤딩 없이 기존 절에 덧붙이면 라운드가 0 으로 남아 상한·이월이 작동하지 않는다 · 2-25 실사고).`;
+  const again = n >= 2 ? ' [재검토 규율] 앞선 라운드를 먼저 읽는다. 새로 내는 Patch 는 앞선 지적이 실제로 안 고쳐진 것 · 이번 수리가 만든 회귀 · high(이월 금지 5범주 포함)뿐이다 — 앞선 라운드에 없던 medium·low 는 Optional 로 적는다. 새 중대 결함(high)은 몇 차든 반드시 낸다.' : '';
+  return `${again} [리뷰 정책 · 2026-09-07] 이 스토리는 ${n}차 리뷰다. ① 정확성·명시 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만 \`- [ ] [Review][Patch][high|medium|low] <제목> [file:line] — <상세>\` 또는 \`- [ ] [Review][Decision] …\` 으로 낸다 — 심각도 표기는 필수(high = AC 실패·데이터 오염·사용자 차단 · 표기 없는 Patch 는 medium 으로 본다). ② 취향·스타일·과잉 방어·리팩터링 제안은 \`- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)\` 로 적는다. ③ 이번 diff 가 만든 회귀가 아닌 기존 문제는 \`- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing\` 으로 분리한다. ④ 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 지적은 Patch/Decision 으로 내되 **심각도를 high 로 매기고 줄 끝에 \`[5범주]\` 표식을 붙인다**(엔진은 이 표식·해당 파일 경로·5범주 어휘 중 하나만 있어도 이월하지 않는다 — 에둘러 쓰지 말고 범주를 그대로 적어라). ⑤ 발견 0건이면 억지로 만들지 말고 \`- ✅ Clean review — 발견 0건\` 한 줄만 남긴다. ⑥ ${tail} ⑦ 이번 라운드 기록은 스토리 파일 Tasks 절 안에 **반드시 새 헤딩 \`### Review Findings — ${n}차 (${today()} · bmad-code-review)\`** 을 열고 그 아래에 적는다 — 엔진이 이 헤딩으로 라운드를 세고 꼬리 정책을 적용한다(헤딩 없이 기존 절에 덧붙이면 라운드가 0 으로 남아 상한·이월이 작동하지 않는다 · 2-25 실사고).`;
 };
 const prompts = {
   create: (s) => `/bmad-create-story ${s}\n\n${GUARD} 스토리 스펙(AC·파일 그라운딩)을 작성·저장하고 종료.`,
   dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}`,
-  review: (s, excluded = [], fullRef = '') => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s, fullRef)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
+  review: (s, excluded = []) => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
   // replan — 시니어 개발 기획자 재계획(자율운전 · 2026-09-03). 스토리 md·인박스·sprint-status 만 쓴다(코드 0줄).
   replan: (s) => [
     `[REPLAN] 스토리 ${s} 재계획 — 너는 시니어 개발 기획자다. 결정이 필요한 항목은 스스로 판단해 기록하고(사람은 인박스에서 사후 확인한다) 스토리 파일(_bmad-output/implementation-artifacts/${s}*.md)을 갱신하라. 코드는 고치지 않는다.`,
@@ -938,32 +938,6 @@ function scopeReviewFiles(story, storyFile, files, ownOnly = false) {
   }
 }
 
-/** 2차 이상 재검수의 기준점(2026-12-22) — 스토리 md 의 리뷰 라운드 수(reviewsAll)가 지금 값에 **처음 닿은 커밋**의 부모. git 을 읽는다.
- *  헤딩 글자 검색(git log -S)이 아니라 라운드 수로 찾는다 — 헤딩 문구를 나중에 고친 커밋이나 문서상 위치(Tasks 절 끝 삽입)에 끌려가지 않는다(sol 6.2 H6·M1).
- *  null = 리뷰 기록 없음(1차) · 지금 라운드가 아직 커밋 안 됨 · 그 커밋이 baseline 보다 앞이거나 같음 · git 오류(전부 종전 범위로). */
-function sinceLastReviewBase(story, storyFile, base) {
-  try {
-    const n = countReviewRounds(readFileSync(storyFile, "utf8")).reviewsAll;
-    if (!n) return null;
-    const path = rel(storyFile).replace(/\\/g, "/");
-    let commit = "";
-    for (const c of splitLines(git(["log", "--format=%H", "-n", "300", "--", storyFile]).out)) { // 최신 → 과거
-      const t = git(["show", `${c}:${path}`]);
-      if (t.code !== 0 || countReviewRounds(t.out).reviewsAll < n) break;
-      commit = c;
-    }
-    if (!commit) return null;
-    const p = git(["rev-parse", "--verify", "-q", `${commit}^`]);
-    const parent = p.code === 0 ? p.out.trim() : "";
-    if (!parent || parent.startsWith(base) || base.startsWith(parent)) return null;
-    if (git(["merge-base", "--is-ancestor", base, parent]).code !== 0) return null; // baseline 뒤여야 좁히는 의미가 있다
-    return { base: parent, commit, rounds: n };
-  } catch (e) {
-    note(`⚠ [${story}] review: 직전 리뷰 기준점 찾기 실패(${e?.message ?? e}) — 종전 범위로 리뷰한다`);
-    return null;
-  }
-}
-
 function collectReviewDiff(story, storyFile, scoped) {
   let excludedByOwner = [], excludedOutside = [], owners = [], strict = false;
   // 이번 단계의 변경 파일 → 남길 집합(scoped=false 면 전부) · ownOnly = 커밋된 라운드(baseline..HEAD)는 자기 File List 로 한정(2026-11-12 7-23)
@@ -999,15 +973,10 @@ function collectReviewDiff(story, storyFile, scoped) {
   }
   diff += untrackedDiff; files.push(...untrackedFiles);
   let targetRef = `워킹트리 vs HEAD(${headSha().slice(0, 7)})`;
-  let fullRef = ""; // 2차 이상 재검수에서 범위를 좁혔을 때만 — 스토리 전체 범위(baseline..HEAD) 표기
   // (2026-12-17 BarosBid 2-5 R9 실사고) 구현이 STOP 보존 커밋으로 먼저 커밋되고 워킹트리엔 문서(_bmad-output/**)만 남으면
   // 종전엔 「워킹트리 vs HEAD」 문서 3개만 리뷰로 가 구현 5파일이 빠졌다(7·8차 같은 지적 반복) — 이때도 baseline 부터 워킹트리까지 본다.
   const docsOnly = files.length > 0 && files.every((f) => isSharedDocPath(f));
-  // (2026-12-22 sol 6.2 H5) 회수 배치(dev+review)의 리뷰는 워킹트리만 보면 앞서 STOP 보존 커밋으로 착지한 회수 변경(리뷰를 한 번도 안 받은 것)이 빠진다 —
-  // 종전엔 회수가 dev 단독이라 다음 편성의 마감 재검수가 커밋된 범위 전체를 봤다. 회수는 기준점(직전 리뷰 이후 · 없으면 baseline)부터 워킹트리까지 본다.
-  const recoveryWide = batchKind === "recovery" && Boolean(diff.trim()) && !docsOnly;
-  const toWorktree = docsOnly || recoveryWide;
-  if ((!diff.trim() || toWorktree) && storyFile) {
+  if ((!diff.trim() || docsOnly) && storyFile) {
     // 이미 커밋된 라운드(재검수 등) — 스토리 frontmatter 의 baseline_commit 부터 HEAD 까지. 폴백 경로도 같은 규율이다
     // (종전에는 여기서 마스킹 **이후**에 원문 diff 로 덮어써 `sk-…`·URL 자격증명이 그대로 나갔다).
     // baseline_commit 이 없으면 그 스토리 파일을 처음 추가한 커밋의 부모를 쓴다 — 스토리 작업은 파일 등재 뒤에만 생기므로 그 부모..HEAD 가
@@ -1022,61 +991,41 @@ function collectReviewDiff(story, storyFile, scoped) {
       }
     }
     if (base && git(["cat-file", "-e", `${base}^{commit}`]).code === 0) {
+      const range = docsOnly ? base : `${base}..HEAD`; // 문서만 남은 워킹트리 = baseline 부터 워킹트리까지(그 문서 변경도 함께)
       const first = { diff, files, excludedByOwner, excludedOutside, owners };
+      excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
+      const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]).out).filter((f) => !isLedgerPath(f));
+      keep = narrow(committed, true);
+      names = committed.filter((f) => keep.has(f));
+      // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
+      // 다른 스토리 변경이 대부분이라 본문을 싣지 않고 표식만 — 필수 열람 대상도 아니다(isSharedDocPath · 직접 열어 확인).
+      // 범위 안 본문이 비면(공용 문서만 남음 등) 종전 경로로 — 리뷰 대상 없음 STOP 을 새로 만들지 않는다.
       const own = storyFile ? rel(storyFile) : "";
-      // b 부터(문서만 남은 워킹트리면 b..워킹트리 · 아니면 b..HEAD) 범위를 계산한다 — 바깥 변수는 고르지 않은 시도가 덮지 않게 결과로만 돌려준다.
-      const fromBase = (b) => {
-        const range = toWorktree ? b : `${b}..HEAD`; // 문서만 남은 워킹트리 · 회수 = 기준점부터 워킹트리까지(미커밋 변경도 함께)
-        excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
-        const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]).out).filter((f) => !isLedgerPath(f));
-        const kept = narrow(committed, true);
-        const nm = committed.filter((f) => kept.has(f));
-        // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
-        // 다른 스토리 변경이 대부분이라 본문을 싣지 않고 표식만 — 필수 열람 대상도 아니다(isSharedDocPath · 직접 열어 확인).
-        // 범위 안 본문이 비면(공용 문서만 남음 등) 종전 경로로 — 리뷰 대상 없음 STOP 을 새로 만들지 않는다.
-        const scopedDiff = strict ? trackedDiffForPaths(nm.filter((f) => !isSharedDocPath(f, own)), range) : "";
-        let d;
-        if (scopedDiff.trim()) {
-          const shared = nm.filter((f) => isSharedDocPath(f, own));
-          d = scopedDiff;
-          const marks = [
-            ...shared.map((f) => `[공용 기록 문서 — 커밋된 라운드라 다른 스토리 변경이 섞여 본문 생략 · 필요하면 직접 열어 확인: ${f}]`),
-            ...(excludedOutside.length || excludedByOwner.length ? [`[리뷰 범위 밖 — 커밋된 라운드: File List 밖 ${excludedOutside.length}건 · 다른 활성 스토리 소유 ${excludedByOwner.length}건 본문 생략]`] : []),
-          ];
-          if (marks.length) d = `${marks.join("\n")}\n${d}`;
-        } else {
-          d = !scoped || nm.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
-        }
-        let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
-        if (toWorktree) {
-          if (!r.diff.trim()) r = { ...first, targetRef: recoveryWide ? targetRef : `${b.slice(0, 7)}..HEAD` }; // 넓혀도 비면 종전 diff 그대로(새 STOP 금지)
-          else {
-            r.diff += untrackedDiff; r.files.push(...untrackedFiles.filter((f) => !r.files.includes(f)));
-            r.targetRef = `${b.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 ${recoveryWide ? "변경" : "문서"})`;
-          }
-        }
-        return r;
-      };
-      // (2026-12-22 Baroos done 0건 · 공통 원인) 2차 이상 재검수는 **직전 리뷰 이후 변경분**만 diff 로 준다 — 종전엔 매 라운드 baseline..HEAD 전체
-      // (slots.log 5건 모두 709ca8c..HEAD)를 다시 읽어 지적이 라운드마다 한 겹씩 깊어졌다. 기준점 = 마지막 리뷰 헤딩을 처음 들인 커밋의 부모
-      // (그 리뷰 기록과 같은 커밋에 든 회수 변경도 덮는다). 못 찾거나 baseline 보다 앞이거나 좁힌 범위에 구현 변경이 없으면 종전 전체 범위(fail-open).
-      const round = scoped ? sinceLastReviewBase(story, storyFile, base) : null;
-      let picked = null;
-      if (round) {
-        const r = fromBase(round.base);
-        if (r.diff.trim() && r.files.some((f) => !isSharedDocPath(f) && !isRunnerToolingPath(f))) { // 구현 변경(_bmad-output·러너 엔진 사본 밖)이 있어야 — 아니면 전체 범위(sol 6.2 M2)
-          picked = { ...r, fullRef: `${base.slice(0, 7)}..HEAD` };
-          note(`[${story}] review: 2차 이상 재검수 — 직전 리뷰(${round.rounds}차까지 기록된 커밋 ${round.commit.slice(0, 7)}) 이후 변경분 ${r.targetRef} 만 리뷰한다(스토리 전체 ${base.slice(0, 7)}..HEAD)`);
-        } else note(`[${story}] review: 직전 리뷰(${round.commit.slice(0, 7)}) 이후 구현 변경이 없다 — 종전 전체 범위(${base.slice(0, 7)}..HEAD)로 리뷰한다`);
+      const scopedDiff = strict ? trackedDiffForPaths(names.filter((f) => !isSharedDocPath(f, own)), range) : "";
+      if (scopedDiff.trim()) {
+        const shared = names.filter((f) => isSharedDocPath(f, own));
+        diff = scopedDiff;
+        const marks = [
+          ...shared.map((f) => `[공용 기록 문서 — 커밋된 라운드라 다른 스토리 변경이 섞여 본문 생략 · 필요하면 직접 열어 확인: ${f}]`),
+          ...(excludedOutside.length || excludedByOwner.length ? [`[리뷰 범위 밖 — 커밋된 라운드: File List 밖 ${excludedOutside.length}건 · 다른 활성 스토리 소유 ${excludedByOwner.length}건 본문 생략]`] : []),
+        ];
+        if (marks.length) diff = `${marks.join("\n")}\n${diff}`;
+      } else {
+        diff = !scoped || names.length ? dropOwned(trackedDiffExcludingSensitive(committed, range)) : "";
       }
-      if (!picked) picked = fromBase(base);
-      ({ diff, files, targetRef, excludedByOwner, excludedOutside, owners } = picked);
-      fullRef = picked.fullRef ?? "";
-      if (docsOnly && picked.targetRef.includes("워킹트리")) note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
-      if (recoveryWide && picked.targetRef.includes("워킹트리")) note(`[${story}] review: 회수 배치 — 앞서 커밋된 회수 변경도 함께 ${targetRef} 를 리뷰한다`);
+      files = names.filter((f) => !isSensitivePath(f));
+      targetRef = `${base.slice(0, 7)}..HEAD`;
+      if (docsOnly) {
+        if (!diff.trim()) ({ diff, files, excludedByOwner, excludedOutside, owners } = first); // 넓혀도 비면 종전 문서 diff 그대로(새 STOP 금지)
+        else {
+          diff += untrackedDiff; files.push(...untrackedFiles.filter((f) => !files.includes(f)));
+          targetRef = `${base.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 문서)`;
+          note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
+        }
+      }
     }
   }
-  return { diff, files, targetRef, excludedByOwner, excludedOutside, owners, fullRef };
+  return { diff, files, targetRef, excludedByOwner, excludedOutside, owners };
 }
 
 function prepareReviewDiff(story) {
@@ -1091,7 +1040,7 @@ function prepareReviewDiff(story) {
   if (r.excludedByOwner.length) note(`[${story}] review: ${summarizeExcluded(r.excludedByOwner)}`);
   if (r.excludedOutside.length) note(`[${story}] review: 커밋된 라운드 — 이 스토리 File List 밖 ${r.excludedOutside.length}건 범위 제외(${r.excludedOutside.slice(0, 20).join(", ")}${r.excludedOutside.length > 20 ? ` 외 ${r.excludedOutside.length - 20}건` : ""})`);
   let { diff, files } = r;
-  const { targetRef, excludedByOwner, owners, fullRef = "" } = r;
+  const { targetRef, excludedByOwner, owners } = r;
   files = files.filter((f) => !f.includes("auto-pipeline-logs/"));
   // 러너 엔진 사본(tools/auto/**)은 스토리 코드가 아니다 — 범위·diff 에서 빼고 표식만 남긴다(2026-10-06 열람 근거 미달 실사고).
   const tooling = files.filter(isRunnerToolingPath);
@@ -1106,10 +1055,8 @@ function prepareReviewDiff(story) {
   diff = redactSecrets(diff); // 최종 확정본에 한 번 더(자름·표식 삽입 뒤 남은 값 0 을 보장)
   const empty = !diff.trim();
   writeFileSync(diffFile, diff || "(변경 없음)\n");
-  return { diffFile, files, targetRef, empty, excludedByOwner, owners, fullRef };
+  return { diffFile, files, targetRef, empty, excludedByOwner, owners };
 }
-/** 자기 스토리 소유 경로인가(File List · 경로의 스토리 키) — 「다른 스토리 소관」 이관 금지 판정(2026-12-22 sol 6.2 H4). */
-const ownPathOf = (md, storyKey) => { const own = parseFileListLoose(md) ?? []; return (p) => own.some((e) => entryMatches(e, p)) || pathHasStoryKey(p, storyKey); };
 const reviewRoundOf = (md) => countReviewRounds(md).reviewsAll; // 모든 리뷰어 라운드(골격 앵커 제외 · RESET 무관) — 헤딩 번호가 이어진다
 
 /** (#13) 인박스가 없을 때 만드는 안전한 기본 형식 — 사람이 읽는 단일 창구의 최소 골격.
@@ -1150,8 +1097,7 @@ function applyCodexReview(story, res, w) {
   // (👤 2026-09-07 리뷰 꼬리 정책) N차 이상이면 high 가 아닌 열린 Patch 를 ⏭️ Defer 로 닫는다(이월 금지 5범주 제외 · review-tail.mjs).
   // **삽입 전 렌더 블록**에 적용한다 — insertReviewFindings 는 Tasks 절 끝에 넣으므로 파일 순서상 마지막 리뷰가 아닐 수 있다(Codex 교차리뷰 1차 M3).
   // (2026-10-02) [다른 스토리 소관: …] 표식 지적은 이 스토리 몫이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 deferred-work 에 이관한다
-  const foreign = routeForeignFindings(r.block, { date: today(), ownerOf: (p) => ownerOfPath(ri.owners ?? [], p), isOwn: ownPathOf(md, storyKey) });
-  if (foreign.reopened?.length) note(`[${story}][CODEX][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로 — 이관하지 않고 이 스토리의 열린 지적으로 둔다(${foreign.reopened.join(", ")})`);
+  const foreign = routeForeignFindings(r.block, { date: today(), ownerOf: (p) => ownerOfPath(ri.owners ?? [], p) });
   if (foreign.closed.length) note(`[${story}][CODEX][REVIEW] 다른 스토리 소관 ${foreign.closed.length}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(", ")})`);
   const tail = applyReviewTailBlock(foreign.text, { round: reviewRoundOf(md) + 1, fromRound: deferTailFromRound, date: today(), story: storyKey, noDeferPaths });
   if (tail.applied) note(`[${story}][CODEX][REVIEW] 리뷰 꼬리 정책 — ${tail.why}`);
@@ -1294,7 +1240,7 @@ function prepareWorker(stage, story, variant) {
       schemaPath = CODEX_REVIEW_SCHEMA;
       transient.push(d.diffFile);
       reviewInputs = { storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, excludedByOwner: d.excludedByOwner, owners: d.owners };
-      prompt = codexReviewPrompt({ story, storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, targetRef, excludedByOwner: d.excludedByOwner, round: reviewRoundOf(storyFile ? readFileSync(storyFile, "utf8") : "") + 1, fullRef: d.fullRef ?? "" });
+      prompt = codexReviewPrompt({ story, storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, targetRef, excludedByOwner: d.excludedByOwner });
     } else if (role === "repair") {
       prompt = codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD });
     } else {
@@ -1320,7 +1266,7 @@ function prepareWorker(stage, story, variant) {
   const reviewDiff = role === "review" ? prepareReviewDiff(story) : null; // 지시문에 「범위 밖으로 뺀 파일」을 싣기 위해 먼저 만든다
   let prompt = role === "repair"
     ? codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD })
-    : prompts[stage](story, reviewDiff?.excludedByOwner ?? [], reviewDiff?.fullRef ?? '');
+    : prompts[stage](story, reviewDiff?.excludedByOwner ?? []);
   // --settings pipeline-settings.json = nested 인스턴스에만 commit/push/파괴 deny 적용
   // (사람의 settings.json은 deny-free → 대화형 커밋 자유). 엔진 no-commit 가드레일 이중 방어.
   // 👤 2026-11-29 위험 7 이상 구현(dev·repair)만 --effort high — 기준은 라우터와 같은 routedProfile(storyRisk) 하나.
@@ -1483,11 +1429,7 @@ function runClaude(stage, story, variant = null) {
     // 쓰기 순서 = 이월 원장 → 스토리(원장 기록이 실패하면 줄은 열린 채 남는다 — 그래도 표식 줄은 계수에서 빠진다).
     let foreignClosed = 0;
     if (sfTail && postOk) {
-      const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p), isOwn: ownPathOf(mdTail, basename(sfTail, '.md')) });
-      if (foreign.reopened?.length) {
-        note(`[${story}][CLAUDE][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로 — 이관하지 않고 열린 지적으로 둔다(${foreign.reopened.join(', ')})`);
-        if (!foreign.closed.length) { writeFileSync(sfTail, foreign.text); mdTail = foreign.text; }
-      }
+      const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p) });
       if (foreign.closed.length) {
         try {
           writeFileSync(deferredWorkFile, appendForeignDeferred(deferredWorkBase(), { storyKey: basename(sfTail, '.md'), date: today(), source: 'bmad-code-review', items: foreign.closed }));
