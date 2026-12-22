@@ -121,18 +121,19 @@ describe('[review-scope] 계수 — [다른 스토리 소관] 표식 줄은 열�
     assert.equal(openFindings(MD, 'Patch'), 1)
     assert.equal(openFindings(MD, 'Decision'), 0)
   })
-  it('routeForeignFindings — 원장 가드 형식으로 닫고(소유·날짜) 5범주·high 는 guarded · 이 스토리 줄은 그대로', () => {
+  it('routeForeignFindings — 원장 가드 형식으로 닫고(소유·날짜) 5범주·high 는 guarded · 이 스토리 줄은 그대로 · (12-23 H4) 소유 미상은 닫지 않고 열어 둔다', () => {
     const r = routeForeignFindings(MD, { date: '2026-10-03', ownerOf: owners })
-    assert.equal(r.closed.length, 3)
+    assert.equal(r.closed.length, 2)
     assert.deepEqual(r.closed.map((c) => [c.path, c.owner, c.guarded]), [
       ['src/pages/ContractsPage.tsx', '4-20-contracts', true],
       ['src/pages/TicketsPage.tsx', '1-53-tickets', true],
-      ['src/x.ts', '소유 미상', false],
     ])
+    assert.deepEqual(r.reopened, ['src/x.ts'])
+    assert.match(r.text, /^- \[ \] \[Review\]\[Patch\]\[low\] 사소한 것 \[소유 미상 — 이관 보류: src\/x\.ts\]$/m)
     assert.match(r.text, /^- \[x\] ~~\[Review\]\[Patch\]\[high\] \[다른 스토리 소관: src\/pages\/ContractsPage\.tsx\] 계약 화면 정렬 .*~~ — ⏭️ 다른 스토리 소관: src\/pages\/ContractsPage\.tsx\(이관 · 소유 4-20-contracts · 2026-10-03\)$/m)
     for (const l of r.text.split('\n').filter((x) => /^- \[x\] .*\[Review\]/.test(x))) assert.ok(/~~|✅|⏭️|❌/.test(l), `닫힘 기호 없음: ${l}`)
     assert.match(r.text, /^- \[ \] \[Review\]\[Patch\]\[medium\] 이 스토리 결함/m)
-    assert.equal(countOpenFindings(r.text, 'Patch'), 1)
+    assert.equal(countOpenFindings(r.text, 'Patch'), 2, '이 스토리 줄 + 소유 미상으로 열어 둔 줄')
     assert.equal(routeForeignFindings(r.text, { date: '2026-10-04', ownerOf: owners }).closed.length, 0, '닫힌 줄은 다시 만지지 않는다')
   })
   it('리뷰 꼬리 정책은 표식 줄을 이 스토리 몫으로 이월하지 않는다', () => {

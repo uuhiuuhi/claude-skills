@@ -487,71 +487,41 @@ describe('[engine-e2e][문서만 남은 워킹트리] 구현이 이미 커밋됐
   })
 })
 
-// ── 2026-12-22 Baroos done 0건 판정(공통 원인) — 2차 이상 재검수가 매 라운드 baseline..HEAD 전체(709ca8c..HEAD)를 다시 읽어 지적이 깊어졌다 ──
-describe('[engine-e2e][재검수 범위] 2차 이상은 직전 리뷰 이후 변경분만 리뷰한다 · 못 좁히면 종전 전체 범위', { timeout: 180_000 }, () => {
-  // 1차 구현(r1) 커밋 → 1차 리뷰 기록 커밋 → 회수 구현(r2) 커밋(STOP 보존) — 워킹트리 clean = 커밋된 라운드
-  const setup = ({ recoveryTouchesCode = true } = {}) => {
+// ── 2026-12-22 Baroos done 0건 판정 → 12-23 sol 6.2 재확인 H5: 2차 이상 재검수를 「직전 리뷰 이후」로 좁히면 STOP 되돌림이 상쇄될 수 있어 끈다 ──
+// 수렴은 재검토 규율(RECHECK_RULE)과 시험 전용 지적 medium 이 맡는다. 리뷰가 실제로 읽은 스냅샷을 기록하는 구조가 생기기 전까지는 전체 범위.
+describe('[engine-e2e][재검수 범위] 2차 이상도 전체 범위(baseline..)를 리뷰한다 · 지시문엔 2차 규율', { timeout: 180_000 }, () => {
+  it('1차 구현(r1)과 회수 변경(r2)이 모두 리뷰 diff 에 실린다 · 「직전 리뷰 이후 변경분」 표기 없음 · 2차 규율 문단', () => {
     const fx = makeFixture()
     const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
     const md = join(fx.art, '2-1-a.md')
     writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\n')
     writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1'))
     ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 구현 — 2-1-a']), 'commit')
-    writeFileSync(md, readFileSync(md, 'utf8').replace('- [x] T1 구현\n', '- [x] T1 구현\n\n### Review Findings — 1차 (2026-12-20 · bmad-code-review)\n\n- [ ] [Review][Patch][medium] r1 경계 누락 [src/a.ts:1] — 상세\n'))
-    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 리뷰 기록 — 2-1-a']), 'commit')
-    if (recoveryTouchesCode) writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const r2 = 2\n')
-    writeFileSync(md, readFileSync(md, 'utf8').replace('- [ ] [Review][Patch][medium] r1 경계 누락 [src/a.ts:1] — 상세', '- [x] ~~[Review][Patch][medium] r1 경계 누락 [src/a.ts:1] — 상세~~ — ✅ 해소(2026-12-21 · Task 1)'))
-    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 2-1-a 회수']), 'commit')
-    return { fx, base }
-  }
-  it('회수 변경(r2)만 + 로 실린다 · 1차 구현(r1)은 + 로 다시 실리지 않는다 · 지시문에 2차 규율과 스토리 전체 범위', () => {
-    const { fx, base } = setup()
+    writeFileSync(md, readFileSync(md, 'utf8').replace('- [x] T1 구현\n', '- [x] T1 구현\n\n### Review Findings — 1차 (2026-12-20 · bmad-code-review)\n\n- [x] ~~[Review][Patch][medium] r1 경계 누락 [src/a.ts:1] — 상세~~ — ✅ 해소(2026-12-21 · Task 1)\n'))
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const r2 = 2\n')
+    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 리뷰 기록 + 회수 r2(같은 커밋)']), 'commit')
     const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'] })
     assert.equal(r.status, 0, r.out.slice(-2000))
-    assert.match(r.reviewDiff, /^\+export const r2 = 2/m, '회수 변경분이 리뷰 diff 에 없다')
-    assert.ok(!/^\+export const r1 = 1/m.test(r.reviewDiff), '1차 구현이 2차 리뷰 diff 에 + 로 다시 실렸다(전체 범위 재검수)')
-    assert.match(r.log('run-summary.log'), /2차 이상 재검수 — 직전 리뷰\(1차까지 기록된 커밋 [0-9a-f]{7}\) 이후 변경분/)
+    assert.match(r.reviewDiff, /^\+export const r1 = 1/m, '전체 범위가 아니다')
+    assert.match(r.reviewDiff, /^\+export const r2 = 2/m)
+    assert.ok(!/직전 리뷰 이후 변경분/.test(r.prompt + r.log('run-summary.log')), '좁힌 범위 흔적')
     assert.match(r.prompt, /이 리뷰는 2차다/)
-    assert.match(r.prompt, /직전 리뷰 이후 변경분\*\*이다\(스토리 전체 범위 = /)
-    assert.ok(r.prompt.includes(`${base.slice(0, 7)}..HEAD`), '스토리 전체 범위 표기가 없다')
     assert.match(r.prompt, /\[재검토 규율 · 2차 이상\]/)
-  })
-  it('직전 리뷰 이후 구현 변경이 없으면(문서만) 종전 전체 범위(baseline..HEAD)로 — 리뷰 대상 없음 STOP 을 만들지 않는다', () => {
-    const { fx } = setup({ recoveryTouchesCode: false })
-    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'] })
-    assert.equal(r.status, 0, r.out.slice(-2000))
-    assert.match(r.reviewDiff, /^\+export const r1 = 1/m, '전체 범위로 돌아가지 않았다')
-    assert.match(r.log('run-summary.log'), /이후 구현 변경이 없다 — 종전 전체 범위/)
-    assert.ok(!/리뷰 대상 diff 가 비어/.test(r.out))
   })
 })
 
-describe('[engine-e2e][재검수 범위 · sol 6.2 회수] 헤딩 정정 커밋에 끌려가지 않는다(H6) · 회수 배치는 앞서 보존된 회수 커밋까지 본다(H5)', { timeout: 240_000 }, () => {
-  const base1 = () => {
+describe('[engine-e2e][재검수 범위 · sol 6.2] 회수 배치는 앞서 보존된 회수 커밋까지 본다(H5) · 기준점 검증(12-23 H6)', { timeout: 300_000 }, () => {
+  const base1 = ({ baseline = null } = {}) => {
     const fx = makeFixture()
-    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    const base = baseline ?? git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
     const md = join(fx.art, '2-1-a.md')
     writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\n')
     writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1'))
     ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 구현']), 'commit')
-    writeFileSync(md, readFileSync(md, 'utf8').replace('- [x] T1 구현\n', '- [x] T1 구현\n\n### Review Findings — 1차 (2026-12-20 · bmad-code-review)\n\n- [x] ~~[Review][Patch][medium] r1 경계 [src/a.ts:1] — 상세~~ — ✅ 해소(2026-12-21 · Task 1)\n'))
-    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '1차 리뷰 기록']), 'commit')
     writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const rA = 2\n')
     ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 회수 A']), 'commit')
     return { fx, md }
   }
-  it('H6: 리뷰 헤딩의 날짜를 나중에 고친 커밋이 있어도 회수 A 가 2차 diff 에 남는다', () => {
-    const { fx, md } = base1()
-    writeFileSync(md, readFileSync(md, 'utf8').replace('1차 (2026-12-20 · bmad-code-review)', '1차 (2026-12-20 · bmad-code-review · 정정)'))
-    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', '헤딩 정정']), 'commit')
-    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const rA = 2\nexport const rB = 3\n')
-    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 회수 B']), 'commit')
-    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'] })
-    assert.equal(r.status, 0, r.out.slice(-2000))
-    assert.match(r.reviewDiff, /^\+export const rA = 2/m, '헤딩 정정 커밋이 기준점을 뒤로 밀어 회수 A 가 빠졌다')
-    assert.match(r.reviewDiff, /^\+export const rB = 3/m)
-    assert.ok(!/^\+export const r1 = 1/m.test(r.reviewDiff), '1차 구현은 다시 + 로 실리지 않는다')
-  })
   it('H5: 회수 배치(--batch-kind recovery)의 리뷰 = 앞서 보존된 회수 커밋 A + 미커밋 회수 B 둘 다', () => {
     const { fx } = base1()
     writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const r1 = 1\nexport const rA = 2\nexport const rB = 3\n') // 미커밋 B
@@ -560,7 +530,6 @@ describe('[engine-e2e][재검수 범위 · sol 6.2 회수] 헤딩 정정 커밋�
     assert.ok(r.reviewDiff.trim(), r.out.slice(-2000))
     assert.match(r.reviewDiff, /^\+export const rA = 2/m, '앞서 보존된 회수 커밋 A 가 리뷰에서 빠졌다')
     assert.match(r.reviewDiff, /^\+export const rB = 3/m, '미커밋 회수 B 가 빠졌다')
-    assert.ok(!/^\+export const r1 = 1/m.test(r.reviewDiff))
     assert.match(r.log('run-summary.log'), /회수 배치 — 앞서 커밋된 회수 변경도 함께/)
   })
   it('대조: 신규 배치(기본 batch-kind)는 종전대로 워킹트리 vs HEAD 만', () => {
@@ -570,6 +539,46 @@ describe('[engine-e2e][재검수 범위 · sol 6.2 회수] 헤딩 정정 커밋�
     assert.ok(r.reviewDiff.trim(), r.out.slice(-2000)) // 리뷰 뒤 qa 는 위와 같은 이유로 보지 않는다
     assert.match(r.reviewDiff, /^\+export const rB = 3/m)
     assert.ok(!/^\+export const rA = 2/m.test(r.reviewDiff), '신규 배치 동작이 바뀌었다')
+  })
+  it('H6: baseline_commit 이 HEAD 의 조상이 아니면(리베이스 등) 그 범위를 쓰지 않는다 — 스토리 첫 커밋도 못 쓰면 리뷰 대기(exit 8 · done 아님)', () => {
+    // 다른 갈래의 커밋을 baseline 으로 — 객체는 있으나 HEAD 의 조상이 아니다 · 스토리 md 는 뿌리 커밋에 있어 첫 커밋의 부모도 없다
+    const fx0 = makeFixture()
+    ok(git(fx0.proj, ['checkout', '-q', '-b', 'other']), 'branch')
+    writeFileSync(join(fx0.proj, 'src', 'z.ts'), 'export const z = 1\n')
+    ok(git(fx0.proj, ['add', '-A']), 'add'); ok(git(fx0.proj, ['commit', '-q', '-m', '다른 갈래']), 'commit')
+    const foreign = git(fx0.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    ok(git(fx0.proj, ['checkout', '-q', 'main']), 'back')
+    const md = join(fx0.art, '2-1-a.md')
+    writeFileSync(join(fx0.proj, 'src', 'a.ts'), 'export const impl = 1\n')
+    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${foreign}`).replace('- [ ] T1', '- [x] T1'))
+    ok(git(fx0.proj, ['add', '-A']), 'add'); ok(git(fx0.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존 — 구현']), 'commit')
+    writeFileSync(md, readFileSync(md, 'utf8') + '\nDIRTY_DOC_NOTE\n') // 워킹트리엔 문서만 → 전체 범위가 필요하다
+    const r = runEngine(fx0, { args: ['--stages', 'review', '--review-model', 'codex'] })
+    const log = r.log('run-summary.log')
+    assert.match(log, new RegExp(`baseline_commit ${foreign.slice(0, 7)} 이 없거나 HEAD 의 조상이 아니다`), r.out.slice(-2000))
+    assert.match(log, /전체 범위 기준점을 복원하지 못했다/)
+    assert.ok(!r.reviewDiff.includes('export const z = 1'), '조상이 아닌 baseline 범위가 리뷰에 실렸다')
+    assert.equal(r.status, 8, r.out.slice(-2000))
+    assert.match(r.out, /전체 범위 기준점을 복원하지 못해 일부 변경만 봤다/)
+    assert.ok(!/^\s*2-1-a:\s*done\b/m.test(readFileSync(join(fx0.art, 'sprint-status.yaml'), 'utf8')), '불완전 리뷰로 done 이 됐다')
+  })
+})
+
+// ── 12-23 sol 6.2 재확인 H7 — 회수 배치(dev+review)에서 교차 리뷰어를 못 쓰면 STOP 대신 QA 통과 회수 변경을 리뷰 대기(exit 8)로 보존 ──
+describe('[engine-e2e][회수 리뷰 미루기] 같은 제공자 리뷰만 가능하면 회수는 리뷰 대기 · 신규는 종전대로 STOP', { timeout: 300_000 }, () => {
+  it('회수(opus 구현 · fable 리뷰 = 같은 제공자) → exit 8 · REVIEW STOP 아님 · 리뷰 미룸 기록', () => {
+    const fx = makeFixture()
+    const r = runEngine(fx, { args: ['--stages', 'dev,review', '--dev-model', 'opus', '--review-model', 'fable', '--batch-kind', 'recovery'], env: { CODEX_BIN: join(fx.T, 'no-codex.cmd') } }) // codex 없음 → 교차 조정이 claude 로 폴백
+    assert.equal(r.status, 8, r.out.slice(-3000))
+    assert.match(r.out, /회수 배치 review: 교차 리뷰어를 지금 쓸 수 없다\(같은 제공자 리뷰만 가능\)/)
+    assert.match(r.out, /리뷰 대기\(exit 8\)/)
+    assert.ok(!/REVIEW STOP/.test(r.out), 'STOP 으로 기록됐다')
+  })
+  it('대조: 신규 배치에서 같은 제공자 리뷰는 종전대로 REVIEW STOP(exit 1)', () => {
+    const fx = makeFixture()
+    const r = runEngine(fx, { args: ['--stages', 'dev,review', '--dev-model', 'opus', '--review-model', 'fable'], env: { CODEX_BIN: join(fx.T, 'no-codex.cmd') } })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.match(r.out, /REVIEW STOP — same-provider review forbidden/)
   })
 })
 

@@ -12,23 +12,15 @@
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { NO_DEFER_RE } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE, pathTokens, testOnlyAdequacy } from './review-scope.mjs'
-export { pathTokens } // (2026-12-22) review-scope.mjs 로 옮김 — 종전 import 경로 호환
+import { FOREIGN_MARK_RE, pathTokens, GUARD_TAG_RE, NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes, pathGuarded } from './review-scope.mjs'
+// (2026-12-22·23) review-scope.mjs 로 옮김 — 종전 import 경로 호환(Codex 승격도 같은 보호 판정을 쓰게 · sol 6.2 재확인 H3)
+export { pathTokens, NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes }
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
 // ── 5범주 틈 좁히기(👤 2026-09-07 「나」) — 단어 목록(NO_DEFER_RE)만으로는 리뷰어가 에둘러 쓰면 medium 이 이월될 수 있다. 두 겹을 더한다.
-// ① 리뷰어 표식: 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지.
-const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
-// ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지. 엔진 기본(프로젝트 공통 어휘) + autonomy.noDeferPaths(프로젝트 정규식 문자열 배열).
-//    경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게).
-export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
-export function buildNoDeferPathRes(extra = []) {
-  const res = [NO_DEFER_PATH_DEFAULT_RE]
-  for (const s of Array.isArray(extra) ? extra : []) { try { res.push(new RegExp(String(s), 'i')) } catch { /* 잘못된 정규식은 무시(설정 오류가 밤을 세우지 않게) */ } }
-  return res
-}
-const pathGuarded = (full, res) => pathTokens(full).some((p) => res.some((re) => re.test(p)))
+// ① 리뷰어 표식 [5범주]([guard]·[no-defer]) — 표식이 있으면 심각도 무관 유지 ② 경로 보호(엔진 기본 + autonomy.noDeferPaths) — 경로 토큰·위치 표기만 본다.
+// 정의는 review-scope.mjs(GUARD_TAG_RE · NO_DEFER_PATH_DEFAULT_RE · buildNoDeferPathRes · pathGuarded) — Codex 렌더러와 같은 판정(2026-12-23).
 // 지적의 이어지는 줄 = 들여쓴 줄(중첩 불릿 `  - …` 포함) · 빈 줄 뒤에 들여쓴 문단이 오면 그 문단까지(CommonMark 목록 항목 경계 · Codex 3차 H1).
 // 헤딩·펜스(앞 공백 0~3)는 항목이 아니다.
 const isIndented = (line) => /^[ \t]+\S/.test(line) && !atxHeadingDepth(line) && !/^ {0,3}(`{3,}|~{3,})/.test(line)
@@ -59,15 +51,11 @@ function rewriteRegion(lines, from, to, { round, date, story, noDeferPaths }) {
     const full = [line, ...cont].join('\n')
     const tagged = Boolean(m[3])
     const sev = (m[3] || 'medium').toLowerCase()
-    // (2026-12-22) 시험 전용 적정성 지적(변형 미검출·증거 형식 · 경로 전부 비제품 · 실제 피해 문구 없음)은 표기·표식·어휘·경로와 무관하게 medium 으로 본다
-    const testOnly = testOnlyAdequacy({ paths: pathTokens(full), text: full })
-    if (!testOnly) {
-      if (sev === 'high' || sev === 'critical') { out.kept.push({ line: i + 1, why: sev }); continue }
-      if (NO_DEFER_RE.test(full)) { out.kept.push({ line: i + 1, why: '이월 금지 5범주' }); continue }
-      if (GUARD_TAG_RE.test(full)) { out.kept.push({ line: i + 1, why: '5범주 표식' }); continue }
-      if (pathGuarded(full, pathRes)) { out.kept.push({ line: i + 1, why: '5범주 경로' }); continue }
-    }
-    const sevNote = testOnly ? (tagged ? sev : '미표기') + '→medium(시험 전용 적정성 지적)' : (tagged ? sev : '심각도 미표기=medium')
+    if (sev === 'high' || sev === 'critical') { out.kept.push({ line: i + 1, why: sev }); continue }
+    if (NO_DEFER_RE.test(full)) { out.kept.push({ line: i + 1, why: '이월 금지 5범주' }); continue }
+    if (GUARD_TAG_RE.test(full)) { out.kept.push({ line: i + 1, why: '5범주 표식' }); continue }
+    if (pathGuarded(full, pathRes)) { out.kept.push({ line: i + 1, why: '5범주 경로' }); continue }
+    const sevNote = tagged ? sev : '심각도 미표기=medium'
     const body = m[2].replace(/\s+$/, '')
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ Defer(리뷰 꼬리 정책 · ' + round + '차 · ' + date + ' · deferred-work 이관)'
     out.deferred.push(oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : '')) + ' — ⏭️ 리뷰 꼬리 정책(' + story + ' ' + round + '차 · ' + date + ' · ' + sevNote + ')')
@@ -165,7 +153,7 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '', isOwn 
     const cont = collectContinuation(lines, i, lines.length)
     const full = [lines[i], ...cont].join('\n')
     const path = m[3].trim()
-    // (2026-12-22 sol 6.2 H4) 2차 이상 재검수는 diff 를 직전 리뷰 이후로 좁힌다 — 이번 diff 에 없는 **자기 File List** 파일의 미해결 지적에
+    // (2026-12-22 sol 6.2 H4) 리뷰 diff 에 없는 **자기 File List** 파일의 미해결 지적에
     // 리뷰어가 「다른 스토리 소관」을 붙이면 high·5범주라도 닫혀 버린다. 자기 소유 경로면 이관하지 않고 표식을 풀어 이 스토리의 열린 지적으로 남긴다.
     let mine = false
     try { mine = Boolean(isOwn(path)) } catch { mine = false }
@@ -176,7 +164,13 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '', isOwn 
     }
     let owner
     try { owner = String(ownerOf(path) ?? '') } catch { owner = '' }
-    owner = owner || '소유 미상'
+    // (2026-12-23 sol 6.2 재확인 H4) 다른 활성 스토리의 소유가 **확인된** 경우에만 이관한다 — 소유 미상이면 닫지 않고 이 스토리의 열린 지적으로 둔다
+    // (종전엔 「소유 미상」으로도 닫혀, File List 파서가 놓친 자기 파일의 high 지적이 빠져나갔다). 모르면 열어 둔다.
+    if (!owner) {
+      lines[i] = lines[i].replace(/\[다른 스토리 소관:[ \t]*([^\]]*)\]/, '[소유 미상 — 이관 보류: $1]')
+      reopened.push(path)
+      continue
+    }
     const guarded = /\[(?:high|critical)\]/i.test(lines[i]) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)
     const body = m[2].replace(/\s+$/, '')
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ 다른 스토리 소관: ' + path + '(이관 · 소유 ' + owner + (date ? ' · ' + date : '') + ')'

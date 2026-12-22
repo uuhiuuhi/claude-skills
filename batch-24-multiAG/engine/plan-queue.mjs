@@ -272,6 +272,9 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       // exit 8(리뷰 대기) → 다음 편성 마감 재검수 → 지적 → 다시 회수로 한 바퀴에 배치 2개가 들었고, 재검수가 커밋된 baseline..HEAD 전체를 읽었다.
       // 같은 배치의 리뷰는 아직 커밋 전인 이번 회수 변경분(워킹트리 vs HEAD)을 본다. 리뷰가 지적을 남기면 exit 8(회수 대기 · recoveryPendingOnly)로 종전과 같다.
       stages = kind === 'recovery' ? ['dev', 'review'] : ['create', 'dev', 'review']
+      // (2026-12-23 sol 6.2 재확인 M5) 정책 모드(modelPolicy.enabled)에서는 실행 시점 배정기(assign.mjs)가 교차·가용성 기준으로 리뷰어를 다시 고른다 —
+      // models.recovery.review 는 선호값으로 넘어가지 않는다. 설정이 덮인다는 사실을 편성 기록에 남긴다(조용히 무시하지 않게).
+      if (kind === 'recovery' && cfg.modelPolicy?.enabled && models?.recovery?.review) notes.push('정책 모드 — 회수 리뷰어는 models.recovery.review(' + models.recovery.review + ')가 아니라 교차·가용성 정책이 고른다')
       const why = []
       if (s.openDecision) why.push('AI 결정 ' + s.openDecisions + '건 채택')
       if (s.unfinishedTasks === 0 && s.openPatches > 0) why.push('회수 라운드 개방(열린 Patch ' + s.openPatches + ')')
@@ -462,6 +465,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // Codex 교차 리뷰(2026-09-02 다중 프로바이더): providers.codex.enabled + roles 에 review + kind 가 reviewKinds 에 있으면
   // review 스펙을 "codex" 로 둔다(구현 Claude → 리뷰 Codex = 다른 벤더의 눈). recovery 는 대상이 아니다 — (2026-12-22) 회수에 review 단계가 생겼지만
   // 그 리뷰어는 models.recovery.review(프로젝트가 적은 것 · 예 Baroos codex:gpt-5.6-sol)를 그대로 쓴다(여기서 'codex' 로 덮으면 적은 모델이 지워진다).
+  // 단 정책 모드(modelPolicy.enabled)에서는 실행 시점 배정기가 교차·가용성 정책으로 리뷰어를 다시 고른다 — 편성 기록에 「정책 모드 — …」로 남긴다(2026-12-23 M5).
   // 가용성(미설치·미인증·한도)은 엔진이 실행 시점에 판정해 claude 로 폴백한다 — 편성기는 의도만 적는다.
   const codexCfg = cfg.providers?.codex ?? null
   const codexReviewFor = (kind) => Boolean(codexCfg?.enabled) &&

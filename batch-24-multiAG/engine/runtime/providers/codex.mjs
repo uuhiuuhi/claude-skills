@@ -26,7 +26,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { assertSafeConfig, assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
-import { FOREIGN_MARK_RE, foreignScopeBrief, pathTokens, testOnlyAdequacy, RECHECK_RULE, TEST_FINDING_RULE } from '../review-scope.mjs'
+import { FOREIGN_MARK_RE, foreignScopeBrief, RECHECK_RULE, TEST_FINDING_RULE, GUARD_TAG_RE, pathGuarded, buildNoDeferPathRes } from '../review-scope.mjs'
 
 export const CODEX_REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
@@ -665,7 +665,7 @@ export const GATES_BRIEF = Object.freeze([
   '수리 중이라면 지금 걸린 관문 하나만 고치고 끝내지 말고, 나머지 관문도 같은 라운드에 확인한다.',
 ])
 
-export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [], round = 0, fullRef = '' }) {
+export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [], round = 0 }) {
   const files = changedFiles.length ? changedFiles.map((f) => `  - ${f}`).join('\n') : '  (diff 파일 참조)'
   return [
     `# 적대적 코드 리뷰 — 스토리 ${story}`,
@@ -678,7 +678,6 @@ export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [
     '## 입력',
     `- 스토리 파일(AC · Tasks · Dev Notes · Dev Agent Record · File List): \`${storyFile}\``,
     `- 리뷰 대상 diff(통합 diff 파일 · ${targetRef || '이번 라운드 변경'}): \`${diffFile}\``,
-    fullRef ? `- 이번 diff 는 **직전 리뷰 이후 변경분**이다(스토리 전체 범위 = ${fullRef} — 직전 지적 해소 확인에 필요한 파일만 직접 열어 본다).` : null,
     '- 변경 파일:',
     files,
     extraContext ? `- 추가 맥락: ${extraContext}` : '',
@@ -783,17 +782,18 @@ export const NO_DEFER_RE = /(보안|권한|인가|인증|RLS|policy|정책 우�
 const oneLine = (s) => String(s ?? '').replace(/\s*\r?\n\s*/g, ' ').replace(/\s{2,}/g, ' ').trim()
 const loc = (f) => (f.file ? ` [${oneLine(f.file)}${f.line > 0 ? ':' + f.line : ''}]` : '')
 
-export function renderReviewFindings({ model = '', date, result, targetRef = '', round = 0 }) {
+export function renderReviewFindings({ model = '', date, result, targetRef = '', round = 0, noDeferPaths = [] }) {
+  const pathRes = buildNoDeferPathRes(noDeferPaths) // (2026-12-23 sol 6.2 재확인 H3) 프로젝트 민감 경로(autonomy.noDeferPaths)도 Claude 꼬리 정책과 같게
   const all = Array.isArray(result?.findings) ? result.findings : []
   const norm = (f) => {
     let kind = f.preExisting && f.kind !== 'decision' ? 'defer' : f.kind
     let promoted = false
-    // (2026-12-22) 시험 전용 적정성 지적(변형 미검출·증거 형식 · 가리키는 경로 전부 비제품 · 실제 피해 문구 없음)은 5범주 승격 대상이 아니고 high 를 medium 으로 내린다
     const text = `${f.title ?? ''} ${f.detail ?? ''} ${f.evidence ?? ''}`
-    const testOnly = testOnlyAdequacy({ paths: [...(f.file ? [String(f.file)] : []), ...pathTokens(text)], text })
-    if (!testOnly && (kind === 'defer' || kind === 'optional') && NO_DEFER_RE.test(`${f.title} ${f.detail}`)) { kind = 'patch'; promoted = true }
-    const lowered = testOnly && kind === 'patch' && (f.severity === 'high' || f.severity === 'critical')
-    return { ...f, kind, promoted, ...(lowered ? { severity: 'medium', lowered: true } : {}) }
+    // (2026-12-23 sol 6.2 재확인 H3) 승격 판정 = Claude 꼬리 정책과 같은 보호 판정 — 이월 금지 어휘 · [5범주] 표식 · 민감 경로를 title·detail·**근거(evidence)**·file 전체에서 본다
+    // (종전엔 title·detail 어휘만 봐 근거에만 있는 보호 경로·표식이 닫힌 Optional 로 남았다).
+    const guarded = NO_DEFER_RE.test(text) || GUARD_TAG_RE.test(text) || pathGuarded(text, pathRes, f.file ? [String(f.file)] : [])
+    if ((kind === 'defer' || kind === 'optional') && guarded) { kind = 'patch'; promoted = true }
+    return { ...f, kind, promoted }
   }
   const fs = all.map(norm)
   const decision = fs.filter((f) => f.kind === 'decision')
@@ -811,13 +811,22 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   lines.push(`> 출처 = OpenAI Codex(\`codex exec\` · read-only 샌드박스 · 3렌즈: Blind Hunter · Edge Case Hunter · Acceptance Auditor) · 대상 = ${targetRef || '이번 라운드 변경'} · 엔진(node)이 JSON 결과를 이 형식으로 기재했다(코드 수정 0 · 커밋 0). ${oneLine(result?.summary ?? '')}`)
   lines.push('')
   for (const f of decision) lines.push(`- [ ] [Review][Decision] ${oneLine(f.title)} — ${oneLine(f.detail)}${loc(f)}`)
-  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}${f.lowered ? ' (시험 전용 적정성 지적 — 엔진이 high→medium)' : ''}`)
+  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
   for (const f of defer) lines.push(`- [x] [Review][Defer] ${oneLine(f.title)}${loc(f)} — ⏭️ deferred, pre-existing — ${oneLine(f.detail)}`)
   for (const f of optional) lines.push(`- [x] [Review][Optional] ${oneLine(f.title)}${loc(f)} — ⏭️ optional(정확성·명시 요구사항 영향 없음) — ${oneLine(f.detail)}`)
   if (decision.length + patch.length + defer.length + optional.length === 0) lines.push('- ✅ Clean review — 발견 0건(3렌즈 통과 · 재오픈 불요)')
   if (acLine) lines.push(acLine)
   // (2026-10-02) title 에 [다른 스토리 소관: …] 표식이 든 지적은 이 스토리 몫이 아니다 — 줄은 기재하되(엔진이 소유 스토리로 이관) high·상태 판정에서 뺀다
   const own = (f) => !FOREIGN_MARK_RE.test(String(f.title ?? ''))
+  // (2026-12-23 sol 6.2 재확인 M3) acVerdicts=fail 은 요약에만 남으면 done 이 될 수 있다 — 대응 지적이 있든 없든 실패 AC 마다 엔진이 열린 Patch(high)로 기재한다
+  // (리뷰어의 대응 지적이 medium 이면 3차부터 꼬리 이월로 닫혀 AC 실패인 채 done 이 될 수 있었다 · 「확실할 때만 낮춘다」 — high 는 이월되지 않는다)
+  const acFail = ac.filter((a) => a?.status === 'fail')
+  if (acFail.length) {
+    const i = lines.findIndex((l) => l.startsWith('- ✅ Clean review'))
+    const add = acFail.map((a) => `- [ ] [Review][Patch][high] AC 위반 — ${oneLine(a.ac)} 판정 fail — ${oneLine(a.evidence) || '근거 미기재'} (엔진 기재 · AC 실패는 고쳐질 때까지 열린 high 로 남긴다)`)
+    if (i >= 0) lines.splice(i, 1, ...add); else lines.splice(lines.length - (acLine ? 1 : 0), 0, ...add)
+    for (const a of acFail) patch.push({ kind: 'patch', severity: 'high', title: `AC 위반 — ${a.ac}`, detail: oneLine(a.evidence) })
+  }
   const ownDecision = decision.filter(own).length, ownPatch = patch.filter(own).length
   const counts = { decision: ownDecision, patch: ownPatch, defer: defer.length, optional: optional.length, high: patch.filter((f) => own(f) && f.severity === 'high').length, promoted: patch.filter((f) => f.promoted).length }
   const newStatus = ownDecision + ownPatch > 0 ? 'in-progress' : 'done'

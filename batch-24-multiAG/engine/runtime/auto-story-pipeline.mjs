@@ -836,19 +836,19 @@ const AUTO_REVIEW = FULL ? " [자율운전] Decision 을 남길 때는 각 Decis
 // 리뷰 정책 문단(👤 2026-09-07 「리뷰 횟수 최적화」 · 09-01 리뷰 라운드 중단 지침 ②③④ 의 집행판 — Codex 지시문(providers/codex.mjs)과 같은 4원칙).
 // 종전 지시문은 「적대적으로」뿐이라 리뷰어가 매 라운드 취향·스타일 지적 10~20건을 만들었고(11-6 6차 · 11-7 11차), 심각도 표기가 없어
 // 엔진이 high 와 low 를 구분하지 못했다(열린 Patch 100건 중 표기 5건 실측).
-const REVIEW_POLICY = (s, fullRef = '') => {
+const REVIEW_POLICY = (s) => {
   let n = 1;
   try { const sf = findStoryFile(s); if (sf) n = countReviewRounds(readFileSync(sf, "utf8")).reviewsAll + 1; } catch { /* 스토리 없음 = 1차 */ }
   const tail = deferTailFromRound > 0
     ? `${deferTailFromRound}차부터 엔진이 high 가 아닌 Patch 를 자동 이월(⏭️ Defer · 이월 금지 5범주 제외)하고 done 을 허용한다 — ${n >= deferTailFromRound ? "지금이 그 라운드다: " : ""}정말 막아야 할 것만 high 로 낸다.`
     : "꼬리 이월 정책은 꺼져 있다.";
-  const again = n >= 2 ? ` ${RECHECK_RULE}${fullRef ? ` 이번 리뷰 diff 는 직전 리뷰 이후 변경분이다(스토리 전체 = ${fullRef} — 직전 지적 해소 확인에 필요한 파일만 직접 연다).` : ''}` : '';
+  const again = n >= 2 ? ` ${RECHECK_RULE}` : '';
   return `${again} [리뷰 정책 · 2026-09-07] 이 스토리는 ${n}차 리뷰다. ① 정확성·명시 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만 \`- [ ] [Review][Patch][high|medium|low] <제목> [file:line] — <상세>\` 또는 \`- [ ] [Review][Decision] …\` 으로 낸다 — 심각도 표기는 필수(high = AC 실패·데이터 오염·사용자 차단 · 표기 없는 Patch 는 medium 으로 본다). ② 취향·스타일·과잉 방어·리팩터링 제안은 \`- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)\` 로 적는다. ③ 이번 diff 가 만든 회귀가 아닌 기존 문제는 \`- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing\` 으로 분리한다. ④ 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 지적은 Patch/Decision 으로 내되 **심각도를 high 로 매기고 줄 끝에 \`[5범주]\` 표식을 붙인다**(엔진은 이 표식·해당 파일 경로·5범주 어휘 중 하나만 있어도 이월하지 않는다 — 에둘러 쓰지 말고 범주를 그대로 적어라). ${TEST_FINDING_RULE} ⑤ 발견 0건이면 억지로 만들지 말고 \`- ✅ Clean review — 발견 0건\` 한 줄만 남긴다. ⑥ ${tail} ⑦ 이번 라운드 기록은 스토리 파일 Tasks 절 안에 **반드시 새 헤딩 \`### Review Findings — ${n}차 (${today()} · bmad-code-review)\`** 을 열고 그 아래에 적는다 — 엔진이 이 헤딩으로 라운드를 세고 꼬리 정책을 적용한다(헤딩 없이 기존 절에 덧붙이면 라운드가 0 으로 남아 상한·이월이 작동하지 않는다 · 2-25 실사고).`;
 };
 const prompts = {
   create: (s) => `/bmad-create-story ${s}\n\n${GUARD} 스토리 스펙(AC·파일 그라운딩)을 작성·저장하고 종료.`,
   dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}`,
-  review: (s, excluded = [], fullRef = '') => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s, fullRef)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
+  review: (s, excluded = []) => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
   // replan — 시니어 개발 기획자 재계획(자율운전 · 2026-09-03). 스토리 md·인박스·sprint-status 만 쓴다(코드 0줄).
   replan: (s) => [
     `[REPLAN] 스토리 ${s} 재계획 — 너는 시니어 개발 기획자다. 결정이 필요한 항목은 스스로 판단해 기록하고(사람은 인박스에서 사후 확인한다) 스토리 파일(_bmad-output/implementation-artifacts/${s}*.md)을 갱신하라. 코드는 고치지 않는다.`,
@@ -938,32 +938,6 @@ function scopeReviewFiles(story, storyFile, files, ownOnly = false) {
   }
 }
 
-/** 2차 이상 재검수의 기준점(2026-12-22) — 스토리 md 의 리뷰 라운드 수(reviewsAll)가 지금 값에 **처음 닿은 커밋**의 부모. git 을 읽는다.
- *  헤딩 글자 검색(git log -S)이 아니라 라운드 수로 찾는다 — 헤딩 문구를 나중에 고친 커밋이나 문서상 위치(Tasks 절 끝 삽입)에 끌려가지 않는다(sol 6.2 H6·M1).
- *  null = 리뷰 기록 없음(1차) · 지금 라운드가 아직 커밋 안 됨 · 그 커밋이 baseline 보다 앞이거나 같음 · git 오류(전부 종전 범위로). */
-function sinceLastReviewBase(story, storyFile, base) {
-  try {
-    const n = countReviewRounds(readFileSync(storyFile, "utf8")).reviewsAll;
-    if (!n) return null;
-    const path = rel(storyFile).replace(/\\/g, "/");
-    let commit = "";
-    for (const c of splitLines(git(["log", "--format=%H", "-n", "300", "--", storyFile]).out)) { // 최신 → 과거
-      const t = git(["show", `${c}:${path}`]);
-      if (t.code !== 0 || countReviewRounds(t.out).reviewsAll < n) break;
-      commit = c;
-    }
-    if (!commit) return null;
-    const p = git(["rev-parse", "--verify", "-q", `${commit}^`]);
-    const parent = p.code === 0 ? p.out.trim() : "";
-    if (!parent || parent.startsWith(base) || base.startsWith(parent)) return null;
-    if (git(["merge-base", "--is-ancestor", base, parent]).code !== 0) return null; // baseline 뒤여야 좁히는 의미가 있다
-    return { base: parent, commit, rounds: n };
-  } catch (e) {
-    note(`⚠ [${story}] review: 직전 리뷰 기준점 찾기 실패(${e?.message ?? e}) — 종전 범위로 리뷰한다`);
-    return null;
-  }
-}
-
 function collectReviewDiff(story, storyFile, scoped) {
   let excludedByOwner = [], excludedOutside = [], owners = [], strict = false;
   // 이번 단계의 변경 파일 → 남길 집합(scoped=false 면 전부) · ownOnly = 커밋된 라운드(baseline..HEAD)는 자기 File List 로 한정(2026-11-12 7-23)
@@ -999,12 +973,12 @@ function collectReviewDiff(story, storyFile, scoped) {
   }
   diff += untrackedDiff; files.push(...untrackedFiles);
   let targetRef = `워킹트리 vs HEAD(${headSha().slice(0, 7)})`;
-  let fullRef = ""; // 2차 이상 재검수에서 범위를 좁혔을 때만 — 스토리 전체 범위(baseline..HEAD) 표기
+  let incomplete = false; // 전체 범위가 필요한데 기준점을 복원하지 못함 — 부분 diff 리뷰로는 done 판정하지 않는다(2026-12-23 sol 6.2 재확인 H6)
   // (2026-12-17 BarosBid 2-5 R9 실사고) 구현이 STOP 보존 커밋으로 먼저 커밋되고 워킹트리엔 문서(_bmad-output/**)만 남으면
   // 종전엔 「워킹트리 vs HEAD」 문서 3개만 리뷰로 가 구현 5파일이 빠졌다(7·8차 같은 지적 반복) — 이때도 baseline 부터 워킹트리까지 본다.
   const docsOnly = files.length > 0 && files.every((f) => isSharedDocPath(f));
   // (2026-12-22 sol 6.2 H5) 회수 배치(dev+review)의 리뷰는 워킹트리만 보면 앞서 STOP 보존 커밋으로 착지한 회수 변경(리뷰를 한 번도 안 받은 것)이 빠진다 —
-  // 종전엔 회수가 dev 단독이라 다음 편성의 마감 재검수가 커밋된 범위 전체를 봤다. 회수는 기준점(직전 리뷰 이후 · 없으면 baseline)부터 워킹트리까지 본다.
+  // 종전엔 회수가 dev 단독이라 다음 편성의 마감 재검수가 커밋된 범위 전체를 봤다. 회수는 기준점(baseline · 검증 실패면 스토리 첫 커밋의 부모)부터 워킹트리까지 본다.
   const recoveryWide = batchKind === "recovery" && Boolean(diff.trim()) && !docsOnly;
   const toWorktree = docsOnly || recoveryWide;
   if ((!diff.trim() || toWorktree) && storyFile) {
@@ -1012,23 +986,34 @@ function collectReviewDiff(story, storyFile, scoped) {
     // (종전에는 여기서 마스킹 **이후**에 원문 diff 로 덮어써 `sk-…`·URL 자격증명이 그대로 나갔다).
     // baseline_commit 이 없으면 그 스토리 파일을 처음 추가한 커밋의 부모를 쓴다 — 스토리 작업은 파일 등재 뒤에만 생기므로 그 부모..HEAD 가
     // 이 스토리의 변경 전부를 덮는다(2026-11-15 1-193 실사고: 기록 정리 스토리가 baseline 없이 만들어져 리뷰 대상 0 → exit 4 가 매 슬롯 반복).
+    // (2026-12-23 sol 6.2 재확인 H6) 기준점은 **객체가 있고 HEAD 의 조상**일 때만 쓴다 — 리베이스로 baseline 객체가 사라지면 종전엔 아래 폴백도 건너뛰어
+    // 워킹트리 diff 만 남았고, 객체가 남았지만 조상이 아니면 엉뚱한 범위를 전체 범위로 썼다. 못 쓰면 스토리 파일 첫 커밋의 부모로 · 그것도 안 되면 incomplete.
+    const usable = (b) => Boolean(b) && git(["cat-file", "-e", `${b}^{commit}`]).code === 0 && git(["merge-base", "--is-ancestor", b, "HEAD"]).code === 0;
     let base = /^baseline_commit:\s*([0-9a-f]{7,40})/m.exec(readFileSync(storyFile, "utf8"))?.[1];
+    if (base && !usable(base)) { note(`⚠ [${story}] review: baseline_commit ${base.slice(0, 7)} 이 없거나 HEAD 의 조상이 아니다(리베이스 등) — 스토리 파일 첫 커밋의 부모로 대신한다`); base = undefined; }
     if (!base) {
       const added = splitLines(git(["log", "--diff-filter=A", "--format=%H", "--", storyFile]).out).pop();
       const parent = added ? git(["rev-parse", "--verify", "-q", `${added}^`]) : null;
-      if (parent?.code === 0 && parent.out.trim()) {
+      if (parent?.code === 0 && usable(parent.out.trim())) {
         base = parent.out.trim();
         note(`⚠ [${story}] review: baseline_commit 없음 — 스토리 파일을 처음 추가한 커밋(${added.slice(0, 7)})의 부모 ${base.slice(0, 7)} 를 기준점으로 쓴다`);
       }
     }
-    if (base && git(["cat-file", "-e", `${base}^{commit}`]).code === 0) {
+    if (!base && toWorktree) {
+      incomplete = true;
+      note(`⚠ [${story}] review: 전체 범위 기준점을 복원하지 못했다(baseline_commit·스토리 첫 커밋 모두 못 씀) — 워킹트리 변경만 리뷰하고, 이 리뷰로는 done 판정하지 않는다(리뷰 대기 · 사람 확인: baseline_commit)`);
+    }
+    if (base) {
       const first = { diff, files, excludedByOwner, excludedOutside, owners };
       const own = storyFile ? rel(storyFile) : "";
       // b 부터(문서만 남은 워킹트리면 b..워킹트리 · 아니면 b..HEAD) 범위를 계산한다 — 바깥 변수는 고르지 않은 시도가 덮지 않게 결과로만 돌려준다.
       const fromBase = (b) => {
         const range = toWorktree ? b : `${b}..HEAD`; // 문서만 남은 워킹트리 · 회수 = 기준점부터 워킹트리까지(미커밋 변경도 함께)
         excludedByOwner = []; excludedOutside = []; owners = []; // 이 단계의 범위로 다시 판정한다
-        const committed = splitLines(git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]).out).filter((f) => !isLedgerPath(f));
+        const nameRes = git(["-c", "core.quotepath=false", "diff", "--name-only", range, "--"]);
+        // (2026-12-23 sol 6.2 재확인 H6) 전체 범위 계산 자체가 실패하면(git 오류) 그 결과를 믿지 않는다 — 부분 diff 로 done 판정하지 않게 표시
+        if (nameRes.code !== 0 && toWorktree) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 계산 실패(git exit ${nameRes.code}) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
+        const committed = splitLines(nameRes.out).filter((f) => !isLedgerPath(f));
         const kept = narrow(committed, true);
         const nm = committed.filter((f) => kept.has(f));
         // 범위 안 경로만 뽑는다 · 공용 기록 문서(sprint-status·deferred-work 등 · 자기 스토리 md 제외)는 baseline..HEAD 에
@@ -1049,7 +1034,10 @@ function collectReviewDiff(story, storyFile, scoped) {
         }
         let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
         if (toWorktree) {
-          if (!r.diff.trim()) r = { ...first, targetRef: recoveryWide ? targetRef : `${b.slice(0, 7)}..HEAD` }; // 넓혀도 비면 종전 diff 그대로(새 STOP 금지)
+          if (!r.diff.trim()) {
+            r = { ...first, targetRef: recoveryWide ? targetRef : `${b.slice(0, 7)}..HEAD` }; // 넓혀도 비면 종전 diff 그대로(새 STOP 금지)
+            if (first.diff.trim()) { incomplete = true; note(`⚠ [${story}] review: 전체 범위가 비었는데 워킹트리 diff 는 있다 — 일부만 리뷰하므로 done 판정하지 않는다(리뷰 대기)`); } // (12-23 H6)
+          }
           else {
             r.diff += untrackedDiff; r.files.push(...untrackedFiles.filter((f) => !r.files.includes(f)));
             r.targetRef = `${b.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 ${recoveryWide ? "변경" : "문서"})`;
@@ -1057,26 +1045,16 @@ function collectReviewDiff(story, storyFile, scoped) {
         }
         return r;
       };
-      // (2026-12-22 Baroos done 0건 · 공통 원인) 2차 이상 재검수는 **직전 리뷰 이후 변경분**만 diff 로 준다 — 종전엔 매 라운드 baseline..HEAD 전체
-      // (slots.log 5건 모두 709ca8c..HEAD)를 다시 읽어 지적이 라운드마다 한 겹씩 깊어졌다. 기준점 = 마지막 리뷰 헤딩을 처음 들인 커밋의 부모
-      // (그 리뷰 기록과 같은 커밋에 든 회수 변경도 덮는다). 못 찾거나 baseline 보다 앞이거나 좁힌 범위에 구현 변경이 없으면 종전 전체 범위(fail-open).
-      const round = scoped ? sinceLastReviewBase(story, storyFile, base) : null;
-      let picked = null;
-      if (round) {
-        const r = fromBase(round.base);
-        if (r.diff.trim() && r.files.some((f) => !isSharedDocPath(f) && !isRunnerToolingPath(f))) { // 구현 변경(_bmad-output·러너 엔진 사본 밖)이 있어야 — 아니면 전체 범위(sol 6.2 M2)
-          picked = { ...r, fullRef: `${base.slice(0, 7)}..HEAD` };
-          note(`[${story}] review: 2차 이상 재검수 — 직전 리뷰(${round.rounds}차까지 기록된 커밋 ${round.commit.slice(0, 7)}) 이후 변경분 ${r.targetRef} 만 리뷰한다(스토리 전체 ${base.slice(0, 7)}..HEAD)`);
-        } else note(`[${story}] review: 직전 리뷰(${round.commit.slice(0, 7)}) 이후 구현 변경이 없다 — 종전 전체 범위(${base.slice(0, 7)}..HEAD)로 리뷰한다`);
-      }
-      if (!picked) picked = fromBase(base);
+      // (2026-12-23 sol 6.2 재확인 H5) 2차 이상 재검수를 「직전 리뷰 커밋의 부모 이후」로 좁히던 것은 끈다 — 직전 리뷰와 구현이 같은 커밋에 있고
+      // 뒤의 STOP 변경이 그 구현 일부를 부모 상태로 되돌리면 좁힌 diff 에 그 회귀가 보이지 않는다. 리뷰가 실제로 읽은 스냅샷을 기록하는 구조가
+      // 생기기 전까지는 **전체 범위(baseline..)** 로 본다(안전한 쪽). 수렴은 재검수 지시문(RECHECK_RULE)과 시험 전용 지적 medium 이 맡는다.
+      const picked = fromBase(base);
       ({ diff, files, targetRef, excludedByOwner, excludedOutside, owners } = picked);
-      fullRef = picked.fullRef ?? "";
       if (docsOnly && picked.targetRef.includes("워킹트리")) note(`[${story}] review: 워킹트리에 문서만 남음 — 구현이 이미 커밋된 라운드로 보고 ${targetRef} 를 리뷰한다`);
       if (recoveryWide && picked.targetRef.includes("워킹트리")) note(`[${story}] review: 회수 배치 — 앞서 커밋된 회수 변경도 함께 ${targetRef} 를 리뷰한다`);
     }
   }
-  return { diff, files, targetRef, excludedByOwner, excludedOutside, owners, fullRef };
+  return { diff, files, targetRef, excludedByOwner, excludedOutside, owners, incomplete };
 }
 
 function prepareReviewDiff(story) {
@@ -1091,7 +1069,8 @@ function prepareReviewDiff(story) {
   if (r.excludedByOwner.length) note(`[${story}] review: ${summarizeExcluded(r.excludedByOwner)}`);
   if (r.excludedOutside.length) note(`[${story}] review: 커밋된 라운드 — 이 스토리 File List 밖 ${r.excludedOutside.length}건 범위 제외(${r.excludedOutside.slice(0, 20).join(", ")}${r.excludedOutside.length > 20 ? ` 외 ${r.excludedOutside.length - 20}건` : ""})`);
   let { diff, files } = r;
-  const { targetRef, excludedByOwner, owners, fullRef = "" } = r;
+  const { targetRef, excludedByOwner, owners, incomplete = false } = r;
+  if (incomplete) reviewIncomplete.add(story);
   files = files.filter((f) => !f.includes("auto-pipeline-logs/"));
   // 러너 엔진 사본(tools/auto/**)은 스토리 코드가 아니다 — 범위·diff 에서 빼고 표식만 남긴다(2026-10-06 열람 근거 미달 실사고).
   const tooling = files.filter(isRunnerToolingPath);
@@ -1106,7 +1085,7 @@ function prepareReviewDiff(story) {
   diff = redactSecrets(diff); // 최종 확정본에 한 번 더(자름·표식 삽입 뒤 남은 값 0 을 보장)
   const empty = !diff.trim();
   writeFileSync(diffFile, diff || "(변경 없음)\n");
-  return { diffFile, files, targetRef, empty, excludedByOwner, owners, fullRef };
+  return { diffFile, files, targetRef, empty, excludedByOwner, owners, incomplete };
 }
 /** 자기 스토리 소유 경로인가(File List · 경로의 스토리 키) — 「다른 스토리 소관」 이관 금지 판정(2026-12-22 sol 6.2 H4). */
 const ownPathOf = (md, storyKey) => { const own = parseFileListLoose(md) ?? []; return (p) => own.some((e) => entryMatches(e, p)) || pathHasStoryKey(p, storyKey); };
@@ -1146,12 +1125,12 @@ function applyCodexReview(story, res, w) {
   if (!storyFile) return { ok: false, why: "스토리 파일 없음" };
   const storyKey = basename(storyFile, ".md");
   const md = readFileSync(storyFile, "utf8");
-  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: json });
+  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: json, noDeferPaths });
   // (👤 2026-09-07 리뷰 꼬리 정책) N차 이상이면 high 가 아닌 열린 Patch 를 ⏭️ Defer 로 닫는다(이월 금지 5범주 제외 · review-tail.mjs).
   // **삽입 전 렌더 블록**에 적용한다 — insertReviewFindings 는 Tasks 절 끝에 넣으므로 파일 순서상 마지막 리뷰가 아닐 수 있다(Codex 교차리뷰 1차 M3).
   // (2026-10-02) [다른 스토리 소관: …] 표식 지적은 이 스토리 몫이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 deferred-work 에 이관한다
   const foreign = routeForeignFindings(r.block, { date: today(), ownerOf: (p) => ownerOfPath(ri.owners ?? [], p), isOwn: ownPathOf(md, storyKey) });
-  if (foreign.reopened?.length) note(`[${story}][CODEX][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로 — 이관하지 않고 이 스토리의 열린 지적으로 둔다(${foreign.reopened.join(", ")})`);
+  if (foreign.reopened?.length) note(`[${story}][CODEX][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로이거나 소유 미상 — 이관하지 않고 이 스토리의 열린 지적으로 둔다(${foreign.reopened.join(", ")})`);
   if (foreign.closed.length) note(`[${story}][CODEX][REVIEW] 다른 스토리 소관 ${foreign.closed.length}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(", ")})`);
   const tail = applyReviewTailBlock(foreign.text, { round: reviewRoundOf(md) + 1, fromRound: deferTailFromRound, date: today(), story: storyKey, noDeferPaths });
   if (tail.applied) note(`[${story}][CODEX][REVIEW] 리뷰 꼬리 정책 — ${tail.why}`);
@@ -1263,6 +1242,7 @@ function prepareWorker(stage, story, variant) {
   const claudeCrossOk = spec.provider === 'claude' && devSpecForCross.provider === 'claude'
     && claudePairCross(routingConfig.modelPolicy?.claudeCross, devSpecForCross.model, spec.model);
   if (!dryRun && role === 'review' && spec.provider === devSpecForCross.provider && !codexCrossOk && !claudeCrossOk) {
+    deferRecoveryReview(story, stage, '같은 제공자 리뷰만 가능');
     note(`✖ REVIEW STOP — same-provider review forbidden (${spec.provider}${spec.provider === 'codex' ? `/${spec.model || 'default'} · 구현 ${devSpecForCross.model || 'default'}` : ''})`);
     writeExitInfo({ code: 1, kind: 'review', story, stage, why: 'same-provider-review' });
     process.exit(1);
@@ -1294,7 +1274,7 @@ function prepareWorker(stage, story, variant) {
       schemaPath = CODEX_REVIEW_SCHEMA;
       transient.push(d.diffFile);
       reviewInputs = { storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, excludedByOwner: d.excludedByOwner, owners: d.owners };
-      prompt = codexReviewPrompt({ story, storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, targetRef, excludedByOwner: d.excludedByOwner, round: reviewRoundOf(storyFile ? readFileSync(storyFile, "utf8") : "") + 1, fullRef: d.fullRef ?? "" });
+      prompt = codexReviewPrompt({ story, storyFile: storyRel, diffFile: rel(d.diffFile), changedFiles: d.files, targetRef, excludedByOwner: d.excludedByOwner, round: reviewRoundOf(storyFile ? readFileSync(storyFile, "utf8") : "") + 1 });
     } else if (role === "repair") {
       prompt = codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD });
     } else {
@@ -1320,7 +1300,7 @@ function prepareWorker(stage, story, variant) {
   const reviewDiff = role === "review" ? prepareReviewDiff(story) : null; // 지시문에 「범위 밖으로 뺀 파일」을 싣기 위해 먼저 만든다
   let prompt = role === "repair"
     ? codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD })
-    : prompts[stage](story, reviewDiff?.excludedByOwner ?? [], reviewDiff?.fullRef ?? '');
+    : prompts[stage](story, reviewDiff?.excludedByOwner ?? []);
   // --settings pipeline-settings.json = nested 인스턴스에만 commit/push/파괴 deny 적용
   // (사람의 settings.json은 deny-free → 대화형 커밋 자유). 엔진 no-commit 가드레일 이중 방어.
   // 👤 2026-11-29 위험 7 이상 구현(dev·repair)만 --effort high — 기준은 라우터와 같은 routedProfile(storyRisk) 하나.
@@ -1485,7 +1465,7 @@ function runClaude(stage, story, variant = null) {
     if (sfTail && postOk) {
       const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p), isOwn: ownPathOf(mdTail, basename(sfTail, '.md')) });
       if (foreign.reopened?.length) {
-        note(`[${story}][CLAUDE][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로 — 이관하지 않고 열린 지적으로 둔다(${foreign.reopened.join(', ')})`);
+        note(`[${story}][CLAUDE][REVIEW] 「다른 스토리 소관」 표식 ${foreign.reopened.length}건이 자기 File List 경로이거나 소유 미상 — 이관하지 않고 열린 지적으로 둔다(${foreign.reopened.join(', ')})`);
         if (!foreign.closed.length) { writeFileSync(sfTail, foreign.text); mdTail = foreign.text; }
       }
       if (foreign.closed.length) {
@@ -1494,7 +1474,13 @@ function runClaude(stage, story, variant = null) {
           writeFileSync(sfTail, foreign.text);
           mdTail = foreign.text; foreignClosed = foreign.closed.length;
           note(`[${story}][CLAUDE][REVIEW] 다른 스토리 소관 ${foreignClosed}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(', ')})`);
-        } catch (e) { note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 줄은 열린 채 남는다(계수에서는 빠진다)`); }
+        } catch (e) {
+          // (2026-12-23 sol 6.2 재확인 H4) 이관 원장 기록이 실패하면 표식 줄을 **전부 열린 지적으로** 되돌린다 — 종전엔 표식이 남아 계수에서 빠졌고,
+          // 같은 블록의 소유 미상·자기 경로 표식 풀기도 저장되지 않아 high 가 세지지 않았다. 모르면 열어 둔다.
+          const reopenAll = routeForeignFindings(mdTail, { date: today(), ownerOf: () => '', isOwn: () => false });
+          try { writeFileSync(sfTail, reopenAll.text); mdTail = reopenAll.text; } catch { /* 스토리 쓰기도 실패 — 아래 계수는 원문 기준 */ }
+          note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 ${reopenAll.reopened.length}건을 이 스토리의 열린 지적으로 되돌렸다`);
+        }
       }
     }
     let tailApplied = false;
@@ -1657,6 +1643,8 @@ function runStage(stage, story, variant = null) {
       }
     }
     const failedProvider = parseModelSpec(models[stage]).provider;
+    // (2026-12-23 sol 6.2 재확인 H7) 레거시 경로에서도 회수 리뷰어가 사용량 한도면 대기·exit 5 대신 리뷰를 미루고 회수 변경을 리뷰 대기로 보존한다
+    if (r === "limit" || r === "spend") deferRecoveryReview(story, stage, `${shownModel(models[stage])} 사용량 한도`);
     // 대기 모드면 복구 후 같은 단계 재실행, 아니면 handleFailure가 exit(3|5)
     if (authRetry >= MAX_AUTH_RETRY_PER_STAGE) {
       note(`✖ ${KIND[r].tag} STOP — [${story}] ${stage}: 복구 후에도 ${MAX_AUTH_RETRY_PER_STAGE}회 연속 ${KIND[r].what}. 환경 점검 필요(재로그인 계정·CLAUDE_BIN·네트워크·한도). 배치 중단.`);
@@ -1722,6 +1710,7 @@ function runRoutedStage(stage, story, variant) {
     const selected = router.choose({ role: stage, ...profile, preferred, preferProvider, avoid, attempted, limitRelief });
     if (!selected) {
       note(`⏸ [${story}] ${stage}: 품질·교차검증 기준을 만족하는 가용 모델 없음 — 대기 점유 없이 이 작업 보류`);
+      deferRecoveryReview(story, stage, '교차·품질 기준을 만족하는 가용 리뷰 모델 없음');
       writeExitInfo({ code: 5, kind: 'routing-blocked', story, stage, models: attempted, why: 'no eligible model; shared cooldown applies' });
       process.exit(5);
     }
@@ -1766,6 +1755,7 @@ function runRoutedStage(stage, story, variant) {
       const mode = limitDowngradeMode({ stage, batchKind, policy: routingConfig.modelPolicy?.limitDowngrade });
       if (mode === 'block') {
         note(`⏸ [${story}] ${stage}: ${selected.model} 사용량 한도 — 강등 금지 정책(${stage}·${batchKind}) · 다른 모델을 고르지 않고 리셋 대기`);
+        deferRecoveryReview(story, stage, `${selected.model} 사용량 한도`);
         writeExitInfo({ code: 5, kind: 'limit', provider: selected.provider, story, stage, why: `한도 — 강등 금지(${stage}·${batchKind})`, ...(lastRoutingFailure.retryAt ? { retryAt: lastRoutingFailure.retryAt } : {}) });
         process.exit(5);
       }
@@ -1937,6 +1927,18 @@ function setVerifiedStoryStatus(story, status) {
 function holdStory(story) { setVerifiedStoryStatus(story, 'review'); }
 // (2026-12-09 BarosBid 2.1 실사고) 회수 dev + qa 통과 뒤 열린 Patch 0 인데 in-progress 로 남으면 편성기가 「사람 게이트만 남음」으로 뺀다 —
 // 남은 기계 일이 재검수뿐이면 sprint-status·스토리 Status 를 review 로 올린다(판정 = story-ledger.recoveryReviewPromotion · BLOCKED·미완 Task·열린 지적이면 그대로).
+// (2026-12-23 sol 6.2 재확인 H6) 불완전 리뷰 뒤 리뷰어가 done 으로 올린 상태를 review(재검수 대기)로 되돌린다 — 스토리 문서 먼저 → sprint-status 나중.
+function holdIncompleteReview(story) {
+  const sf = findStoryFile(story);
+  if (sf) { const t = readFileSync(sf, 'utf8'); if (/^Status:[ \t]*done\b/m.test(t)) writeFileSync(sf, setStoryStatus(t, 'review').text); }
+  const sprint = resolve('_bmad-output/implementation-artifacts/sprint-status.yaml');
+  if (!existsSync(sprint)) return;
+  const escaped = story.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const yaml = readFileSync(sprint, 'utf8');
+  const exactRe = new RegExp(`^(  ${escaped}:[ \\t]*)done\\b`, 'm');
+  const re = exactRe.test(yaml) ? exactRe : new RegExp(`^(  ${escaped}(?:-[^:\\r\\n]+)?:[ \\t]*)done\\b`, 'm');
+  if (re.test(yaml)) writeFileSync(sprint, yaml.replace(re, (_, p) => `${p}review`));
+}
 function promoteRecoveryToReview(story) {
   const sf = findStoryFile(story);
   const sprint = resolve('_bmad-output/implementation-artifacts/sprint-status.yaml');
@@ -2088,6 +2090,17 @@ try { unlinkSync(exitInfoFile); } catch { /* 이전 배치 부기 없음 */ } //
 ensureBranch();
 
 const recoveryPendingStories = []; // (2026-09-10 · 동결 예외) 회수 대기 — 마감 재검수(review 전용)가 지적을 남긴 스토리. exit 1 로 세면 러너가 뒤 배치를 전부 세운다(09-10 새벽 3슬롯 연속 실사고)
+const reviewIncomplete = new Set(); // (2026-12-23 H6) 전체 범위 기준점을 복원 못 한 리뷰 — done 판정 금지
+const reviewDeferred = new Set(); // (2026-12-23 H7) 회수 배치에서 교차 리뷰어가 없어 리뷰를 미룬 스토리
+class RecoveryReviewDeferred extends Error {}
+// (2026-12-23 sol 6.2 재확인 H7) 회수 배치(dev+review)의 리뷰어를 지금 쓸 수 없으면(같은 제공자뿐·가용 모델 없음·한도) STOP(exit 1·5) 대신
+// 리뷰를 미루고 QA 통과 회수 변경을 리뷰 대기(exit 8)로 보존한다 — 종전 dev 단독 회수와 같은 착지 경로(다음 편성이 마감 재검수를 연다).
+function deferRecoveryReview(story, stage, why) {
+  if (dryRun || stage !== 'review' || batchKind !== 'recovery') return;
+  note(`⏳ [${story}] 회수 배치 review: 교차 리뷰어를 지금 쓸 수 없다(${why}) — 리뷰를 미루고 QA 통과 회수 변경을 리뷰 대기로 보존한다(다음 편성 마감 재검수)`);
+  reviewDeferred.add(story);
+  throw new RecoveryReviewDeferred(why);
+}
 const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 대기 — 남은 스토리까지 돌린 뒤 한 번에 exit 8(Codex 리뷰 P2-4: 뒤 스토리가 편성만 되고 안 돈 채 사라지지 않게)
 for (const story of stories) {
   note(`──────── STORY ${story} ────────`);
@@ -2161,7 +2174,8 @@ for (const story of stories) {
     if (stage === "replan" || stage === "mockup") invalidate(story, ...(stages.includes("dev") ? ["dev", "qa", "review"] : ["qa", "review"]));
     if (stage === "dev") invalidate(story, "qa", "review");
 
-    runStage(stage, story); // 실패 시 내부에서 exit (인증 오류는 대기 모드 시 자동 재시도)
+    try { runStage(stage, story); } // 실패 시 내부에서 exit (인증 오류는 대기 모드 시 자동 재시도)
+    catch (e) { if (e instanceof RecoveryReviewDeferred) continue; throw e; } // 회수 리뷰를 미룸 — 아래 완주 판정이 리뷰 대기(exit 8)로 보낸다
     if (!dryRun) holdStory(story);
     markDone(story, stage);
     if (stage === 'review' && !dryRun && state.quality?.[story]?.fingerprint !== codeFingerprint()) {
@@ -2183,12 +2197,20 @@ for (const story of stories) {
     }
   }
   const final = finalizeManifest(story, null);
+  // (2026-12-23 sol 6.2 재확인 H6) 전체 범위 기준점을 복원하지 못한 리뷰(워킹트리 일부만 봄)로는 done 판정하지 않는다 — 리뷰 대기(exit 8)로 남긴다
+  if (!dryRun && reviewIncomplete.has(story)) {
+    holdIncompleteReview(story);
+    invalidate(story, 'review'); // (12-23 sol 6.2 재확인) 부분 리뷰 완료 기록을 남기면 같은 코드로 다시 돌 때 review 를 건너뛰고 done 에 닿는다
+    note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이번 리뷰는 전체 범위 기준점을 복원하지 못해 일부 변경만 봤다 · done/commit/push 없음 · 사람 확인: 스토리 baseline_commit`);
+    reviewPendingStories.push(story);
+    continue;
+  }
   if (!dryRun && (final?.completion?.verdict !== 'ready' || final?.quality?.codeFingerprint !== codeFingerprint())) {
     holdStory(story);
     if (!doCommit && !(stages.includes('dev') && stages.includes('review'))) { note(`↷ [${story}] 요청 단계 완료 · completion=${final?.completion?.verdict ?? 'not-verified'} · done/commit/push 없음`); continue; }
     // (👤 2026-09-07 · 동결 예외) 회수(dev 전용) 배치는 review 단계가 없어 T6 를 채울 수 없다 — 이건 고장이 아니라 다음 편성(마감 재검수)의 몫.
     // STOP(exit 1)로 세면 차단기가 낮 창을 잠근다(09-07 실사고 · 3-8 2회 + 2-26 2회). exit 8 「리뷰 대기」로 나가고 러너가 구분한다. done/commit/push 없음은 불변.
-    if (final?.quality?.codeFingerprint === codeFingerprint() && reviewPendingOnly(final?.completion?.criteria, { hasReviewStage: stages.includes('review') })) {
+    if (final?.quality?.codeFingerprint === codeFingerprint() && reviewPendingOnly(final?.completion?.criteria, { hasReviewStage: stages.includes('review') && !reviewDeferred.has(story) })) {
       note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이 배치엔 review 단계가 없어 T6(교차 검토)만 미충족 · 다음 편성이 마감 재검수를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
       promoteRecoveryToReview(story);
       reviewPendingStories.push(story);
@@ -2215,7 +2237,12 @@ for (const story of stories) {
 if (reviewPendingStories.length || recoveryPendingStories.length) {
   const pending = [...reviewPendingStories, ...recoveryPendingStories];
   note(`⏳ 리뷰 대기 ${reviewPendingStories.length}건 · 회수 대기 ${recoveryPendingStories.length}건(${pending.join(", ")}) — exit ${REVIEW_PENDING_EXIT} · done/commit/push 없음 · 러너는 고장으로 세지 않는다`);
-  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? 'review-pending' : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: reviewPendingStories.length ? 'T6 only — no review stage in this batch' : 'closeout review left findings — next plan opens recovery' });
+  // (2026-12-23 sol 6.2 재확인 low) 리뷰 대기 원인을 구분해 남긴다 — 기준점 복원 실패(사람 확인)·리뷰어 미룸(다음 편성)·종전 T6
+  const pendingWhy = [
+    ...(reviewIncomplete.size ? [`review-incomplete(${[...reviewIncomplete].join('+')}) — full-range baseline not restorable; human check baseline_commit`] : []),
+    ...(reviewDeferred.size ? [`review-deferred(${[...reviewDeferred].join('+')}) — no cross reviewer now; next plan opens closeout review`] : []),
+  ];
+  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? (reviewDeferred.size ? 'review-deferred' : reviewIncomplete.size ? 'review-incomplete' : 'review-pending') : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: pendingWhy.length ? pendingWhy.join(' · ') : reviewPendingStories.length ? 'T6 only — no review stage in this batch' : 'closeout review left findings — next plan opens recovery' });
   process.exit(REVIEW_PENDING_EXIT);
 }
 
