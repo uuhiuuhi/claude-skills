@@ -56,18 +56,18 @@ describe('[자율운전] 편성기 full 모드 — 사람 대기 대신 replan',
   it('열린 [Review][Decision] → 제외가 아니라 replan→dev (AI 결정 채택)', () => {
     const r = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': story({ findings: '- [ ] [Review][Decision] 문구 ⭐추천 (가)' }) } })
     assert.ok(r.pick('2-1-a'), JSON.stringify(r.info.excluded))
-    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev'])
+    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev', 'review'])
     assert.match(r.pick('2-1-a').why, /AI 결정 1건/)
     assert.equal(r.batch('2-1-a').force, true)
     assert.equal(r.info.mode, 'full')
   })
   it('열린 Patch 만 있고 미완 Task 0 → replan 이 회수 라운드를 연다(규칙 4 대체)', () => {
     const r = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': story({ findings: '- [ ] [Review][Patch][high] 버그', outside: true }) } })
-    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev'])
+    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev', 'review'])
     assert.match(r.pick('2-1-a').why, /회수 라운드 개방/)
     // 같은 findings 가 Tasks 절 안에 있으면 그 자체가 dev 일감이라 replan 없이 dev 로 간다(원장 해석 그대로)
     const inside = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': story({ findings: '- [ ] [Review][Patch][high] 버그' }) } })
-    assert.deepEqual(inside.batch('2-1-a').stages, ['dev'])
+    assert.deepEqual(inside.batch('2-1-a').stages, ['dev', 'review'])
   })
   it('review + 고칠 것 0 + 결정 0 은 종전대로 마감 재검수(closeout)', () => {
     const r = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': story() } })
@@ -79,7 +79,7 @@ describe('[자율운전] 편성기 full 모드 — 사람 대기 대신 replan',
       sprint: { '2-1-a': 'in-progress' }, stories: { '2-1-a': story({ status: 'in-progress', tasks: '- [ ] T1' }) },
       state: { days: { '2026-09-01': { planned: ['2-1-a', '2-1-a'], stops: 0 } } },
     })
-    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev'])
+    assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev', 'review'])
     assert.match(r.batch('2-1-a').replanHint, /무진전 편성 2회/)
     assert.equal(r.state.replans['2-1-a'] ?? 0, 0)
   })
@@ -94,9 +94,9 @@ describe('[자율운전] 편성기 full 모드 — 사람 대기 대신 replan',
   })
   it('「재투입 금지」 문구가 있어도 미완 기계 Task 가 있으면 replan 없이 dev(무한 replan 방지 · 리뷰 #1)', () => {
     const r = run({ sprint: { '2-1-a': 'in-progress' }, stories: { '2-1-a': story({ status: 'in-progress', tasks: '- [ ] T1', head: '재투입 금지 — 마지막 구현 라운드였다' }) } })
-    assert.deepEqual(r.batch('2-1-a').stages, ['dev'])
+    assert.deepEqual(r.batch('2-1-a').stages, ['dev', 'review'])
     const zero = run({ sprint: { '2-1-a': 'in-progress' }, stories: { '2-1-a': story({ status: 'in-progress', tasks: '- [x] T1', head: '재투입 금지' }) } })
-    assert.deepEqual(zero.batch('2-1-a').stages, ['replan', 'dev'])
+    assert.deepEqual(zero.batch('2-1-a').stages, ['replan', 'dev', 'review'])
   })
   it('Tasks 절이 파일의 마지막 h2 여도 미완 Task 를 센다(엔진과 같은 잣대)', () => {
     const s = readStorySignals('# S\nStatus: in-progress\n## Tasks / Subtasks\n- [ ] T1\n- [x] T2\n')
@@ -117,7 +117,7 @@ describe('[자율운전] 편성기 full 모드 — 사람 대기 대신 replan',
     for (let i = 0; i < 3; i++) {
       const r = run(fx)
       assert.ok(r.pick('2-1-a'), '편성 ' + (i + 1) + '회차에서 빠졌다: ' + JSON.stringify(r.info.excluded))
-      assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev'])
+      assert.deepEqual(r.batch('2-1-a').stages, ['replan', 'dev', 'review'])
       assert.equal(r.state.replans['2-1-a'] ?? 0, 0)
     }
   })
@@ -127,7 +127,7 @@ describe('[자율운전] 편성기 full 모드 — 사람 대기 대신 replan',
       state: { days: { '2026-09-01': { planned: ['2-1-a', '2-1-a'], stops: 0 }, '2026-09-02': { planned: ['2-1-a'], progressed: ['2-1-a'], stops: 0 } }, replans: { '2-1-a': 2 } },
     })
     assert.ok(r.pick('2-1-a'))
-    assert.deepEqual(r.batch('2-1-a').stages, ['dev'])
+    assert.deepEqual(r.batch('2-1-a').stages, ['dev', 'review'])
   })
   it('BLOCKED-ON-HUMAN 표식은 사람 질문 대기 — 취소선(~~)이면 해소', () => {
     const blocked = story({ status: 'in-progress', tasks: '- [ ] T1', head: 'BLOCKED-ON-HUMAN: 운영 DB 키가 필요하다 — 풀리는 조건: 키 발급' })
@@ -291,11 +291,12 @@ describe('[자율운전] 리뷰 비용 상한 — 👤 2026-09-07 「2 예」: �
     const one = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': story({ status: 'review', findings: codex(1) }) } })
     assert.deepEqual(one.batch('2-1-a').stages, ['review'])
   })
-  it('신규 dev+review 편성에도 적용(replan 을 앞세움) · 회수(dev 만)는 대상 아님 · 상한 0 = 끔', () => {
+  it('신규 dev+review 편성에도 적용(replan 을 앞세움) · 회수도 (2026-12-22 dev+review) 대상 · 상한 0 = 끔', () => {
     const fresh = run({ sprint: { '2-1-a': 'in-progress' }, stories: { '2-1-a': story({ status: 'in-progress', tasks: '- [x] T1', findings: codex(1) + codex(2) + '- [ ] [Review][Patch] 열린 것\n' }) } })
-    // Tasks 절 안의 열린 Patch 는 dev 일감(회수 dev 만) — review 단계가 없으므로 상한은 건드리지 않는다
-    assert.deepEqual(fresh.batch('2-1-a').stages, ['dev'])
-    assert.doesNotMatch(String(fresh.batch('2-1-a').replanHint ?? ''), /리뷰 \d+회 소진/)
+    // Tasks 절 안의 열린 Patch 는 dev 일감(회수) — 2026-12-22 부터 회수도 같은 배치에서 리뷰하므로 리뷰 상한(2회 소진)이 replan 을 앞세운다
+    // (종전에는 다음 편성의 마감 재검수가 같은 상한에 걸려 [replan, dev, review] 가 됐다 — 같은 결과가 한 바퀴 일찍 온다)
+    assert.deepEqual(fresh.batch('2-1-a').stages, ['replan', 'dev', 'review'])
+    assert.match(String(fresh.batch('2-1-a').replanHint ?? ''), /리뷰 2회 소진/)
     const off = run({ sprint: { '2-1-a': 'review' }, stories: { '2-1-a': closeout() } }, { ...FULL, autonomy: { ...FULL.autonomy, maxReviewRoundsPerStory: 0 } })
     assert.deepEqual(off.batch('2-1-a').stages, ['review'])
   })

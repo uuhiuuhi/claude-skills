@@ -208,3 +208,81 @@ export function foreignScopeBrief(excluded = [], { codex = false } = {}) {
   const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 그 줄은 이 스토리의 Patch 로 세지 않고 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다 · 이월 금지 5범주도 기록은 그대로 남는다).`
   return excluded.length ? `${head} 다른 활성 스토리 소유로 제외된 파일 목록: ${listExcluded(excluded)}` : head
 }
+
+// ── 경로 토큰(review-tail 에서 옮김 · 2026-12-22 — codex.mjs 도 쓰도록. review-tail 은 그대로 다시 내보낸다) ──────────────
+// 허용 문자(유니코드 글자·숫자·_ . - / \)의 연속을 **한 번의 선형 스캔**으로 자른 뒤(Codex 2차 M1: 구분자 없는 4만 자에서 1.9초 → 선형),
+// ① 구분자(/ 또는 \)가 든 것은 경로 ② 구분자 없는 점 토큰은 **위치 표기 안([…]·백틱)** 이거나 점파일(.env)이거나 알려진 파일 확장자일 때만 경로다 —
+// `notifications.length`·`session.duration` 같은 산문 멤버식은 경로가 아니다(Codex 2차 M2). 따옴표·괄호·백틱은 문자 클래스 밖이라 자동 제외(1차 M3).
+const RUN_RE = /[\p{L}\p{N}_.\-/\\]+/gu
+const FILE_EXT_RE = /^(?:[cm]?[jt]sx?|sql|toml|jsonc?|ya?ml|md|env|sh|ps1|bat|cmd|py|rb|go|rs|java|kt|cs|php|tsv|csv|txt|html?|css|scss|svg|pem|key|crt|cer|p12|pfx|lock|cfg|ini|conf|properties|xml|gradle|dockerfile)$/i
+export function pathTokens(text) {
+  const src = String(text); const out = []
+  for (const m of src.matchAll(RUN_RE)) {
+    const raw = m[0]; const s = raw.replace(/[.,;:]+$/, '')
+    if (s.length < 2 || /^\.{1,2}$/.test(s)) continue
+    if (/[/\\]/.test(s)) { out.push(s); continue }
+    const dot = s.lastIndexOf('.'); if (dot < 0) continue
+    const before = src[m.index - 1] ?? '', after = src[m.index + raw.length] ?? ''
+    const inRef = before === '[' || before === '`' || after === ']' || after === '`'
+    if (inRef || s.startsWith('.') || FILE_EXT_RE.test(s.slice(dot + 1))) out.push(s)
+  }
+  return out
+}
+
+// ── 시험 전용 「적정성」 지적(2026-12-22 Baroos done 0건 판정 · 공통 원인) ──────────────────────────────────────────────
+// 왜: 시험 파일만 가리키는 「변형 X 를 못 잡는다」·증거(로그) 형식 지적에도 리뷰어가 high + [5범주] 를 붙였고(가드 시험이 권한·배포 낱말을 담는다),
+// 꼬리 이월(3차~)은 high·5범주 어휘·민감 경로(supabase/ · auth/ …)를 전부 유지해 한 번도 작동하지 않았다 — 라운드마다 변형 하나씩 더 요구되며 done 0.
+// 무엇: 지적이 가리키는 경로가 **전부** 비제품(시험 파일·시험 폴더·증거 기록)이고 문구가 시험 적정성(변형 미검출·단언 약함·증거 형식)이면
+// medium 으로 본다(꼬리 이월 대상 · Codex 경로는 승격·high 를 내린다).
+// 경계(진짜 5범주는 놓치지 않는다): ① 제품 경로가 하나라도 섞이면 아님 ② 경로가 없으면 아님 ③ 시험 **자체가** 실제 피해를 내는 문구
+// (비밀값 하드코딩·노출 · 운영 DB/주소 접속 · 실제 발송 · 남의 데이터 삭제·오염)면 아님 — 시험 파일이라도 high 유지.
+const NON_PRODUCT_PATH_RES = [
+  /(^|[/\\])(__tests__|__mocks__|tests?|e2e|specs?|test-utils)[/\\]/i, // (sol 6.2 H1) testing·fixtures 폴더는 제품에도 쓰여 뺐다
+  /\.(test|spec|e2e)\.[cm]?[jt]sx?$/i,
+  /\.test\.sql$/i,
+  /_test\.(go|py|sql)$/i,
+  /(^|[/\\])_bmad-output[/\\]/i,
+  /\.log$/i,
+]
+// 제품 뿌리 — 이 아래는 파일 이름이 시험(*.test.* · *_test.*)일 때만 비제품이다(sol 6.2 H1: supabase/functions/testing/index.ts 는 배포되는 Edge Function).
+const PRODUCT_ROOT_RE = /(^|[/\\])supabase[/\\](functions|migrations)[/\\]/i
+const TEST_FILE_NAME_RE = /(\.(test|spec|e2e)\.[cm]?[jt]sx?|\.test\.sql|_test\.(go|py|sql))$/i
+/** 비제품 경로(시험 파일·시험 폴더·증거 기록)인가 — `:줄` 꼬리는 떼고 본다. */
+export const isNonProductPath = (p) => {
+  const s = String(p ?? '').trim().replace(/:\d+(?::\d+)?$/, '')
+  if (!s) return false
+  if (PRODUCT_ROOT_RE.test(s)) return TEST_FILE_NAME_RE.test(s)
+  return NON_PRODUCT_PATH_RES.some((re) => re.test(s))
+}
+export const TEST_ADEQUACY_RE = /(변형|뮤턴트|mutant|mutation|미검출|검출하지 못|검출 못|못 잡|잡지 못|놓친다|놓칠 수|여전히 통과|항상 통과|그대로 통과|단언이 약|약한 단언|느슨한 단언|증거|evidence|RED 로그|로그 파일|로그 형식|기록 형식|커버리지|coverage)/i
+export const TEST_REAL_HARM_RE = new RegExp([
+  '하드코딩', '평문', '유출',
+  '노출된?\\s*(비밀|키|토큰|자격)',
+  // 비밀값 낱말은 그 자체로 실제 피해 후보다(보수적) — 「토큰」만 흔한 낱말이라 노출 동사와 40자 안에 붙을 때만(sol 6.2 H2: 토큰 전체가 stdout 에 찍혀)
+  '비밀값|secret|api[ _-]?key|service[_ -]?role|비밀번호|password|자격\\s*증명|credential|개인\\s*키|private[ _-]?key',
+  '(토큰|token|쿠키|cookie|세션\\s*id|session[ _-]?id).{0,40}(찍|출력|노출|남는|남아|남긴|기록|로그|stdout|stderr|print|console|증거에)',
+  '(찍|출력|노출|기록|로그|stdout|stderr|print|console).{0,40}(토큰|token|쿠키|cookie)',
+  '(운영|프로덕션|production|\\bprod\\b)\\s*(DB|데이터베이스|database|주소|URL|ref|프로젝트|project|서버|환경|데이터)',
+  '실제\\s*(고객|사용자|이메일|메일|문자|SMS|알림|발송|전송|결제|청구)',
+  '실\\s?DB.{0,20}(삭제|DELETE|오염|덮어|지운|지워)',
+  '(DELETE|DROP|TRUNCATE)\\b.{0,40}(다른|남의|공용|전체|모든|타인)',
+  '(다른|남의|공용|타인).{0,40}(행|데이터|레코드|row).{0,20}(삭제|지운|지워|덮어|오염)',
+].join('|'), 'i')
+// 위치 표기 `[경로:줄]` · 백틱 경로 — pathTokens 가 못 뽑는 확장자 없는 파일(Dockerfile·Makefile)도 위치로 본다(sol 6.2 H3)
+const LOC_REF_RE = /\[([^\]\s]+?):\d+(?::\d+)?\]|`([^`\s]+?)(?::\d+(?::\d+)?)?`/g
+const locRefs = (t) => [...String(t ?? '').matchAll(LOC_REF_RE)].map((m) => m[1] ?? m[2]).filter((r) => r && (m => /[/\\.]/.test(m) || /^[A-Z][A-Za-z]*(file)?$/.test(m))(r))
+/**
+ * 시험 전용 적정성 지적인가(→ medium 취급). 순수.
+ * @param {{paths?:string[], text?:string}} o paths = 지적이 가리키는 경로들(위치·본문 경로 토큰) · text = 지적 전문
+ */
+export function testOnlyAdequacy({ paths = [], text = '' } = {}) {
+  const t = String(text ?? '')
+  const ps = [...(paths ?? []), ...locRefs(t)].map((p) => String(p ?? '').trim()).filter(Boolean)
+  if (!ps.length || !ps.every(isNonProductPath)) return false
+  return TEST_ADEQUACY_RE.test(t) && !TEST_REAL_HARM_RE.test(t)
+}
+
+/** 2차 이상 재검수 지시 문단(Claude·Codex 공통 · 2026-12-22). */
+export const RECHECK_RULE = '[재검토 규율 · 2차 이상] 앞선 라운드 기록을 먼저 읽는다. 이번 라운드의 finding(Patch/Decision)은 두 가지뿐이다 — ⓐ 직전 라운드 지적이 실제로 해소됐는가(안 고쳐졌으면 그 지적을 다시 낸다) ⓑ 직전 회수 변경분(이번 diff)이 만든 회귀 ⓒ 스토리 AC 항목을 직접 어기는 결함(AC 번호를 들 수 있는 것 · acVerdicts=fail). 그 밖의 새 지적은 Optional(기존 문제면 Defer)로 적는다 — 라운드마다 한 겹 더 깊게 파면 검토가 끝나지 않는다. 예외는 하나: 제품 코드·DB(마이그레이션·RLS·DB 함수)·Edge Function 경로의 실제 5범주 결함은 몇 차든 high + [5범주] 로 낸다.'
+/** 시험 전용 지적 심각도 규칙(모든 라운드 · 2026-12-22). */
+export const TEST_FINDING_RULE = '시험 전용 파일(*.test.* · tests/ · e2e/ · fixtures/)이나 증거 기록(로그·스토리 기록)만 가리키는 「변형 미검출·단언 약함·증거 형식」 지적은 medium 이하이고 [5범주] 를 붙이지 않는다 — [5범주] 는 제품·DB·Edge Function 경로의 결함에만 붙인다. 단 시험 자체가 실제 피해를 내면(비밀값 하드코딩·노출 · 운영 DB/주소 접속 · 실제 발송 · 남의 데이터 삭제·오염) 시험 파일이라도 high + [5범주] 다.'

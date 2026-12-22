@@ -12,7 +12,8 @@
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { NO_DEFER_RE } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE } from './review-scope.mjs'
+import { FOREIGN_MARK_RE, pathTokens, testOnlyAdequacy } from './review-scope.mjs'
+export { pathTokens } // (2026-12-22) review-scope.mjs 로 옮김 — 종전 import 경로 호환
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
@@ -22,24 +23,6 @@ const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
 // ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지. 엔진 기본(프로젝트 공통 어휘) + autonomy.noDeferPaths(프로젝트 정규식 문자열 배열).
 //    경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게).
 export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
-// 경로 토큰 — 허용 문자(유니코드 글자·숫자·_ . - / \)의 연속을 **한 번의 선형 스캔**으로 자른 뒤(Codex 2차 M1: 구분자 없는 4만 자에서 1.9초 → 선형),
-// ① 구분자(/ 또는 \)가 든 것은 경로 ② 구분자 없는 점 토큰은 **위치 표기 안([…]·백틱)** 이거나 점파일(.env)이거나 알려진 파일 확장자일 때만 경로다 —
-// `notifications.length`·`session.duration` 같은 산문 멤버식은 경로가 아니다(Codex 2차 M2). 따옴표·괄호·백틱은 문자 클래스 밖이라 자동 제외(1차 M3).
-const RUN_RE = /[\p{L}\p{N}_.\-/\\]+/gu
-const FILE_EXT_RE = /^(?:[cm]?[jt]sx?|sql|toml|jsonc?|ya?ml|md|env|sh|ps1|bat|cmd|py|rb|go|rs|java|kt|cs|php|tsv|csv|txt|html?|css|scss|svg|pem|key|crt|cer|p12|pfx|lock|cfg|ini|conf|properties|xml|gradle|dockerfile)$/i
-export function pathTokens(text) {
-  const src = String(text); const out = []
-  for (const m of src.matchAll(RUN_RE)) {
-    const raw = m[0]; const s = raw.replace(/[.,;:]+$/, '')
-    if (s.length < 2 || /^\.{1,2}$/.test(s)) continue
-    if (/[/\\]/.test(s)) { out.push(s); continue }
-    const dot = s.lastIndexOf('.'); if (dot < 0) continue
-    const before = src[m.index - 1] ?? '', after = src[m.index + raw.length] ?? ''
-    const inRef = before === '[' || before === '`' || after === ']' || after === '`'
-    if (inRef || s.startsWith('.') || FILE_EXT_RE.test(s.slice(dot + 1))) out.push(s)
-  }
-  return out
-}
 export function buildNoDeferPathRes(extra = []) {
   const res = [NO_DEFER_PATH_DEFAULT_RE]
   for (const s of Array.isArray(extra) ? extra : []) { try { res.push(new RegExp(String(s), 'i')) } catch { /* 잘못된 정규식은 무시(설정 오류가 밤을 세우지 않게) */ } }
@@ -76,13 +59,18 @@ function rewriteRegion(lines, from, to, { round, date, story, noDeferPaths }) {
     const full = [line, ...cont].join('\n')
     const tagged = Boolean(m[3])
     const sev = (m[3] || 'medium').toLowerCase()
-    if (sev === 'high' || sev === 'critical') { out.kept.push({ line: i + 1, why: sev }); continue }
-    if (NO_DEFER_RE.test(full)) { out.kept.push({ line: i + 1, why: '이월 금지 5범주' }); continue }
-    if (GUARD_TAG_RE.test(full)) { out.kept.push({ line: i + 1, why: '5범주 표식' }); continue }
-    if (pathGuarded(full, pathRes)) { out.kept.push({ line: i + 1, why: '5범주 경로' }); continue }
+    // (2026-12-22) 시험 전용 적정성 지적(변형 미검출·증거 형식 · 경로 전부 비제품 · 실제 피해 문구 없음)은 표기·표식·어휘·경로와 무관하게 medium 으로 본다
+    const testOnly = testOnlyAdequacy({ paths: pathTokens(full), text: full })
+    if (!testOnly) {
+      if (sev === 'high' || sev === 'critical') { out.kept.push({ line: i + 1, why: sev }); continue }
+      if (NO_DEFER_RE.test(full)) { out.kept.push({ line: i + 1, why: '이월 금지 5범주' }); continue }
+      if (GUARD_TAG_RE.test(full)) { out.kept.push({ line: i + 1, why: '5범주 표식' }); continue }
+      if (pathGuarded(full, pathRes)) { out.kept.push({ line: i + 1, why: '5범주 경로' }); continue }
+    }
+    const sevNote = testOnly ? (tagged ? sev : '미표기') + '→medium(시험 전용 적정성 지적)' : (tagged ? sev : '심각도 미표기=medium')
     const body = m[2].replace(/\s+$/, '')
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ Defer(리뷰 꼬리 정책 · ' + round + '차 · ' + date + ' · deferred-work 이관)'
-    out.deferred.push(oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : '')) + ' — ⏭️ 리뷰 꼬리 정책(' + story + ' ' + round + '차 · ' + date + ' · ' + (tagged ? sev : '심각도 미표기=medium') + ')')
+    out.deferred.push(oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : '')) + ' — ⏭️ 리뷰 꼬리 정책(' + story + ' ' + round + '차 · ' + date + ' · ' + sevNote + ')')
   }
   return out
 }
@@ -160,14 +148,14 @@ export function applyReviewTailBlock(block, { round, fromRound = 3, date = '', s
 const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
 /**
  * @param {string} md 스토리 원문 또는 렌더 블록
- * @param {{date?:string, ownerOf?:(path:string)=>string}} o ownerOf = 경로 → 소유 스토리 키('' = 미상)
+ * @param {{date?:string, ownerOf?:(path:string)=>string, isOwn?:(path:string)=>boolean}} o ownerOf = 경로 → 소유 스토리 키('' = 미상) · isOwn = 자기 File List·스토리 키 경로(이관 금지)
  * @returns {{text:string, closed:{path:string, owner:string, guarded:boolean, text:string}[]}}
  */
-export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {}) {
+export function routeForeignFindings(md, { date = '', ownerOf = () => '', isOwn = () => false } = {}) {
   const text = String(md ?? '')
   const nl = text.includes('\r\n') ? '\r\n' : '\n'
   const lines = text.split(/\r?\n/)
-  const closed = []
+  const closed = [], reopened = []
   let fence = null
   for (let i = 0; i < lines.length; i++) {
     const f = fenceStep(fence, lines[i]); fence = f.state
@@ -177,6 +165,15 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {})
     const cont = collectContinuation(lines, i, lines.length)
     const full = [lines[i], ...cont].join('\n')
     const path = m[3].trim()
+    // (2026-12-22 sol 6.2 H4) 2차 이상 재검수는 diff 를 직전 리뷰 이후로 좁힌다 — 이번 diff 에 없는 **자기 File List** 파일의 미해결 지적에
+    // 리뷰어가 「다른 스토리 소관」을 붙이면 high·5범주라도 닫혀 버린다. 자기 소유 경로면 이관하지 않고 표식을 풀어 이 스토리의 열린 지적으로 남긴다.
+    let mine = false
+    try { mine = Boolean(isOwn(path)) } catch { mine = false }
+    if (mine) {
+      lines[i] = lines[i].replace(/\[다른 스토리 소관:[ \t]*([^\]]*)\]/, '[이 스토리 File List 소속 — 이관 표식 무효: $1]')
+      reopened.push(path)
+      continue
+    }
     let owner
     try { owner = String(ownerOf(path) ?? '') } catch { owner = '' }
     owner = owner || '소유 미상'
@@ -185,5 +182,5 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {})
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ 다른 스토리 소관: ' + path + '(이관 · 소유 ' + owner + (date ? ' · ' + date : '') + ')'
     closed.push({ path, owner, guarded, text: oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : '')) })
   }
-  return { text: closed.length ? lines.join(nl) : text, closed }
+  return { text: closed.length || reopened.length ? lines.join(nl) : text, closed, reopened }
 }

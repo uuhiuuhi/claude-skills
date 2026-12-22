@@ -1705,7 +1705,7 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
             const tag = `archive/parallel-pending-${wt.story}-${Date.now()}`
             spawnSync('git', ['tag', tag, l.head])
             pendingLandings[wt.story] = { head: l.head, source: kept.committed, tag }
-            record(`- ⏳ 리뷰 대기(exit ${r.code}): ${wt.story} (병렬 ${laneLabel}) — 잔여물 ${kept.entries}건 착지 ${l.head.slice(0, 12)}(보존 태그 ${tag})${l.resolved ? ` · 충돌 자동 해소 ${l.resolved}파일` : ''}${kept.denied?.length ? ` · 금지 경로 ${kept.denied.length}건 미커밋` : ''} · 다음 편성이 ${reviewOnly ? '회수' : '마감 재검수'}${ev ? ` · 증거 보관 ${ev}` : ''}`)
+            record(`- ⏳ 리뷰 대기(exit ${r.code}): ${wt.story} (병렬 ${laneLabel}) — 잔여물 ${kept.entries}건 착지 ${l.head.slice(0, 12)}(보존 태그 ${tag})${l.resolved ? ` · 충돌 자동 해소 ${l.resolved}파일` : ''}${kept.denied?.length ? ` · 금지 경로 ${kept.denied.length}건 미커밋` : ''} · 다음 편성이 ${(batch.stages ?? []).includes('review') ? '회수' : '마감 재검수'}${ev ? ` · 증거 보관 ${ev}` : ''}`)
             worst = worseExit(worst, r.code)
           } else {
             record(`- **리뷰 대기 잔여물 landing 실패(${l.why}): ${wt.story}** — 산출물은 archive/parallel-* 태그 보존 · 다음 라운드가 같은 단계를 다시 연다${ev ? ` · 증거 보관 ${ev}` : ''}`)
@@ -1798,7 +1798,8 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
       const okStory = storyCode === 0 || isReviewPendingExit(storyCode) // 리뷰 대기 = dev·qa 는 성공(Codex P2-5)
       // review 전용 배치는 dev 가 돌지 않았다 — dev 성적을 적으면 다음 배정이 없는 실패/성공을 근거로 삼는다
       const rows = reviewOnly ? [] : [{ story: wt.story, provider: wt.devProvider ?? 'claude', role: 'dev', ok: okStory, rounds: 1 }]
-      if (wt.review && !isReviewPendingExit(storyCode)) rows.push({ story: wt.story, provider: wt.reviewProvider ?? specProvider(wt.review), role: 'review', ok: okStory, rounds: 1 })
+      // (2026-12-22) dev+review 회수의 exit 8(회수 대기)은 리뷰가 실제로 돌았다 — 배정 이력에 리뷰 행을 남긴다
+      if (wt.review && (!isReviewPendingExit(storyCode) || (batch.stages ?? []).includes('review'))) rows.push({ story: wt.story, provider: wt.reviewProvider ?? specProvider(wt.review), role: 'review', ok: okStory, rounds: 1 })
       return rows
     }))
   }
