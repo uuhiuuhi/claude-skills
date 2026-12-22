@@ -26,7 +26,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, 
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { assertSafeConfig, assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
-import { FOREIGN_MARK_RE, foreignScopeBrief, RECHECK_RULE, TEST_FINDING_RULE, GUARD_TAG_RE, pathGuarded, buildNoDeferPathRes } from '../review-scope.mjs'
+import { FOREIGN_MARK_RE, foreignScopeBrief, RECHECK_RULE, TEST_FINDING_RULE, GUARD_TAG_RE, pathGuarded, buildNoDeferPathRes, neutralizeForeignMark } from '../review-scope.mjs'
 
 export const CODEX_REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
@@ -825,9 +825,10 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   const acFail = ac.filter((a) => a?.status === 'fail')
   if (acFail.length) {
     const i = lines.findIndex((l) => l.startsWith('- ✅ Clean review'))
-    const add = acFail.map((a) => `- [ ] [Review][Patch][high] AC 위반 — ${oneLine(a.ac)} 판정 fail — ${oneLine(a.evidence) || '근거 미기재'} (엔진 기재 · AC 실패는 고쳐질 때까지 열린 high 로 남긴다)`)
+    // (O3 최종) 근거에 리뷰어가 붙인 [다른 스토리 소관: …] 이 있어도 이 줄은 이관·이월되지 않는다 — 표식은 무력화하고 ENGINE_AC_RE 로 꼬리·이관에서 뺀다
+    const add = acFail.map((a) => `- [ ] [Review][Patch][high] AC 위반 — ${neutralizeForeignMark(oneLine(a.ac))} 판정 fail — ${neutralizeForeignMark(oneLine(a.evidence)) || '근거 미기재'} (엔진 기재 · AC 실패는 고쳐질 때까지 열린 high 로 남긴다)`)
     if (i >= 0) lines.splice(i, 1, ...add); else lines.splice(lines.length - (acLine ? 1 : 0), 0, ...add)
-    for (const a of acFail) patch.push({ kind: 'patch', severity: 'high', title: `AC 위반 — ${a.ac}`, detail: oneLine(a.evidence) })
+    for (const a of acFail) patch.push({ kind: 'patch', severity: 'high', title: `AC 위반 — ${neutralizeForeignMark(a.ac)}`, detail: neutralizeForeignMark(oneLine(a.evidence)) })
   }
   const ownDecision = decision.filter(own).length, ownPatch = patch.filter(own).length
   const counts = { decision: ownDecision, patch: ownPatch, defer: defer.length, optional: optional.length, high: patch.filter((f) => own(f) && f.severity === 'high').length, promoted: patch.filter((f) => f.promoted).length }

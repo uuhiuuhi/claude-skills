@@ -562,6 +562,11 @@ describe('[engine-e2e][재검수 범위 · sol 6.2] 회수 배치는 앞서 보�
     assert.match(r.out, /전체 범위 기준점을 복원하지 못했다/)
     assert.match(r.out, /리뷰 대기\(exit 8\) — 이번 리뷰는 완료 근거로 확정하지 못했다/)
     assert.ok(!/^\s*2-1-a:\s*done\b/m.test(readFileSync(join(fx0.art, 'sprint-status.yaml'), 'utf8')), '불완전 리뷰로 done 이 됐다')
+    // (O3 최종) 불완전 리뷰는 정규 회차 헤딩·Clean review 를 남기지 않는다(리뷰 상한·총량에 세지 않게)
+    const after = readFileSync(md, 'utf8')
+    assert.ok(!/✅ Clean review/.test(after), 'Clean review 가 남았다')
+    assert.match(after, /^### Incomplete Review — Codex 교차리뷰/m)
+    assert.ok(!/^### Review Findings — Codex 교차리뷰/m.test(after), '정규 회차 헤딩이 남았다')
   })
 })
 

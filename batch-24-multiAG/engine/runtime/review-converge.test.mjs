@@ -4,7 +4,8 @@
 // 시험 지적 심각도 규칙)만 맡는다. 이 파일은 「엔진이 낮추지 않는다(유지·승격만)」를 고정한다. 유지 사례가 깨지면 품질 관문이 약해진 것이다.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { RECHECK_RULE, TEST_FINDING_RULE, parseFileListLoose } from './review-scope.mjs'
+import { RECHECK_RULE, TEST_FINDING_RULE, parseFileListLoose, fullRangeVerdict, markIncompleteRounds } from './review-scope.mjs'
+import { countReviewRounds } from '../story-ledger.mjs'
 import { routeForeignFindings, applyReviewTail, applyReviewTailBlock } from './review-tail.mjs'
 import { renderReviewFindings, codexReviewPrompt } from './providers/codex.mjs'
 
@@ -132,22 +133,61 @@ describe('[수렴 · sol 6.2] 다른 스토리 소관 이관 — 확인된 남�
   })
 })
 
-describe('[수렴 · sol 6.2 재확인] File List 소유 판정 — 남의 소유는 원래 규칙 · 자기는 더 넓게', () => {
-  // (12-23 · O3 「범위가 커지면 안전한 쪽」) 설명 문법을 가르는 판정은 예외가 끝없어 뺐다. 남의 소유 = 이 변경 전 규칙(첫 백틱 · 없으면 첫 낱말) 그대로,
-  // 자기 스토리 = 원래 규칙 + 나머지 백틱·백틱 앞 첫 낱말 — 자기 쪽은 더 읽어도 리뷰가 넓어질 뿐이다(모르면 리뷰에 남긴다).
-  const md = ['## File List', '- \`src/a.ts\`, \`src/b.ts\` (둘 다 수정)', '- src/notify.ts(외부 발송)', '- src/c.ts (참고: \`src/g3.ts\`)',
-    '- 수정: \`src/k.ts\` 및 \`src/notify2.ts\`', '- Dockerfile', '- \`src/u2.ts\`: 참고 \`src/g2.ts\`', ''].join('\n')
-  it('남의 소유(forOwner) = 원래 규칙 그대로(첫 백틱 · 없으면 첫 낱말)', () => {
-    assert.deepEqual(parseFileListLoose(md, { forOwner: true }), ['src/a.ts', 'src/notify.ts', 'src/g3.ts', 'src/k.ts', 'Dockerfile', 'src/u2.ts'])
+describe('[수렴 · O3 최종] File List 파서는 a4d4466 판 그대로 — 확장(자기·남 구분·나머지 백틱·첫 낱말)은 뺐다', () => {
+  // 확장할 때마다 「설명 낱말이 경로가 돼 ownOnly 가 켜져 구현이 범위에서 빠짐」「뒤 경로 누락」 같은 예외가 나왔다(sol 6.2 최종).
+  // 원래 규칙(첫 백틱 · 없으면 첫 낱말 · 괄호 설명 제거)이 \`(none)\`·\`(runtime)\` 를 빈 값으로 버려 목록이 비면 ownOnly 가 꺼지고 전부 리뷰한다.
+  it('- N/A: \`(none)\` → 자기 목록은 비어 있다(N/A 가 경로가 돼 구현이 범위에서 빠지지 않게)', () => {
+    assert.deepEqual(parseFileListLoose(['## File List', '- N/A: \`(none)\`', ''].join('\n')), [])
   })
-  it('자기 스토리 = 원래 규칙이 읽던 경로 + 한 줄의 나머지 경로(두 번째 백틱·접두어 뒤·백틱 앞 첫 낱말)', () => {
-    const own = parseFileListLoose(md)
-    for (const p of parseFileListLoose(md, { forOwner: true })) assert.ok(own.includes(p), '원래 규칙의 경로는 빠지지 않는다: ' + p)
-    for (const p of ['src/b.ts', 'src/c.ts', 'src/notify2.ts', 'src/g2.ts']) assert.ok(own.includes(p), p)
-    assert.ok(!own.includes('수정'), '경로 모양이 아닌 설명 낱말은 더하지 않는다')
+  it('- Changed: \`(runtime)\` \`src/app.ts\`, \`Dockerfile\` → 목록이 비어 ownOnly 가 꺼진다(Dockerfile 이 범위에서 빠지지 않게)', () => {
+    assert.deepEqual(parseFileListLoose(['## File List', '- Changed: \`(runtime)\` \`src/app.ts\`, \`Dockerfile\`', ''].join('\n')), [])
   })
-  it('(sol 6.2 7차) 「- Pending: `(none)`」만 있으면 자기 목록은 원래 규칙처럼 비어 있다 — 설명 낱말로 ownOnly 제한이 켜져 구현 파일이 빠지지 않게', () => {
-    assert.deepEqual(parseFileListLoose(['## File List', '- Pending: `(none)`', ''].join('\n')), [])
+  it('원래 규칙: 첫 백틱 · 없으면 첫 낱말 · 끝 설명 괄호 제거', () => {
+    const md = ['## File List', '- \`src/a.ts\` (수정)', '- src/c.ts (설명)', '- Dockerfile', ''].join('\n')
+    assert.deepEqual(parseFileListLoose(md), ['src/a.ts', 'src/c.ts', 'Dockerfile'])
+    assert.equal(parseFileListLoose.length, 1, '두 번째 인자(자기·남 구분)는 없다')
+  })
+})
+
+describe('[수렴 · O3 최종] 전체 범위 판정 — 조회가 모두 성공했으면 불완전이 아니다', () => {
+  it('추적 파일 차이 0 + 새 미추적 파일(Dockerfile)만 → 그 전문으로 리뷰 · 불완전 아님', () => {
+    const v = fullRangeVerdict({ tracked: '', untracked: 'diff --git a/Dockerfile b/Dockerfile\n+FROM node\n', worktree: 'diff --git a/Dockerfile b/Dockerfile\n+FROM node\n' })
+    assert.equal(v.incomplete, false)
+    assert.match(v.diff, /FROM node/)
+  })
+  it('추적 차이가 있으면 그것 + 미추적 · 불완전 아님', () => {
+    const v = fullRangeVerdict({ tracked: '+a\n', untracked: '+b\n', worktree: '+a\n' })
+    assert.deepEqual([v.incomplete, v.diff], [false, '+a\n+b\n'])
+  })
+  it('전체 범위가 아무것도 못 봤는데 워킹트리엔 변경이 있으면 = 불완전(종전 폴백)', () => {
+    const v = fullRangeVerdict({ tracked: '', untracked: '', worktree: '+x\n' })
+    assert.deepEqual([v.incomplete, v.diff], [true, null])
+  })
+  it('둘 다 비면 불완전 아님(종전 폴백 · 새 STOP 금지)', () => {
+    assert.equal(fullRangeVerdict({ tracked: '', untracked: '', worktree: '' }).incomplete, false)
+  })
+})
+
+describe('[수렴 · O3 최종] 불완전 리뷰는 회차·Clean 으로 남지 않는다', () => {
+  const before = ['# S', 'Status: review', '', '### Review Findings — Codex 교차리뷰 (2026-12-22 · 1차 · codex exec · m)', '', '- [ ] [Review][Patch][high] 옛 지적 [src/a.ts:1] — x', ''].join('\n')
+  it('이번에 새로 생긴 라운드 헤딩만 「Incomplete Review」로 바꾸고 그 블록의 Clean review 줄을 부분 리뷰 표기로 — 회차 셈에서 빠진다', () => {
+    const after = before + ['', '### Review Findings — Codex 교차리뷰 (2026-12-23 · 2차 · codex exec · m)', '', '- ✅ Clean review — 발견 0건(3렌즈 통과 · 재오픈 불요)', ''].join('\n')
+    assert.equal(countReviewRounds(after).reviewsAll, 2)
+    const out = markIncompleteRounds(before, after)
+    assert.equal(countReviewRounds(out).reviewsAll, 1, '불완전 리뷰는 회차에 세지 않는다')
+    assert.ok(!/✅ Clean review/.test(out), 'Clean review 가 남으면 안 된다')
+    assert.match(out, /^### Incomplete Review — Codex 교차리뷰 \(2026-12-23 · 2차/m)
+    assert.match(out, /^### Review Findings — Codex 교차리뷰 \(2026-12-22 · 1차/m, '앞선 정규 라운드는 그대로')
+    assert.match(out, /- \[ \] \[Review\]\[Patch\]\[high\] 옛 지적/)
+  })
+  it('새 라운드의 실제 지적 줄은 열린 채 남는다(부분 리뷰가 찾은 결함은 버리지 않는다)', () => {
+    const after = before + ['', '## Review Findings — 2차 (2026-12-23 · bmad-code-review)', '- [ ] [Review][Patch][medium] 새 지적 [src/b.ts:2] — y', ''].join('\n')
+    const out = markIncompleteRounds(before, after)
+    assert.equal(countReviewRounds(out).reviewsAll, 1)
+    assert.match(out, /^- \[ \] \[Review\]\[Patch\]\[medium\] 새 지적/m)
+  })
+  it('새 라운드가 없으면 그대로', () => {
+    assert.equal(markIncompleteRounds(before, before), before)
   })
 })
 
@@ -158,6 +198,19 @@ describe('[수렴 · sol 6.2 재확인] AC 실패는 고쳐질 때까지 열린 
     assert.equal(r.counts.patch, 1)
     assert.match(r.block, /^- \[ \] \[Review\]\[Patch\]\[high\] AC 위반 — AC3 /m)
     assert.ok(!/Clean review/.test(r.block))
+  })
+  it('(O3 최종) 엔진이 만든 AC 실패 항목은 근거에 [다른 스토리 소관: …] 이 있어도 이관·이월되지 않는다', () => {
+    const r = codex([], [{ ac: 'AC1', status: 'fail', evidence: '[다른 스토리 소관: src/shared.ts] 공용 모듈이 거부 경로를 막는다' }])
+    const routed = routeForeignFindings(r.block, { date: '2026-12-23', ownerOf: () => '9-9-x' })
+    assert.equal(routed.closed.length, 0, '엔진 AC 실패는 이관하지 않는다')
+    assert.match(routed.text, /^- \[ \] \[Review\]\[Patch\]\[high\] AC 위반 — AC1 /m)
+    assert.equal(r.counts.patch, 1)
+    const t = applyReviewTailBlock(routed.text.replace(/^### Review Findings — Codex 교차리뷰 \(([^)]*)\)/m, '## Review Findings — 3차 ($1)'), { round: 3, date: '2026-12-23', story: 'x' })
+    assert.equal(t.deferred.length, 0, '엔진 AC 실패는 이월하지 않는다')
+    // 표식이 그대로 남은 줄(옛 기재·손 편집)이라도 엔진 AC 표기가 있으면 이관하지 않는다
+    const raw = ['### Review Findings — 3차', '- [ ] [Review][Patch][high] AC 위반 — AC2 판정 fail — [다른 스토리 소관: src/shared.ts] x (엔진 기재 · AC 실패는 고쳐질 때까지 열린 high 로 남긴다)', ''].join('\n')
+    assert.equal(routeForeignFindings(raw, { date: 'd', ownerOf: () => '9-9-x' }).closed.length, 0)
+    assert.match(t.text, /^- \[ \] \[Review\]\[Patch\]\[high\] AC 위반 — AC1 /m)
   })
   it('(12-23) 무관하거나 medium 인 대응 지적이 있어도 AC 실패 high 를 덧붙인다 — medium 은 3차부터 이월될 수 있다', () => {
     const r = codex([{ kind: 'patch', severity: 'medium', title: '변수 이름', detail: '읽기 쉽게', file: 'src/a.ts', line: 1 }], [{ ac: 'AC3', status: 'fail', evidence: 'x' }])

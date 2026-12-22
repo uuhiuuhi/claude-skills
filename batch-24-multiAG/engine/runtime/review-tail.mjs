@@ -12,7 +12,7 @@
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { NO_DEFER_RE } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE, pathTokens, GUARD_TAG_RE, NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes, pathGuarded } from './review-scope.mjs'
+import { FOREIGN_MARK_RE, ENGINE_AC_RE, pathTokens, GUARD_TAG_RE, NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes, pathGuarded } from './review-scope.mjs'
 // (2026-12-22·23) review-scope.mjs 로 옮김 — 종전 import 경로 호환(Codex 승격도 같은 보호 판정을 쓰게 · sol 6.2 재확인 H3)
 export { pathTokens, NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes }
 
@@ -46,6 +46,7 @@ function rewriteRegion(lines, from, to, { round, date, story, noDeferPaths }) {
     if (f.toggled || fence) continue
     const m = OPEN_PATCH_RE.exec(line)
     if (!m) continue
+    if (ENGINE_AC_RE.test(line)) { out.kept.push({ line: i + 1, why: '엔진 AC 실패' }); continue } // (O3 최종) 엔진이 만든 AC 실패는 표식·심각도와 무관하게 이월하지 않는다
     if (FOREIGN_MARK_RE.test(line)) continue // 다른 스토리 소관 줄은 이 스토리 몫이 아니다 — routeForeignFindings 가 소유 스토리로 이관한다
     const cont = collectContinuation(lines, i, to)
     const full = [line, ...cont].join('\n')
@@ -153,6 +154,7 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '', isOwn 
     const cont = collectContinuation(lines, i, lines.length)
     const full = [lines[i], ...cont].join('\n')
     const path = m[3].trim()
+    if (ENGINE_AC_RE.test(full)) continue // (O3 최종) 엔진이 만든 AC 실패는 표식·소유와 관계없이 이관하지 않는다(이 스토리의 열린 high)
     // (2026-12-22 sol 6.2 H4) 리뷰 diff 에 없는 **자기 File List** 파일의 미해결 지적에
     // 리뷰어가 「다른 스토리 소관」을 붙이면 high·5범주라도 닫혀 버린다. 자기 소유 경로면 이관하지 않고 표식을 풀어 이 스토리의 열린 지적으로 남긴다.
     let mine = false

@@ -96,7 +96,7 @@ import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds, recoveryReviewPromotion } from '../story-ledger.mjs';
 import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath, RECHECK_RULE, TEST_FINDING_RULE, parseFileListLoose, entryMatches, pathHasStoryKey } from './review-scope.mjs';
+import { fullRangeVerdict, markIncompleteRounds, safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath, RECHECK_RULE, TEST_FINDING_RULE, parseFileListLoose, entryMatches, pathHasStoryKey } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
@@ -1045,12 +1045,14 @@ function collectReviewDiff(story, storyFile, scoped) {
         if (diffGitFailed !== failedBefore) { incomplete = true; note(`⚠ [${story}] review: 전체 범위(${b.slice(0, 7)}..) 본문 생성 실패(git) — 이 리뷰로는 done 판정하지 않는다(리뷰 대기)`); }
         let r = { diff: d, files: nm.filter((f) => !isSensitivePath(f)), targetRef: `${b.slice(0, 7)}..HEAD`, excludedByOwner, excludedOutside, owners };
         if (toWorktree) {
-          if (!r.diff.trim()) {
+          // (O3 최종) 판정은 fullRangeVerdict — 추적 차이 0 + 새 미추적 파일만이면 그 전문이 전체 범위다(조회가 모두 성공했으면 불완전 아님)
+          const v = fullRangeVerdict({ tracked: r.diff, untracked: untrackedDiff, worktree: first.diff });
+          if (v.diff == null) {
             r = { ...first, targetRef: recoveryWide ? targetRef : `${b.slice(0, 7)}..HEAD` }; // 넓혀도 비면 종전 diff 그대로(새 STOP 금지)
-            if (first.diff.trim()) { incomplete = true; note(`⚠ [${story}] review: 전체 범위가 비었는데 워킹트리 diff 는 있다 — 일부만 리뷰하므로 done 판정하지 않는다(리뷰 대기)`); } // (12-23 H6)
+            if (v.incomplete) { incomplete = true; note(`⚠ [${story}] review: 전체 범위가 비었는데 워킹트리 diff 는 있다 — 일부만 리뷰하므로 done 판정하지 않는다(리뷰 대기)`); } // (12-23 H6)
           }
           else {
-            r.diff += untrackedDiff; r.files.push(...untrackedFiles.filter((f) => !r.files.includes(f)));
+            r.diff = v.diff; r.files.push(...untrackedFiles.filter((f) => !r.files.includes(f)));
             r.targetRef = `${b.slice(0, 7)}..워킹트리(HEAD ${headSha().slice(0, 7)} + 미커밋 ${recoveryWide ? "변경" : "문서"})`;
           }
         }
@@ -2185,12 +2187,15 @@ for (const story of stories) {
     if (stage === "replan" || stage === "mockup") invalidate(story, ...(stages.includes("dev") ? ["dev", "qa", "review"] : ["qa", "review"]));
     if (stage === "dev") invalidate(story, "qa", "review");
 
+    const mdBeforeReview = stage === 'review' && !dryRun ? (() => { try { const sf = findStoryFile(story); return sf ? readFileSync(sf, 'utf8') : null; } catch { return null; } })() : null;
     try { runStage(stage, story); } // 실패 시 내부에서 exit (인증 오류는 대기 모드 시 자동 재시도)
     catch (e) { if (e instanceof RecoveryReviewDeferred) continue; throw e; } // 회수 리뷰를 미룸 — 아래 완주 판정이 리뷰 대기(exit 8)로 보낸다
     // (2026-12-23 sol 6.2 재확인) 전체 범위를 못 본 부분 리뷰는 **완료로 적지 않는다** — state 의 review 완료·리뷰 결과·매니페스트 T6 근거를 모두 비워
     // 중간에 끊겨 다시 돌아도 review 를 건너뛰지 않고, 매니페스트에도 리뷰 통과가 남지 않게 한다(아래 완주 판정이 리뷰 대기 exit 8 로 보낸다).
     if (stage === 'review' && !dryRun && reviewIncomplete.has(story)) {
       delete reviewResults[story]; invalidate(story, 'review'); holdStory(story);
+      // (O3 최종) 이번 리뷰가 남긴 라운드 헤딩·Clean review 를 정규 회차 밖 표기로 — 리뷰 상한·총량에 세지 않고 완료 근거처럼 보이지 않게
+      if (mdBeforeReview != null) { try { const sf = findStoryFile(story); if (sf) { const cur = readFileSync(sf, 'utf8'); const out = markIncompleteRounds(mdBeforeReview, cur); if (out !== cur) writeFileSync(sf, out); } } catch (e) { note(`⚠ [${story}] 불완전 리뷰 라운드 표기 실패(${e?.code ?? e?.message}) — 회차에 셀 수 있다`); } }
       // QA 재검증은 그대로 — 리뷰 도중 코드가 바뀌었으면 RED 가 리뷰 대기(exit 8)로 묻히지 않게 종전과 같은 자리에서 다시 돈다
       if (state.quality?.[story]?.fingerprint !== codeFingerprint()) { note(`[${story}] review 이후 코드 또는 QA 근거 변경 — QA 재검증`); runQualityLoop(story); markDone(story, 'qa'); }
       continue;

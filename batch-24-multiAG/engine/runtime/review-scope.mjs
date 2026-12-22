@@ -11,6 +11,10 @@
 /** 범위 밖 지적 표식 — 리뷰어가 줄에 붙이고, 계수기(countOpenFindings · story-ledger.openFindings)는 이 표식 줄을 열린 지적으로 세지 않는다. */
 export const FOREIGN_MARK = '[다른 스토리 소관:'
 export const FOREIGN_MARK_RE = /\[다른 스토리 소관:/
+// (O3 최종 · 2026-12-23) 엔진이 만든 AC 실패 항목 — 표식·소유와 관계없이 이관·이월 대상에서 항상 뺀다(AC 실패는 고쳐질 때까지 열린 high)
+export const ENGINE_AC_RE = /\(엔진 기재 · AC 실패/
+/** 엔진 기재 줄에 옮겨 적는 리뷰어 문구의 이관 표식을 무력화한다(「[다른 스토리 소관:」 → 「[다른 스토리 소관 언급:」). */
+export const neutralizeForeignMark = (s) => String(s ?? '').replace(/\[다른 스토리 소관:/g, '[다른 스토리 소관 언급:')
 
 const INACTIVE = new Set(['done', 'backlog', 'deferred'])
 const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
@@ -20,7 +24,7 @@ const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\
  * `## File List` · `### File List` · `#### File List (설명)` 를 받는다. 항목 = `- `/`* ` 줄(체크박스 허용) — 백틱이 있으면 첫 백틱 안,
  * 없으면 첫 낱말(끝의 설명 괄호·구두점 제거). `\` → `/`. 절은 다음 헤딩에서 끝난다 · 펜스 안 줄은 무시.
  */
-export function parseFileListLoose(md, { forOwner = false } = {}) {
+export function parseFileListLoose(md) {
   const lines = String(md ?? '').split(/\r?\n/)
   let inList = false, inFence = false, found = false
   const out = []
@@ -35,19 +39,10 @@ export function parseFileListLoose(md, { forOwner = false } = {}) {
     if (!inList) continue
     const b = /^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$/.exec(line)
     if (!b) continue
-    // (2026-12-23 sol 6.2 재확인 · O3 「범위가 커지면 안전한 쪽」) 설명 문법(괄호·대시·콜론·굵은 글씨 …)을 하나씩 가르는 판정은 예외가 끝없이 나와 뺐다.
-    // 남의 스토리 소유(forOwner) = **원래 규칙 그대로**(첫 백틱 · 없으면 첫 낱말) — 이 변경 전과 같은 소유 판정.
-    // 자기 스토리(기본) = 원래 규칙 + 한 줄의 나머지 백틱 경로까지 — 더 읽으면 자기 리뷰가 조금 넓어질 뿐, 덜 읽으면 자기 파일이 범위·소유에서 빠진다(모르면 리뷰에 남긴다).
-    const first = /`([^`]+)`/.exec(b[1])
-    const codes = [first ? first[1] : b[1].split(/[\s(]/)[0]]
-    // 자기: 나머지 백틱 + 백틱 앞 첫 낱말 — 단 **경로 모양(/ 나 . 이 든)** 일 때만 더한다. 「Pending:」 같은 설명 낱말이 들어가면 자기 목록이 비지 않아
-    // ownOnly 제한이 켜지고 실제 구현 파일이 리뷰 범위에서 빠진다(sol 6.2 7차 · 원래 규칙이 비운 목록은 그대로 비워 둔다)
-    const pathLike = (t) => /[/\\.]/.test(String(t ?? '').replace(/[,;:]+$/, '')) && !/^\(.*\)$/.test(String(t).trim())
-    if (!forOwner && first) codes.push(...[...b[1].matchAll(/`([^`]+)`/g)].slice(1).map((c) => c[1]).filter(pathLike), ...(first.index > 0 ? [b[1].split(/[\s(]/)[0]].filter(pathLike) : []))
-    for (let raw of codes) {
-      raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
-      if (raw && !raw.startsWith('~~')) out.push(raw)
-    }
+    const code = /`([^`]+)`/.exec(b[1])
+    let raw = code ? code[1] : b[1].split(/[\s(]/)[0]
+    raw = normPath(raw.replace(/\s*\([^)]*\)\s*$/, '').replace(/[,;:]+$/, ''))
+    if (raw && !raw.startsWith('~~')) out.push(raw)
   }
   return found ? [...new Set(out)] : null
 }
@@ -108,7 +103,7 @@ export function activeOwners({ sprintText, story = '', ownKey = '', readStory })
     let r
     try { r = readStory(key) } catch { r = null } // 한 스토리를 못 읽어도 그 스토리만 건너뛴다(소유 불분명 = 남긴다)
     if (!r || r.text == null) continue
-    const entries = parseFileListLoose(r.text, { forOwner: true }) ?? [] // (12-23) 남의 소유 = 이 변경 전 규칙 그대로(첫 백틱 · 없으면 첫 낱말 — 그 규칙의 한계도 그대로)
+    const entries = parseFileListLoose(r.text) ?? []
     if (r.file) entries.push(normPath(r.file)) // 그 스토리의 md 자체도 그 스토리 소유다
     if (entries.length) owners.push({ key: r.key ?? key, entries })
   }
@@ -259,6 +254,46 @@ export const pathGuarded = (text, res = [NO_DEFER_PATH_DEFAULT_RE], extraPaths =
 const LOC_REF_RE = /\[([^\]\s]+?):\d+(?::\d+)?\]|`([^`\s]+?)(?::\d+(?::\d+)?)?`/g
 // (2026-12-23 sol 6.2 재확인 H3) `[deploy-guard:25]` 처럼 소문자·확장자 없는 이름도 `[…:줄]` 위치 표기면 경로다(형태 무관) · 백틱은 산문 코드와 섞이므로 구분자·점·대문자 파일명·`:줄` 이 있을 때만
 const locRefs = (t) => [...String(t ?? '').matchAll(LOC_REF_RE)].map((m) => m[1] != null ? m[1] : (m[2] && (/[/\\.]/.test(m[2]) || /^[A-Z][A-Za-z]*(file)?$/.test(m[2]) || /:\d+/.test(m[0])) ? m[2] : '')).filter(Boolean)
+
+/**
+ * (O3 최종 · 2026-12-23) 전체 범위(기준점..워킹트리) 리뷰 diff 판정 — 순수.
+ * tracked = 기준점..워킹트리 추적 파일 diff · untracked = 새 미추적 파일 전문 · worktree = 워킹트리 vs HEAD diff(폴백 후보).
+ * 조회가 모두 성공했다는 전제(git 실패는 호출부가 따로 불완전 처리). 추적 차이가 0 이어도 새 파일 전문이 있으면 그것이 전체 범위다(불완전 아님).
+ * 전체 범위가 아무것도 못 봤는데 워킹트리엔 변경이 있을 때만 불완전(diff=null → 호출부가 종전 폴백을 쓴다).
+ */
+export function fullRangeVerdict({ tracked = '', untracked = '', worktree = '' } = {}) {
+  if (String(tracked).trim()) return { diff: String(tracked) + String(untracked), incomplete: false }
+  if (String(untracked).trim()) return { diff: String(untracked), incomplete: false }
+  return { diff: null, incomplete: Boolean(String(worktree).trim()) }
+}
+
+/**
+ * (O3 최종 · 2026-12-23) 불완전 리뷰(전체 범위를 못 봄)가 남긴 라운드를 **정규 회차 밖**으로 돌린다 — 순수.
+ * before 에 없던 라운드 헤딩(「Review Findings …」)만 「Incomplete Review …」로 바꿔 회차 셈(countReviewRounds)·상한에서 빼고,
+ * 그 블록의 「✅ Clean review」 줄은 부분 리뷰 표기로 바꾼다(완료 근거처럼 보이지 않게). 지적 줄은 그대로 둔다(찾은 결함은 버리지 않는다).
+ */
+export function markIncompleteRounds(before, after) {
+  const prev = new Set(String(before ?? '').split(/\r?\n/))
+  const text = String(after ?? '')
+  const nl = text.includes('\r\n') ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/)
+  let inNew = 0 // 새 불완전 블록의 헤딩 깊이(0 = 밖)
+  for (let i = 0; i < lines.length; i++) {
+    const h = /^( {0,3})(#{1,6})([ \t]+)(.*)$/.exec(lines[i])
+    if (h) {
+      const depth = h[2].length
+      if (inNew && depth <= inNew) inNew = 0
+      const round = /^Review Findings([ \t]*[—–\-:·(].*)$/.exec(h[4])
+      if (round && depth >= 2 && depth <= 4 && !prev.has(lines[i])) {
+        lines[i] = h[1] + h[2] + h[3] + 'Incomplete Review' + round[1] + ' — 리뷰 대기 · 전체 범위를 못 봐 회차·완료 근거에서 뺌'
+        inNew = depth
+      }
+      continue
+    }
+    if (inNew && /^\s*- ✅ Clean review/.test(lines[i])) lines[i] = '- ⏳ 부분 리뷰 — 발견 0건이지만 전체 범위를 못 봐 완료 근거로 쓰지 않는다(리뷰 대기)'
+  }
+  return lines.join(nl)
+}
 
 /** 2차 이상 재검수 지시 문단(Claude·Codex 공통 · 2026-12-22). */
 export const RECHECK_RULE = '[재검토 규율 · 2차 이상] 앞선 라운드 기록을 먼저 읽는다. 이번 라운드의 finding(Patch/Decision)은 세 가지뿐이다 — ⓐ 직전 라운드 지적이 실제로 해소됐는가(안 고쳐졌으면 그 지적을 다시 낸다) ⓑ 직전 리뷰 뒤 바뀐 코드(회수 변경)가 만든 회귀 ⓒ 스토리 AC 항목을 직접 어기는 결함(AC 번호를 들 수 있는 것 · acVerdicts=fail). 그 밖의 새 지적은 Optional(기존 문제면 Defer)로 적는다 — 라운드마다 한 겹 더 깊게 파면 검토가 끝나지 않는다. 예외는 하나: 제품 코드·DB(마이그레이션·RLS·DB 함수)·Edge Function 경로의 실제 5범주 결함은 몇 차든 high + [5범주] 로 낸다.'
