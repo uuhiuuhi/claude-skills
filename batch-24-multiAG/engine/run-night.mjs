@@ -53,6 +53,7 @@ import { makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
 import { readRetroState, retroInWorktree, retroSkillReady, runEpicRetro, runRetroWorker, writeRetroState } from './epic-retro.mjs'
 import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
+import { findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
 import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
 import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
@@ -598,6 +599,41 @@ function touchLock() { // 심박 — 라운드 시작·배치 경계마다. 자�
     } catch { /* 이미 없음/손상 */ }
   })
 }
+
+/** 2026-12-23 실사고: Codex 실행 동안 옮겨 둔 민감 파일(.env.local 등)을 되돌리지 못했다. 그대로 두면 다음 슬롯이 파일 없이 조용히 돈다.
+ *  배치 전에 되돌릴 수 있는 것은 되돌리고, 그래도 프로젝트 폴더에 없으면 배치를 하나도 돌리지 않게 false 를 돌려준다(부르는 쪽이 exit 3 —
+ *  핀 불일치와 같은 길 · 편성 전이라 하루 시도 횟수를 쓰지 않는다). 파일이 돌아오거나 보관 폴더를 지우면 다음 시작 때 저절로 풀린다. */
+function heldFilesReady() {
+  if (dryRun) return true
+  let lost
+  try {
+    const { recovered } = recoverOrphanedHolds(process.cwd())
+    if (recovered.length) console.log(`· 이전 실행이 남긴 민감 파일 ${recovered.length}건을 되돌렸다`)
+    lost = findMissingHeldFiles(process.cwd())
+  } catch (e) {
+    console.log(`⚠ 민감 파일 보관함 확인 실패(무시하고 계속): ${e?.code ?? e?.message ?? e}`)
+    return true
+  }
+  if (!lost.length) return true
+  const list = lost.map((h) => `· 없는 파일: ${h.missing.map((f) => (h.inHold.includes(f) ? `${f}(보관 폴더에 있음)` : f)).join(', ')}\n  보관 폴더: ${h.holdDir}`).join('\n')
+  const body = `Codex 실행 동안 옮겨 둔 민감 파일이 프로젝트 폴더로 돌아오지 않았다. 파일 없이 돌지 않게 배치를 시작하지 않는다(exit 3).
+${list}
+푸는 법: ① 그 파일을 프로젝트 폴더에 되돌려 놓는다(다음 시작 때 저절로 풀린다) ② 더는 필요 없는 파일이면 그 보관 폴더를 지운다.`
+  console.error(`✖ 러너 정지 — 민감 파일 없음\n${body}`)
+  try {
+    const { day, save } = loadState()
+    // 창당 1회 — 단 다른 보관 폴더에서 새로 빠지면 같은 창이라도 다시 알린다
+    const key = [stopWindowId(new Date()), ...lost.map((h) => basename(h.holdDir))].join(' ')
+    day.notified ??= {}
+    if (day.notified.heldFilesMissing !== key) {
+      notify('러너 정지 — 민감 파일 없음', body, `되돌리지 못한 파일 ${lost.reduce((n, h) => n + h.missing.length, 0)}건 — 러너 정지. ${NTFY_BRIEF}`)
+      day.notified.heldFilesMissing = key
+      save()
+    }
+  } catch { /* 알림 실패가 종료 코드(3)를 바꾸지 않게 */ }
+  return false
+}
+if (!heldFilesReady()) await shutdown(3) // 워크트리 새로고침 전 — 추적 파일이 보관함에 남았으면 새로고침이 먼저 「미완 작업」으로 멈춘다
 
 if (autoPlan) {
   // ② Marker worktrees preserve unfinished work and local tooling commits in place.
@@ -2252,6 +2288,7 @@ let lastWorst = null
 let softStopStreak = 0 // 스토리 단위 STOP(exit 1)으로 끝난 라운드의 연속 횟수 — 연속 실행 상한 재료
 for (let round = 1; ; round++) {
   touchLock() // 심박 — 라운드 경계
+  if (round > 1 && !heldFilesReady()) { lastWorst = 3; break } // 1라운드는 시작 때 확인했다 · 아래 공통 종료(보고 보존 → exit 3)로 간다
   writeChainInfo() // 체인 게이트 재료 — 편성 전에 최신 실측
   const ds = doDownSync() // 하향 동기 — 낮의 결정·큐·목업 승인이 밤에 보인다
   assertOperationalRuntime()

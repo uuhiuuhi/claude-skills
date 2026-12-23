@@ -355,12 +355,13 @@ function makeFixture({ scripts = {}, stories = { '2-1-a': 'src/a.ts' }, inbox = 
 }
 
 function runEngine(fx, { args = [], env = {}, cwd = null } = {}) {
+  const tmp = join(fx.T, 'tmp'); mkdirSync(tmp, { recursive: true }) // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게
   const r = spawnSync(process.execPath, [
     ENGINE, '--stories', '2-1-a', '--stage-timeout-min', '5', '--wait-auth-min', '0', ...args,
   ], {
     cwd: cwd ?? fx.proj, encoding: 'utf8', timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     env: {
-      ...process.env, USERPROFILE: fx.home, HOME: fx.home, E2E_STATE: fx.state,
+      ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, USERPROFILE: fx.home, HOME: fx.home, E2E_STATE: fx.state,
       CLAUDE_BIN: join(fx.bin, IS_WIN ? 'claude.cmd' : 'claude'), CODEX_BIN: join(fx.bin, IS_WIN ? 'codex.cmd' : 'codex'),
       PIPELINE_NTFY_TOPIC: 'off', AUTO_CODEX_ALLOW_CWD: '1', E2E_REAL_GIT: REAL_GIT,
       E2E_DEV_ACTION: 'normal', E2E_QA_EXIT: '0', E2E_QA_LEAK: '', E2E_SEC_EXIT: '0', E2E_CLAUDE_401: '', E2E_CODEX_DECISION: '',
@@ -934,6 +935,7 @@ describe('[engine-e2e][N4/N5] Codex 실행 동안 민감 파일은 작업 디렉
       assert.equal(readFileSync(join(fx.proj, ...rel.split('/')), 'utf8'), body, `복원되지 않았다: ${rel}`)
     }
     assert.match(r.out, /민감 파일 격리 5건/)
+    assert.ok(existsSync(join(fx.T, 'tmp', 'auto-story-codex-env-hold')), '시험이 진짜 보관함(%TEMP%)을 썼다')
   })
   it('워커가 격리된 자리에 같은 이름의 새 파일을 만들면 복원 충돌 → exit 6(fail-closed · 원본은 보관 폴더)', () => {
     const fx = makeFixture({ files: { '.env.local': 'ORIGINAL_SECRET=keepme123\n' } })

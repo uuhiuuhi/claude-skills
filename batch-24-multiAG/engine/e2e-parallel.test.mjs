@@ -222,10 +222,11 @@ function makeFixture({ config = {}, models = { dev: 'fable', review: 'codex' }, 
 }
 
 function runRunner(fx, { env = {}, args = [] } = {}) {
+  const tmp = join(fx.T, 'tmp'); mkdirSync(tmp, { recursive: true }) // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게
   const r = spawnSync(process.execPath, [join(fx.proj, 'tools', 'auto', 'run-night.mjs'), '--queue', join(fx.proj, 'tools', 'auto', 'night-queue.json'), ...args], {
     cwd: fx.proj, encoding: 'utf8', timeout: 240_000, maxBuffer: 64 * 1024 * 1024,
     env: {
-      ...process.env, USERPROFILE: fx.home, HOME: fx.home, AUTO_BATCH_STATE_DIR: fx.state, E2E_STATE: fx.state,
+      ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, USERPROFILE: fx.home, HOME: fx.home, AUTO_BATCH_STATE_DIR: fx.state, E2E_STATE: fx.state,
       CLAUDE_BIN: join(fx.bin, IS_WIN ? 'claude.cmd' : 'claude'), CODEX_BIN: join(fx.bin, IS_WIN ? 'codex.cmd' : 'codex'),
       PIPELINE_NTFY_TOPIC: 'off', E2E_CLAUDE_FAIL_STORY: '', E2E_CODEX_LIMIT: '', E2E_QA_FAIL_WHEN_BOTH: '',
       E2E_QA_FAIL_WHEN_BOTH_COMMITTED: '', E2E_QA_LEAK: '', E2E_CLAUDE_STOP_CLEAN_STORY: '', ...env,

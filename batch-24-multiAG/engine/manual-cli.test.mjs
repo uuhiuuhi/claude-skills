@@ -17,7 +17,8 @@ function fixture(t) {
   for(const args of [['init','-q'],['config','user.name','Fixture'],['config','user.email','fixture@test'],['add','.'],['commit','-qm','initial']]) {
     const r=spawnSync('git',args,{cwd:root,encoding:'utf8',windowsHide:true});assert.equal(r.status,0,r.stderr);
   }
-  const env={...process.env,CLAUDE_BIN:process.execPath,CODEX_BIN:process.execPath};delete env.NODE_TEST_CONTEXT;delete env.AUTO_STORY_RUNTIME;
+  const tmp=join(root,'.git','tmp');mkdirSync(tmp); // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게(.git 안 = 작업 트리 무변경)
+  const env={...process.env,TEMP:tmp,TMP:tmp,TMPDIR:tmp,CLAUDE_BIN:process.execPath,CODEX_BIN:process.execPath};delete env.NODE_TEST_CONTEXT;delete env.AUTO_STORY_RUNTIME;
   const run=args=>spawnSync(process.execPath,[cli,...args],{cwd:root,env,encoding:'utf8',timeout:30000,windowsHide:true});
   return {root,put,run};
 }

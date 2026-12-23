@@ -39,6 +39,10 @@ test('CLI — --stub 없이 부르면 거부한다(실 LLM 벤치를 이 도구�
 
 test('runBench — 두 팔이 같은 스토리 세트로 실제로 돌고 비교 가능한 계측을 낸다', { timeout: 300_000 }, () => {
   const root = mkdtempSync(join(tmpdir(), 'nbo-bench-root-'))
+  // runBench 는 process.env 를 자식(러너·엔진)에 그대로 넘긴다 — 그동안만 임시 폴더를 바꿔 진짜 민감 파일 보관함을 쓰지 않게 한다
+  const tempKeys = ['TEMP', 'TMP', 'TMPDIR']
+  const before = tempKeys.map((k) => process.env[k])
+  for (const k of tempKeys) process.env[k] = root
   try {
     const out = join(root, 'bench-stub.md')
     const r = runBench({ out, root })
@@ -65,5 +69,8 @@ test('runBench — 두 팔이 같은 스토리 세트로 실제로 돌고 비교
     assert.match(doc, /## 비교/)
     assert.match(doc, /비교 유효/)
     assert.match(doc, /NOT VERIFIED/)
-  } finally { rmSync(root, { recursive: true, force: true }) }
+  } finally {
+    tempKeys.forEach((k, i) => { if (before[i] === undefined) delete process.env[k]; else process.env[k] = before[i] })
+    rmSync(root, { recursive: true, force: true })
+  }
 })

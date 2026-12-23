@@ -61,7 +61,7 @@ function makeE2E({ traps = {}, config = {}, scripts = {}, isolated = true } = {}
   const T = mkdtempSync(join(tmpdir(), 'nbo-af-'))
   temps.push(T)
   const home = join(T, 'home'), state = join(T, 'state'), afState = join(T, 'af-state'), bin = join(T, 'bin'), stub = join(T, 'stub')
-  for (const d of [home, state, afState, bin, stub]) mkdirSync(d, { recursive: true })
+  for (const d of [home, state, afState, bin, stub, join(T, 'tmp')]) mkdirSync(d, { recursive: true })
 
   // ① 전역 스킬 사본 — 러너는 `~/.claude/skills/auto-story-finish/` 에서 엔진을 찾는다
   const skill = join(home, '.claude', 'skills', 'auto-story-finish')
@@ -131,6 +131,7 @@ function makeE2E({ traps = {}, config = {}, scripts = {}, isolated = true } = {}
 
 const baseEnv = (e) => ({
   ...process.env,
+  TEMP: join(e.T, 'tmp'), TMP: join(e.T, 'tmp'), TMPDIR: join(e.T, 'tmp'), // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게
   USERPROFILE: e.home, HOME: e.home,
   AUTO_BATCH_STATE_DIR: e.state, STUB_DIR: e.stub,
   CLAUDE_BIN: e.bins.claude, CODEX_BIN: e.bins.codex,

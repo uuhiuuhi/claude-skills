@@ -22,7 +22,7 @@
 // 원자 선점으로 · #11 `.env` 격리·복원 fail-closed(중첩 디렉터리 포함) · #12 「미열람 clean」을 실제 열람 증거로
 // 판정 · #8 마스킹 강화 + 민감 파일 diff 섹션 제거.
 import { spawn as spawnChild, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { assertSafeConfig, assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
@@ -313,7 +313,23 @@ export function collectSensitiveFiles(cwd, { skipDirs = ENV_SCAN_SKIP_DIRS, sens
 export const collectEnvFiles = collectSensitiveFiles
 
 const ORIGIN_MARK = '.hold-origin'
+const FILES_MARK = '.hold-files' // 옮길 파일의 상대 경로 목록(JSON 배열) — 값·내용은 적지 않는다
+const isHoldMark = (rel) => rel === ORIGIN_MARK || rel === FILES_MARK
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e?.code === 'EPERM' } }
+const isAbsent = (e) => e?.code === 'ENOENT' || e?.code === 'ENOTDIR'
+/** 있는가 — 「없음」이 아닌 오류(권한 등)는 없는 것으로 세지 않고 던진다. */
+const present = (root, rel) => { try { lstatSync(join(root, ...rel.split('/'))); return true } catch (e) { if (isAbsent(e)) return false; throw e } }
+/** 보관 폴더의 파일 목록 표식 — 표식이 없거나(옛 보관본) 깨졌으면 null(무엇이 빠졌는지 알 수 없다). */
+function heldFileList(holdDir) {
+  let text
+  try { text = readFileSync(join(holdDir, FILES_MARK), 'utf8') } catch (e) { if (isAbsent(e)) return null; throw e }
+  try { const list = JSON.parse(text); return Array.isArray(list) ? list.filter((r) => typeof r === 'string' && r) : null } catch { return null }
+}
+/** 보관 폴더에 표식 말고 남은 파일이 있는가(하위 폴더 포함 · 빈 폴더는 파일이 아니다). */
+const holdsFiles = (dir, rel = '') => readdirSync(dir, { withFileTypes: true }).some((e) => {
+  const r = rel ? `${rel}/${e.name}` : e.name
+  return e.isDirectory() ? holdsFiles(join(dir, e.name), r) : !isHoldMark(r)
+})
 
 /** 2026-10-08 실사고(BaroOS 10-03~10-08): Codex 실행 중 워커가 죽으면(한도 정지 · 경계 정지 · 강제 종료) `restoreEnvFiles` 가 못 돌아
  *  `.env.local` 이 보관 폴더에 고아로 남고, 그 뒤 모든 실DB·권한 검사가 「건너뜀」으로 돈다(품질 게이트가 비는데 초록 · 5-21 은 권한 보고서
@@ -337,7 +353,7 @@ export function recoverOrphanedHolds(cwd, { holdRoot = join(tmpdir(), 'auto-stor
       for (const e of readdirSync(dir, { withFileTypes: true })) {
         const r = rel ? `${rel}/${e.name}` : e.name
         if (e.isDirectory()) { walk(join(dir, e.name), r); continue }
-        if (r === ORIGIN_MARK) continue
+        if (isHoldMark(r)) continue
         const dst = join(cwd, ...r.split('/'))
         if (existsSync(dst)) continue // 새로 생긴 파일이 우선 — 보관본은 남긴다
         try { mkdirSync(dirname(dst), { recursive: true }); renameSync(join(dir, e.name), dst); recovered.push(r) } catch { /* 다음 기회 */ }
@@ -345,11 +361,35 @@ export function recoverOrphanedHolds(cwd, { holdRoot = join(tmpdir(), 'auto-stor
     }
     try { walk(holdDir, '') } catch { /* 폴더가 사라졌거나 잠김 */ }
     try {
-      const left = readdirSync(holdDir).filter((n) => n !== ORIGIN_MARK)
-      if (!left.length) rmSync(holdDir, { recursive: true, force: true })
+      // 목록에 있는데 양쪽 어디에도 없는 파일이 있으면 지우지 않는다 — 증거이자 러너가 멈출 근거다(findMissingHeldFiles).
+      const lost = (heldFileList(holdDir) ?? []).some((r) => !present(cwd, r))
+      if (!lost && !holdsFiles(holdDir)) rmSync(holdDir, { recursive: true, force: true })
     } catch { /* 남아도 무해 */ }
   }
   return { recovered, stale }
+}
+
+/** 2026-12-23 실사고: 복원하려 할 때 보관함에도 파일이 없었다(원인 미상). 출처가 이 cwd 인 보관 폴더 가운데 **목록에 적힌 파일이
+ *  지금 프로젝트 폴더에 없는 것**을 찾는다 — 러너가 파일 없이 조용히 시작하지 않게 하는 근거다. 읽기만 한다. 목록이 없는 옛 보관본은
+ *  세지 않는다. 읽지 못한 곳이 있으면 찾은 것을 먼저 돌려주고, 찾은 것이 없을 때만 던진다. 반환 [{ holdDir, missing, inHold }]. */
+export function findMissingHeldFiles(cwd, { holdRoot = join(tmpdir(), 'auto-story-codex-env-hold') } = {}) {
+  let dirs
+  try { dirs = readdirSync(holdRoot) } catch (e) { if (e?.code === 'ENOENT') return []; throw e }
+  const found = []
+  let firstError = null
+  for (const d of dirs) {
+    if (!/^\d+-\d+$/.test(d)) continue
+    const holdDir = join(holdRoot, d)
+    try {
+      let origin
+      try { origin = readFileSync(join(holdDir, ORIGIN_MARK), 'utf8').trim() } catch (e) { if (isAbsent(e)) continue; throw e }
+      if (origin !== resolve(cwd)) continue
+      const missing = (heldFileList(holdDir) ?? []).filter((r) => !present(cwd, r))
+      if (missing.length) found.push({ holdDir, missing, inHold: missing.filter((r) => present(holdDir, r)) })
+    } catch (e) { firstError ??= e }
+  }
+  if (!found.length && firstError) throw firstError
+  return found
 }
 
 export function hideSensitiveFiles(cwd, { holdRoot = join(tmpdir(), 'auto-story-codex-env-hold'), files = null } = {}) {
@@ -359,6 +399,7 @@ export function hideSensitiveFiles(cwd, { holdRoot = join(tmpdir(), 'auto-story-
   const holdDir = join(holdRoot, `${process.pid}-${Date.now()}`)
   mkdirSync(holdDir, { recursive: true })
   try { writeFileSync(join(holdDir, ORIGIN_MARK), resolve(cwd)) } catch { /* 표식 실패 = 이 보관본은 자동 회수 대상에서 빠질 뿐 */ }
+  try { writeFileSync(join(holdDir, FILES_MARK), JSON.stringify(names)) } catch { /* 표식 실패 = 빠진 파일 확인 대상에서 빠질 뿐 */ } // 옮기기 **전에** — 중간에 죽어도 목록이 남는다
   const moved = []
   for (const n of names) {
     const dest = join(holdDir, ...n.split('/'))
