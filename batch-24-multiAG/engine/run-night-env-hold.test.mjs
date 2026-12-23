@@ -4,7 +4,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -121,6 +121,70 @@ describe('[run-night] 되돌리지 못한 민감 파일이 있으면 배치를 �
     assert.equal(run(fx).status, 3)
     rmSync(dead, { recursive: true })
     assert.equal(run(fx).engineRuns, 1)
+  })
+
+  it('보관 폴더에 남은 파일이 없으면 남은 파일 안내를 붙이지 않는다', (t) => {
+    const fx = fixture(t)
+    const dead = killedWhileHolding(fx)
+    rmSync(join(dead, '.env.local'))
+    const [notice] = run(fx).notices
+    assert.ok(notice.includes(`보관 폴더: ${dead}\n푸는 법: ① 그 파일을 프로젝트 폴더에 되돌려 놓는다(다음 시작 때 저절로 풀린다) ② 더는 필요 없는 파일이면 그 보관 폴더를 지운다.`), notice)
+  })
+
+  it('복원 충돌로 다른 파일의 원본이 남아 있으면 수를 보여 주고 먼저 꺼내라고 한다(그냥 지우라고 하지 않는다)', (t) => {
+    const fx = fixture(t)
+    mkdirSync(join(fx.proj, 'web')); writeFileSync(join(fx.proj, 'web', '.env.other'), 'B=ORIGINALVALUE\n')
+    const dead = killedWhileHolding(fx)
+    rmSync(join(dead, '.env.local'))
+    mkdirSync(join(fx.proj, 'web'), { recursive: true }); writeFileSync(join(fx.proj, 'web', '.env.other'), 'B=NEWVALUE\n')
+    const r = run(fx)
+    assert.equal(r.status, 3, r.out.slice(-2000))
+    assert.equal(r.notices.length, 1)
+    for (const text of [r.notices[0], r.out]) {
+      assert.ok(text.includes(`보관 폴더: ${dead} — ⚠ 남은 파일 1개`), text)
+      assert.match(text, /지우기 전에 남은 파일을 먼저 꺼낸다/)
+      assert.doesNotMatch(text, /더는 필요 없는 파일이면/)
+      assert.doesNotMatch(text, /\.env\.other|VALUE/, '남은 파일의 이름·내용을 실었다')
+    }
+    assert.equal(read(join(dead, 'web', '.env.other')), 'B=ORIGINALVALUE\n')
+  })
+
+  it('빠졌다고 나온 파일이 보관 폴더에 있어도 먼저 꺼내라고 한다 · 빈 보관 폴더에만 지우라고 한다', (t) => {
+    const fx = fixture(t)
+    const alive = join(fx.holdRoot, `${process.pid}-1`) // 살아 있는 PID = 자동 회수가 손대지 않는다
+    renameSync(killedWhileHolding(fx), alive)
+    writeFileSync(join(fx.proj, '.env.local'), 'VITE_A=SECRETVALUE\n')
+    const empty = killedWhileHolding(fx)
+    rmSync(join(empty, '.env.local'))
+    const r = run(fx)
+    assert.equal(r.status, 3, r.out.slice(-2000))
+    const [notice] = r.notices
+    assert.ok(notice.includes('.env.local(보관 폴더에 있음)') && notice.includes(`보관 폴더: ${alive} — ⚠ 남은 파일 1개`), notice)
+    assert.ok(notice.includes(`보관 폴더: ${empty}\n`), notice)
+    assert.match(notice, /⚠ 표시가 없는 보관 폴더는 더는 필요 없는 파일이면 지운다/)
+    assert.ok(existsSync(join(alive, '.env.local')))
+  })
+
+  it('남은 파일 수를 알 수 없어도 멈추고, 지워도 된다고 하지 않는다', (t) => {
+    const fx = fixture(t, { env: false })
+    mkdirSync(join(fx.proj, 'web')); writeFileSync(join(fx.proj, 'web', '.env.local'), 'B=1\n')
+    const dead = killedWhileHolding(fx)
+    const sub = join(dead, 'web'), win = process.platform === 'win32' // 이 시험의 임시 폴더에만 건다
+    const acl = (...args) => assert.equal(spawnSync('icacls', [sub, ...args], { encoding: 'utf8', windowsHide: true }).status, 0, `icacls ${args.join(' ')}`)
+    try {
+      if (win) acl('/deny', '*S-1-1-0:(RD)'); else chmodSync(sub, 0)
+      let code = null
+      try { readdirSync(sub) } catch (e) { code = e.code }
+      if (code !== 'EPERM' && code !== 'EACCES') return t.skip(`권한 오류를 만들지 못하는 환경(${code})`)
+      const r = run(fx)
+      assert.equal(r.status, 3, r.out.slice(-2000))
+      assert.equal(r.engineRuns, 0)
+      assert.ok(r.notices[0].includes(`보관 폴더: ${dead} — ⚠ 남은 파일 수를 확인하지 못했다`), r.notices[0])
+      assert.match(r.notices[0], /지우기 전에 남은 파일을 먼저 꺼낸다/)
+      assert.doesNotMatch(r.notices[0], /더는 필요 없는 파일이면/)
+    } finally {
+      if (win) acl('/remove:d', '*S-1-1-0'); else chmodSync(sub, 0o700)
+    }
   })
 
   it('라운드 사이에 사라지면 다음 라운드를 열지 않는다', (t) => {

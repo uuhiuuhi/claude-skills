@@ -53,7 +53,7 @@ import { makeClaudePlanRunner, requestPlan } from './orchestrate.mjs'
 import { readRetroState, retroInWorktree, retroSkillReady, runEpicRetro, runRetroWorker, writeRetroState } from './epic-retro.mjs'
 import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
-import { findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
+import { countHeldFiles, findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
 import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
 import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
@@ -615,10 +615,15 @@ function heldFilesReady() {
     return true
   }
   if (!lost.length) return true
-  const list = lost.map((h) => `· 없는 파일: ${h.missing.map((f) => (h.inHold.includes(f) ? `${f}(보관 폴더에 있음)` : f)).join(', ')}\n  보관 폴더: ${h.holdDir}`).join('\n')
+  // 보관 폴더에 파일이 남아 있으면(또는 알 수 없으면) 지우라고 안내하지 않는다 — 안내대로 지우면 원본을 잃는다
+  const left = lost.map((h) => { try { return countHeldFiles(h.holdDir) } catch { return null } })
+  const leftNote = (n) => (n === 0 ? '' : ` — ⚠ ${n === null ? '남은 파일 수를 확인하지 못했다' : `남은 파일 ${n}개`} · 지우기 전에 남은 파일을 먼저 꺼낸다`)
+  const list = lost.map((h, i) => `· 없는 파일: ${h.missing.map((f) => (h.inHold.includes(f) ? `${f}(보관 폴더에 있음)` : f)).join(', ')}\n  보관 폴더: ${h.holdDir}${leftNote(left[i])}`).join('\n')
+  const removal = left.every((n) => n === 0) ? '더는 필요 없는 파일이면 그 보관 폴더를 지운다.'
+    : `⚠ 표시가 있는 보관 폴더는 그대로 지우지 않는다(원본을 잃을 수 있다).${left.includes(0) ? ' ⚠ 표시가 없는 보관 폴더는 더는 필요 없는 파일이면 지운다.' : ''}`
   const body = `Codex 실행 동안 옮겨 둔 민감 파일이 프로젝트 폴더로 돌아오지 않았다. 파일 없이 돌지 않게 배치를 시작하지 않는다(exit 3).
 ${list}
-푸는 법: ① 그 파일을 프로젝트 폴더에 되돌려 놓는다(다음 시작 때 저절로 풀린다) ② 더는 필요 없는 파일이면 그 보관 폴더를 지운다.`
+푸는 법: ① 그 파일을 프로젝트 폴더에 되돌려 놓는다(다음 시작 때 저절로 풀린다) ② ${removal}`
   console.error(`✖ 러너 정지 — 민감 파일 없음\n${body}`)
   try {
     const { day, save } = loadState()

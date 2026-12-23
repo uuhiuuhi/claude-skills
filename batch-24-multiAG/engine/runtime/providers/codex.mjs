@@ -325,11 +325,11 @@ function heldFileList(holdDir) {
   try { text = readFileSync(join(holdDir, FILES_MARK), 'utf8') } catch (e) { if (isAbsent(e)) return null; throw e }
   try { const list = JSON.parse(text); return Array.isArray(list) ? list.filter((r) => typeof r === 'string' && r) : null } catch { return null }
 }
-/** 보관 폴더에 표식 말고 남은 파일이 있는가(하위 폴더 포함 · 빈 폴더는 파일이 아니다). */
-const holdsFiles = (dir, rel = '') => readdirSync(dir, { withFileTypes: true }).some((e) => {
+/** 보관 폴더에 표식 말고 남은 파일 수(하위 폴더 포함 · 빈 폴더는 파일이 아니다). 읽지 못한 곳이 있으면 던진다 — 0 으로 세지 않는다. */
+export const countHeldFiles = (dir, rel = '') => readdirSync(dir, { withFileTypes: true }).reduce((n, e) => {
   const r = rel ? `${rel}/${e.name}` : e.name
-  return e.isDirectory() ? holdsFiles(join(dir, e.name), r) : !isHoldMark(r)
-})
+  return n + (e.isDirectory() ? countHeldFiles(join(dir, e.name), r) : Number(!isHoldMark(r)))
+}, 0)
 
 /** 2026-10-08 실사고(BaroOS 10-03~10-08): Codex 실행 중 워커가 죽으면(한도 정지 · 경계 정지 · 강제 종료) `restoreEnvFiles` 가 못 돌아
  *  `.env.local` 이 보관 폴더에 고아로 남고, 그 뒤 모든 실DB·권한 검사가 「건너뜀」으로 돈다(품질 게이트가 비는데 초록 · 5-21 은 권한 보고서
@@ -363,7 +363,7 @@ export function recoverOrphanedHolds(cwd, { holdRoot = join(tmpdir(), 'auto-stor
     try {
       // 목록에 있는데 양쪽 어디에도 없는 파일이 있으면 지우지 않는다 — 증거이자 러너가 멈출 근거다(findMissingHeldFiles).
       const lost = (heldFileList(holdDir) ?? []).some((r) => !present(cwd, r))
-      if (!lost && !holdsFiles(holdDir)) rmSync(holdDir, { recursive: true, force: true })
+      if (!lost && !countHeldFiles(holdDir)) rmSync(holdDir, { recursive: true, force: true })
     } catch { /* 남아도 무해 */ }
   }
   return { recovered, stale }
@@ -385,7 +385,9 @@ export function findMissingHeldFiles(cwd, { holdRoot = join(tmpdir(), 'auto-stor
       try { origin = readFileSync(join(holdDir, ORIGIN_MARK), 'utf8').trim() } catch (e) { if (isAbsent(e)) continue; throw e }
       if (origin !== resolve(cwd)) continue
       const missing = (heldFileList(holdDir) ?? []).filter((r) => !present(cwd, r))
-      if (missing.length) found.push({ holdDir, missing, inHold: missing.filter((r) => present(holdDir, r)) })
+      // 보관함 조회에 실패한 파일은 inHold 에서만 뺀다 — 확인된 누락까지 버리면 러너가 파일 없이 돈다
+      const held = (r) => { try { return present(holdDir, r) } catch { return false } }
+      if (missing.length) found.push({ holdDir, missing, inHold: missing.filter(held) })
     } catch (e) { firstError ??= e }
   }
   if (!found.length && firstError) throw firstError

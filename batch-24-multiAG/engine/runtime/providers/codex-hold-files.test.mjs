@@ -2,7 +2,8 @@
 // 옮기기 전에 남기는 목록 표식(`.hold-files`)과 그 목록으로 빠진 파일을 찾는 함수를 문다. 보관함은 전부 이 시험의 임시 폴더다.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import * as codex from './codex.mjs'
@@ -110,6 +111,24 @@ describe('[codex] findMissingHeldFiles — 되돌리지 못한 파일 찾기(읽
     put(3, resolve(fx.cwd), '[".env')
     assert.deepEqual(find(fx), [])
     assert.deepEqual(codex.findMissingHeldFiles(fx.cwd, { holdRoot: join(fx.holdRoot, 'none') }), [])
+  })
+  it('보관함 안을 조회하다 권한 오류가 나도 누락은 결과에 남는다 — 조회 못 한 파일만 inHold 에서 빠진다', (t) => {
+    const fx = fixture(t, { '.env.local': 'VITE_A=1', 'web/.env': 'B=2' })
+    const dead = orphan(fx)
+    const sub = join(dead, 'web'), file = join(sub, '.env')
+    // Windows 는 파일의 속성 읽기와 상위 폴더의 목록 읽기를 함께 막아야 lstat 이 실패한다. 이 시험의 임시 폴더에만 건다.
+    const acl = (...args) => assert.equal(spawnSync('icacls', args, { encoding: 'utf8', windowsHide: true }).status, 0, `icacls ${args.join(' ')}`)
+    const win = process.platform === 'win32'
+    try {
+      if (win) { acl(file, '/deny', '*S-1-1-0:(RA)'); acl(sub, '/deny', '*S-1-1-0:(RD)') } else chmodSync(sub, 0)
+      let code = null
+      try { lstatSync(file) } catch (e) { code = e.code }
+      if (code !== 'EPERM' && code !== 'EACCES') return t.skip(`권한 오류를 만들지 못하는 환경(${code})`)
+      assert.deepEqual(find(fx), [{ holdDir: dead, missing: ['.env.local', 'web/.env'], inHold: ['.env.local'] }])
+      assert.throws(() => codex.countHeldFiles(dead), { code }, '셀 수 없는데 수를 돌려줬다')
+    } finally {
+      if (win) { acl(sub, '/remove:d', '*S-1-1-0'); acl(file, '/remove:d', '*S-1-1-0') } else chmodSync(sub, 0o700)
+    }
   })
   it('보관함을 읽지 못하면(없는 것이 아니라 오류) 던진다 — 러너가 경고로 남길 수 있게', (t) => {
     const fx = fixture(t)
