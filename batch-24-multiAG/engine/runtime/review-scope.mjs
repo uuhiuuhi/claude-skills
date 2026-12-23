@@ -8,9 +8,17 @@
 // 이 모듈은 순수하다(파일·git 을 직접 읽지 않는다) — 호출부가 텍스트와 읽기 함수를 준다. 어떤 오류도 리뷰를 막지 않게 호출부가 감싼다(fail-open).
 // ⚠️ 통합 게이트(landing · quality-gates 의 변경 범위)는 이 모듈을 쓰지 않는다 — 전체 범위 그대로다.
 
-/** 범위 밖 지적 표식 — 리뷰어가 줄에 붙이고, 계수기(countOpenFindings · story-ledger.openFindings)는 이 표식 줄을 열린 지적으로 세지 않는다. */
+/** 범위 밖 지적 표식 — 리뷰어가 줄에 붙이고, 계수기(countOpenFindings · story-ledger.openFindings)는 이 표식 줄을 열린 지적으로 세지 않는다.
+ *  예외(2026-12-23): high·5범주(guarded) 표식 줄은 담당 스토리의 접수가 확인돼 닫힐 때까지 **센다** — 그 전에는 완료를 막는다. */
 export const FOREIGN_MARK = '[다른 스토리 소관:'
 export const FOREIGN_MARK_RE = /\[다른 스토리 소관:/
+
+/** 이월 금지 5범주 어휘(보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포) — providers/codex.mjs 가 다시 내보낸다. */
+export const NO_DEFER_RE = /(보안|권한|인가|인증|RLS|policy|정책 우회|세션|토큰|비밀번호|개인정보|마스킹|연락처|주민|데이터 손실|유실|삭제 복구|복구 불가|백업|결제|청구|금액|과금|외부 발송|발송|배포|deploy|마이그레이션 롤백|security|privacy|PII|data loss|billing|payment)/i
+/** 리뷰어 표식: 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지. */
+export const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
+/** 이관으로 사라지면 안 되는 지적인가 — line = 지적 첫 줄 · full = 이어지는 줄까지 포함한 전문. */
+export const isGuardedFinding = (line, full = line) => /\[(?:high|critical)\]/i.test(line) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)
 
 const INACTIVE = new Set(['done', 'backlog', 'deferred'])
 const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
@@ -90,18 +98,18 @@ export function parseSprintRows(text) {
   return [...rows.values()]
 }
 
-/** 다른 활성 스토리(done/backlog/deferred 아님 · 자기 자신 제외)의 소유 목록 [{key, entries}]. 스토리 파일이 없거나 File List 가 없으면 건너뛴다. */
-export function activeOwners({ sprintText, story = '', ownKey = '', readStory }) {
+/** 다른 활성 스토리(done/backlog/deferred 아님 · 자기 자신 제외)의 소유 목록 [{key, entries, status}]. 스토리 파일이 없거나 File List 가 없으면 건너뛴다. */
+export function activeOwners({ sprintText, story = '', ownKey = '', readStory, active = (status) => !INACTIVE.has(status) }) {
   const owners = []
   for (const { key, status } of parseSprintRows(sprintText)) {
-    if (INACTIVE.has(status)) continue
+    if (!active(status)) continue
     if (sameStory(key, ownKey) || sameStory(key, story)) continue
     let r
     try { r = readStory(key) } catch { r = null } // 한 스토리를 못 읽어도 그 스토리만 건너뛴다(소유 불분명 = 남긴다)
     if (!r || r.text == null) continue
     const entries = parseFileListLoose(r.text) ?? []
     if (r.file) entries.push(normPath(r.file)) // 그 스토리의 md 자체도 그 스토리 소유다
-    if (entries.length) owners.push({ key: r.key ?? key, entries })
+    if (entries.length) owners.push({ key: r.key ?? key, entries, status })
   }
   return owners
 }
@@ -109,6 +117,62 @@ export function activeOwners({ sprintText, story = '', ownKey = '', readStory })
 /** 파일을 소유한 다른 활성 스토리 키(여럿이면 `, ` 로 잇는다) — 없으면 ''. */
 export function ownerOfPath(owners, file) {
   return (owners ?? []).filter((o) => o.entries.some((e) => entryMatches(e, file))).map((o) => o.key).join(', ')
+}
+
+// ── 중요 지적(guarded)의 이관 판정(2026-12-23 · BarosOne 22-7 5차 high 4건 오이관) ────────────────────────────────
+// 원 스토리에서 닫아도 되는 것은 「담당이 하나로 확인됐고 그 스토리가 아직 안 끝났을 때」뿐이다. 판정은 네 갈래다 —
+//   own   = 이 스토리 몫(이 스토리 File List·키 경로의 파일이거나 이 스토리 AC 위반) → 보통의 열린 지적처럼 회수한다
+//   ready = 담당 확인됨 → 원장에 적고 다시 읽어 확인한 뒤 닫는다
+//   wait  = 담당 미상·여럿·이미 끝남 → 열어 둔다(개발자가 풀 수 없으므로 편성에서 뺀다)
+const UNFINISHED = new Set(['backlog', 'ready-for-dev', 'in-progress', 'review'])
+const AC_SRC = '(?:(?<![A-Za-z0-9])AC(?:[ \\t]*-?[ \\t]*\\d+)?(?![A-Za-z])|합격[ ]?조건|수용[ ]?(?:기준|조건)|acceptance criteri(?:a|on))'
+const AC_RE = new RegExp(AC_SRC, 'i')
+const AC_FAIL_RE = new RegExp(AC_SRC + '\\s*(?:의|가|이|을|를|은|는|=|:)?\\s*(?:실패|fail)', 'i')
+const VIOLATION_RE = /위반|미충족|미달|어긋|어긴|깨(?:진|지|뜨|졌)|(?:충족|만족|보장|준수)[가-힣]*\s*(?:못|않|안)|지키지\s*(?:못|않)|violat|\bunmet\b|fails?\b|not (?:met|satisf)/i
+const NOT_VIOLATION_RE = /(?:위반|미충족|실패)(?:은|는|이|가|도)?\s*(?:아니|아님|아닌|없)|영향\s*없/g
+
+/** 지적 전문이 **이 스토리의** 합격 조건(AC) 위반이라고 적었는가 — 한 문장 안에 AC 와 위반 표현이 함께 있을 때만.
+ *  다른 스토리 번호를 앞에 붙인 AC(「21-1 의 AC-2」)는 그 스토리 것이라 뺀다. */
+export function violatesOwnAc(text, ownKey = '') {
+  const own = storyNumber(ownKey)
+  return String(text ?? '').split(/(?<=[가-힣])\.\s|\r?\n|[;。]/).some((raw) => {
+    const s = raw.replace(NOT_VIOLATION_RE, ' ')
+      .replace(/(?<![\d.-])(\d+)[-.](\d+)(?:\s*(?:번|스토리))?(?:\s*의)?\s*AC(?:\s*-?\s*\d+)?/gi, (m, a, b) => (own && a === own[0] && b === own[1] ? m : ' '))
+    return AC_FAIL_RE.test(s) || (AC_RE.test(s) && VIOLATION_RE.test(s))
+  })
+}
+
+/** 표식 안의 경로들 — 「a.py · b.js」「a.ts, b.ts」「a.ts:12」를 받는다. */
+const markPaths = (path) => String(path ?? '').split(/\s+·\s+|,\s*|\s+및\s+/)
+  .map((p) => normPath(p.replace(/`/g, '')).replace(/:\d+(?:[-~:]\d+)?$/, '')).filter(Boolean)
+
+/**
+ * guarded 이관 판정기(순수) — 스토리 목록은 처음 쓸 때 한 번만 읽는다.
+ * @param {{story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, readStory:(key:string)=>({key?:string,file?:string,text:string}|null)}} o
+ * @returns {(f:{path:string, full:string})=>{kind:'own'|'ready'|'wait', owner:string, why:string, candidates:string[]}}
+ */
+export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintText = null, readStory }) {
+  const own = parseFileListLoose(ownText) ?? []
+  let owners = null
+  const allOwners = () => (owners ??= activeOwners({ sprintText, story, ownKey, readStory, active: () => true }))
+  const wait = (why, candidates = []) => ({ kind: 'wait', owner: '', why, candidates })
+  return ({ path, full }) => {
+    if (violatesOwnAc(full, ownKey || story)) return { kind: 'own', owner: '', why: '이 스토리 합격 조건(AC) 위반으로 적힘', candidates: [] }
+    const paths = markPaths(path)
+    if (!paths.length) return wait('표식에 경로가 없어 담당을 찾지 못함')
+    if (paths.some((p) => own.some((e) => entryMatches(e, p)) || pathHasStoryKey(p, ownKey) || pathHasStoryKey(p, story))) return { kind: 'own', owner: '', why: '이 스토리 File List·키 경로의 파일', candidates: [] }
+    if (sprintText == null) return wait('상태표(sprint-status)를 읽지 못해 담당을 확인하지 못함')
+    const found = new Set()
+    for (const p of paths) {
+      const hit = allOwners().filter((o) => o.entries.some((e) => entryMatches(e, p)))
+      const live = hit.filter((o) => UNFINISHED.has(o.status))
+      if (live.length > 1) return wait(`담당 후보가 여럿(${live.map((o) => o.key).join(', ')})`, live.map((o) => o.key))
+      if (!live.length) return wait(hit.length ? `담당 스토리가 이미 끝남(${hit.map((o) => `${o.key}=${o.status}`).slice(0, 3).join(', ')})` : '담당 스토리를 찾지 못함(소유 미상)')
+      found.add(live[0].key)
+    }
+    if (found.size > 1) return wait(`파일마다 담당이 다름(${[...found].join(', ')})`, [...found])
+    return { kind: 'ready', owner: [...found][0], why: '담당 확인', candidates: [] }
+  }
 }
 
 /**

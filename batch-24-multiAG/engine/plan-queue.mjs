@@ -29,8 +29,9 @@ import * as RULES from './runner-rules.mjs'
 // 해석 규칙을 고칠 일이 있으면 story-ledger.mjs 한 곳만 고친다. 종전 소비자 호환을 위해 재수출한다.
 import {
   MOCKUP_GATE_DEFAULT, openFindings, isHumanGateLine,
-  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction,
+  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction, foreignWait, foreignWaitText,
 } from './story-ledger.mjs'
+import { foreignJudge } from './runtime/review-scope.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
 import { buildDag, parseDependsOn, shortKey as shortOf, validatePlan } from './plan-dag.mjs'
@@ -140,7 +141,31 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (/^not-run/.test(String(engineLedger?.reviews?.[key]?.result?.result ?? ''))) return true
     return !(Number.isFinite(reviewAt) && reviewAt >= devAt)
   }
+  // (2026-12-23 BarosOne 21-1) 구현자 기록이 없는 스토리를 검토만으로 편성하면 엔진이 매번 멈춘다(12회 반복) — 엔진과 같은 근거(원장 · 검증 매니페스트 · 실행 일지)로 미리 본다.
+  // 원장 파일 자체가 없으면(엔진을 한 번도 안 돌린 저장소) 판단하지 않고 엔진에 맡긴다.
+  let runLogText = null
+  const hasLedger = existsSync(join(ART, 'auto-pipeline-logs', 'state.json'))
+  const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && RULES.implementerMissing({
+    state: engineLedger, manifest: readJson(join(ART, 'auto-pipeline-logs', `${key}-verification.json`)), story: key,
+    runLog: () => (runLogText ??= readIf(join(ART, 'auto-pipeline-logs', 'run-summary.log')) ?? ''),
+  })
   const sprintText = readIf(join(ART, 'sprint-status.yaml'))
+  // (2026-12-23 BarosOne 22-7) 다른 스토리로 넘긴 high·5범주 지적은 담당이 확인될 때까지 원 스토리에 열린 채 남는다 — 엔진과 같은 판정기로 본다.
+  const storyText = new Map()
+  const readStoryFor = (key) => {
+    if (!storyText.has(key)) storyText.set(key, readIf(join(ART, key + '.md')))
+    const text = storyText.get(key)
+    return text === null ? null : { key, file: `_bmad-output/implementation-artifacts/${key}.md`, text }
+  }
+  const foreignWaitFor = (key, text) => foreignWait(text, foreignJudge({ story: key, ownKey: key, ownText: text, sprintText, readStory: readStoryFor }))
+  /** 열린 것이 이관 확인 대기뿐이고 담당이 아직 확인되지 않았으면 제외한다(true) — 개발도 재검토도 이것을 못 푼다. 담당이 확인되면 다음 편성이 마감 재검수로 다시 연다. */
+  const heldOut = (key, wait) => {
+    const stuck = wait?.only ? wait.held.filter((f) => f.verdict.kind !== 'ready') : []
+    if (!stuck.length) return false
+    exclude(key, '이관 확인 대기 ' + stuck.length + '건: ' + foreignWaitText(stuck) + ' (개발·재검토로 풀리지 않음 — 담당 스토리가 확인되면 자동 편성)', 1,
+      { waitOn: [...new Set(stuck.flatMap((f) => f.verdict.candidates).map(shortOf))] })
+    return true
+  }
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''
   const inboxText = readIf(join(ART, 'DECISIONS-INBOX.md')) ?? ''
   const verdictsPath = String(gateCfg.verdictsPath ?? MOCKUP_GATE_DEFAULT.verdictsPath).split(/[/\\]+/).filter(Boolean)
@@ -260,16 +285,21 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       const stages = mp.stage ? ['create', 'mockup', 'dev', 'review'] : ['create', 'dev', 'review']
       return { ...r, kind: 'new', files: [], stages, force: false, notes: [mp.note].filter(Boolean) }
     }
-    const s = readStorySignals(text)
+    const wait = foreignWaitFor(r.key, text)
+    const s = wait ? wait.signals : readStorySignals(text) // 이관 대기 줄은 이 스토리가 회수할 일감이 아니다 — 나머지로 판정한다
     depsOf.set(r.key, depsFrom(r.key, text))
     if (s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman)
+    if (heldOut(r.key, wait)) return null
     if (s.unfinishedTasks === 0 && s.humanGateTasks > 0 && s.openPatches === 0 && r.status !== 'review') {
       return gateOut(r.key, 'gate', '사람 게이트만 남음: ' + String(s.humanGateLines[0] ?? '').slice(0, 120))
     }
     const recovery = r.status === 'review' || r.status === 'in-progress'
     const notes = []
     let kind, stages
-    if (((r.status === 'review' && s.unfinishedTasks === 0) || (recovery && awaitingReview(r.key))) && s.openPatches === 0 && !s.openDecision) { kind = 'closeout'; stages = ['review'] }
+    if (((r.status === 'review' && s.unfinishedTasks === 0) || (recovery && (awaitingReview(r.key) || wait?.only))) && s.openPatches === 0 && !s.openDecision) {
+      kind = 'closeout'; stages = ['review']
+      if (wait) notes.push('이관 담당 확인 — 접수 확인 뒤 닫고 재검수')
+    }
     else {
       kind = recovery ? 'recovery' : 'new'
       stages = kind === 'recovery' ? ['dev'] : ['create', 'dev', 'review']
@@ -313,6 +343,13 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     // 마감 재검수의 「무진전 → replan 선행」은 [replan, review] 그대로 둔다 — dev 를 강제로 끼우면 replan 이 바꿀 것이 없는
     // 스토리에서 dev 가 NO-OP(exit 4)로 서고 차단기가 센다(2026-09-26 13:0x 1-44 실사고). T6 「구현자 기록 없음」 STOP 은
     // 파이프라인이 막는다: replan/mockup 의 invalidate 가 이번 실행에 dev 가 없으면 dev 완료·workers 기록을 남긴다(2026-09-26 1-43 실사고).
+    // (2026-12-23) 단 구현자 기록이 어디에도 없으면 검토만으로는 끝날 수 없다 — 추측해 채우지 않고, 이미 있는 단계(replan 이 재확인 Task 를 열고 dev 가 수행)로
+    // 구현 기록을 새로 만든 뒤 검토한다. replan 이 Task 를 열어 주므로 위의 「바꿀 것 없는 dev」 NO-OP 이 아니다.
+    if (stages.includes('review') && !stages.includes('dev') && noImplementer(r.key)) {
+      stages = ['replan', 'dev', 'review']
+      replanHint = [replanHint, '구현자 기록이 없어 독립 검토를 증명할 수 없다 — 기존 구현을 합격 조건(AC)마다 코드·시험과 대조하고 빠진 것·틀린 것을 고치는 `- [ ]` Task 를 열어라(이미 맞는 AC 도 대조·시험 실행 Task 는 남긴다)'].filter(Boolean).join(' · ')
+      notes.push('구현자 기록 없음 → replan→dev 로 기록을 다시 만든 뒤 검토')
+    }
     // 어떤 갈래로든 replan 이 앞섰는데 회차가 상한이면 replan 을 떼고 dev 만 돌린다(리뷰 #1-2 · replan 무한 반복 방지)
     if (stages[0] === 'replan' && streak >= 2 && replansOf(r.key) >= autoCfg.maxReplansPerStory) return gateOut(r.key, 'question', limitWhy())
     return { ...r, kind, files: s.files, stages, force: kind !== 'new', notes, ...(replanHint ? { replanHint } : {}) }
@@ -360,8 +397,10 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       if (chainBlocksNew) return exclude(r.key, CHAIN_WHY()), null
       return { ...r, kind: 'new', files: [], stages: ['create', 'dev', 'review'], force: false }
     }
-    const s = readStorySignals(text)
+    const wait = foreignWaitFor(r.key, text)
+    const s = wait ? wait.signals : readStorySignals(text)
     depsOf.set(r.key, depsFrom(r.key, text))
+    if (heldOut(r.key, wait)) return null
     // 선택 기능을 켜면 guarded 도 full 처럼 「사람 질문 대기」 표식 스토리 자신은 편성하지 않는다 — 단계 B 대기 선행이 표식으로 뒤 스토리를 풀어 주면서
     // 자기는 마감 재검수로 다시 도는 일을 막는다(sol 6.2 H · 꺼지면 종전 그대로).
     if (STAGE_A_OPT && r.stageADone && (r.status === 'in-progress' || r.status === 'review') && s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman) // 표식 붙은 스토리만(표식 없는 스토리는 종전 그대로)
@@ -384,7 +423,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       // 규칙 10: review 상태 + 고칠 것 0 = **마감 재검수 후보** — 재검수 1회가 통과하면 done,
       // 새 findings 가 나오면 회수 재고가 된다. 종전에는 제외만 해서 미마무리가 영구 적체됐다.
       // in-progress 인데 0/0 인 기형 상태만 종전대로 제외(사람 확인 대상).
-      if (r.status !== 'review') return exclude(r.key, '회수분 0 — force 재실행은 헛돈다(규칙 8)'), null
+      if (r.status !== 'review' && !wait) return exclude(r.key, '회수분 0 — force 재실행은 헛돈다(규칙 8)'), null
       kind = 'closeout'
     } else if (recovery && s.unfinishedTasks === 0 && s.openPatches > 0) {
       return exclude(r.key, '열린 Patch ' + s.openPatches + '건인데 미완 Task 0 — dev 재투입 전제 미충족(규칙 4 · 라운드 절은 사람이 연다)'), null
@@ -396,6 +435,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (streakSpent(r.key, kind)) return exclude(r.key, STREAK_WHY(kind)), null
     // 체인 게이트: 미머지 체인이 길면 신규 착수만 보류한다(회수·마감 재검수는 계속).
     if (kind === 'new' && chainBlocksNew) return exclude(r.key, CHAIN_WHY()), null
+    if (kind === 'closeout' && noImplementer(r.key)) return exclude(r.key, '구현자 기록 없음 — 독립 검토를 증명할 수 없어 이 스토리만 보류(추측해 채우지 않는다 · 기록이 생기면 자동 편성)'), null
     if (kind === 'closeout') return { ...r, kind, files: s.files, stages: ['review'], force: true }
     return { ...r, kind, files: s.files, stages: kind === 'recovery' ? ['dev'] : ['create', 'dev', 'review'], force: kind === 'recovery' }
   }

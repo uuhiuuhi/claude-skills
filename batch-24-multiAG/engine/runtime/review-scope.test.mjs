@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { computeReviewScope, dropFileSections, entryMatches, foreignScopeBrief, parseFileListLoose, parseSprintRows, pathHasStoryKey, safeReviewScope, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs'
+import { computeReviewScope, dropFileSections, entryMatches, foreignJudge, foreignScopeBrief, parseFileListLoose, parseSprintRows, pathHasStoryKey, safeReviewScope, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs'
 import { routeForeignFindings, applyReviewTail } from './review-tail.mjs'
 import { appendForeignDeferred, countOpenFindings } from './story-writes.mjs'
 import { codexReviewPrompt, renderReviewFindings } from './providers/codex.mjs'
@@ -115,14 +115,15 @@ describe('[review-scope] 계수 — [다른 스토리 소관] 표식 줄은 열�
     '',
   ].join('\n')
   const owners = (p) => ({ 'src/pages/ContractsPage.tsx': '4-20-contracts', 'src/pages/TicketsPage.tsx': '1-53-tickets' })[p] ?? ''
-  it('countOpenFindings · story-ledger.openFindings 둘 다 표식 줄을 세지 않는다', () => {
-    assert.equal(countOpenFindings(MD, 'Patch'), 1)
-    assert.equal(countOpenFindings(MD, 'Decision'), 0)
-    assert.equal(openFindings(MD, 'Patch'), 1)
-    assert.equal(openFindings(MD, 'Decision'), 0)
+  const judge = foreignJudge({ story: '4-21', ownKey: '4-21-schedule', ownText: story(['src/pages/SchedulePage.tsx']), sprintText: SPRINT, readStory })
+  it('countOpenFindings · story-ledger.openFindings 둘 다 medium·low 표식 줄은 세지 않고, 열린 high·5범주 표식 줄은 센다(2026-12-23)', () => {
+    for (const count of [countOpenFindings, openFindings]) {
+      assert.equal(count(MD, 'Patch'), 2, '이 스토리 medium 1 + 이관 전 high 1(low 표식 줄은 제외)')
+      assert.equal(count(MD, 'Decision'), 1, '개인정보 어휘 = 5범주')
+    }
   })
   it('routeForeignFindings — 원장 가드 형식으로 닫고(소유·날짜) 5범주·high 는 guarded · 이 스토리 줄은 그대로', () => {
-    const r = routeForeignFindings(MD, { date: '2026-10-03', ownerOf: owners })
+    const r = routeForeignFindings(MD, { date: '2026-10-03', ownerOf: owners, judge })
     assert.equal(r.closed.length, 3)
     assert.deepEqual(r.closed.map((c) => [c.path, c.owner, c.guarded]), [
       ['src/pages/ContractsPage.tsx', '4-20-contracts', true],
@@ -141,7 +142,7 @@ describe('[review-scope] 계수 — [다른 스토리 소관] 표식 줄은 열�
     assert.match(t.deferred[0], /이 스토리 결함/)
   })
   it('appendForeignDeferred — 소유 스토리별 절 · 멱등(두 번 넣어도 한 번)', () => {
-    const { closed } = routeForeignFindings(MD, { date: '2026-10-03', ownerOf: owners })
+    const { closed } = routeForeignFindings(MD, { date: '2026-10-03', ownerOf: owners, judge })
     const once = appendForeignDeferred('# Deferred Work\n', { storyKey: '4-21-schedule', date: '2026-10-03', source: 'bmad-code-review', items: closed })
     assert.match(once, /^## Deferred from: bmad-code-review of 4-21-schedule \(2026-10-03\) — 다른 스토리 소관\(소유 = 4-20-contracts\)$/m)
     assert.match(once, /^## Deferred from: .* — 다른 스토리 소관\(소유 = 1-53-tickets\)$/m)

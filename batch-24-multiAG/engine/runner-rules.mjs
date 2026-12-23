@@ -917,11 +917,50 @@ export function blockedProviderFromExit(info) {
   return info.provider === 'codex' ? 'codex' : info.provider === 'claude' ? 'claude' : null
 }
 
+/** 엔진 실행 일지(run-summary.log)에서 이 스토리의 구현 모델을 읽는다(순수 · 2026-12-23) — 추측이 아니라 엔진이 실행 때 적은 줄만 근거다.
+ *  21-1 실사고: 구현 워커(opus)가 exit 0 으로 끝난 직후 커밋 가드가 멈춰 state.json 의 구현자 칸이 비었고, 마감 재검수가 12회 연속 헛돌았다.
+ *  확실할 때만 돌려준다: ① 일지에 남은 이 스토리의 구현·수리 실행이 **전부 같은 모델** ② 마지막 실행이 exit 0(시간 초과·NO-OP 아님) ③ 모델 이름이 구체적(cli-default·codex:default 아님).
+ *  하나라도 아니면 null — 어느 모델의 코드가 남았는지 모르는 것이다.
+ *  @returns {{provider:string, model:string, at:string}|null} */
+export function implementerFromRunLog(text, story) {
+  const models = new Set()
+  let cur = null, last = null
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const m = /^\[([^\]]+)\] (.*)$/.exec(raw)
+    if (!m) continue
+    const [, at, line] = m
+    if (line.startsWith(`[${story}][`)) {
+      const s = /^\[(CLAUDE|CODEX)\]\[(?:DEV|REPAIR)\] start model=(\S+)/.exec(line.slice(story.length + 2))
+      if (s) { cur = { provider: s[1].toLowerCase(), model: s[2] }; models.add(s[2]); last = null }
+      continue
+    }
+    const x = /^\s+exit=(\S+)(.*?) log=(.+)$/.exec(line)
+    if (x && cur) {
+      const name = x[3].trim().split(/[\\/]/).pop()
+      if (name === `${story}-dev.log` || (name.startsWith(`${story}-dev-repair-`) && /^\d+\.log$/.test(name.slice(`${story}-dev-repair-`.length)))) {
+        last = x[1] === '0' && !x[2].trim() ? { ...cur, at } : null
+        cur = null
+      }
+      continue
+    }
+    if (line.startsWith(`✖ NO-OP STOP — [${story}] dev`)) last = null
+  }
+  if (cur || !last || models.size !== 1 || /default$/.test(last.model) || last.model.startsWith('codex') !== (last.provider === 'codex')) return null
+  return last
+}
+
+/** 마감 재검수를 열어도 구현자 기록이 없어 멈출 스토리인가 — 엔진(ensureImplementer)과 **같은 근거**를 같은 순서로 본다(편성기용 · 순수).
+ *  @param {{state?:object, manifest?:object|null, runLog?:()=>string, story:string}} o runLog 는 앞의 둘에 없을 때만 읽는다 */
+export function implementerMissing({ state = {}, manifest = null, runLog = () => '', story }) {
+  if (state?.workers?.[`${story}::dev`]?.model || manifest?.workers?.dev?.model) return false
+  return !implementerFromRunLog(runLog(), story)
+}
+
 /** 감시자 「구현자 기록 부재」 서명을 슬롯 출력에서 되살린다(순수).
  *  엔진은 exit 5 와 함께 exit-info.json(why: missing implementation provenance)을 남기지만 그 부기는 러너 본 폴더가 아니라
  *  실행 폴더에 남거나 다음 스토리 부기에 덮여, 감시자는 「- **중단(exit 5)**: 마감 재검수 — <제목>」 한 줄만 서명으로 봤다 —
  *  플레이북 정규식이 그 줄에서 원인 문구를 못 찾아 12시간 넘게 복원이 돌지 않았다(2026-11-15 4-74 실사고).
- *  마지막 슬롯(`워크트리 기준:` 줄 이후)의 마지막 exit 5 중단 줄 바로 앞(같은 스토리 구간)에 엔진의
+ *  마지막 슬롯(`워크트리 기준:` 줄 이후)의 마지막 중단 줄(exit 1 — 2026-12-23 부터 한도 5 와 분리 · 옛 엔진은 5) 바로 앞(같은 스토리 구간)에 엔진의
  *  「⏸ [<키>] review: 실제 구현자 모델 기록이 없어 …」 줄이 있으면 그 스토리 키를 돌려준다. 없으면 null. */
 export function provenanceStopFromSlots(lines = []) {
   const arr = Array.isArray(lines) ? lines : []
@@ -929,7 +968,7 @@ export function provenanceStopFromSlots(lines = []) {
   for (let i = arr.length - 1; i >= 0; i--) if (/^워크트리 기준: /.test(arr[i])) { from = i; break }
   let stop = -1
   for (let i = arr.length - 1; i >= from; i--) if (/\*\*중단\(exit \d+\)\*\*/.test(arr[i])) { stop = i; break }
-  if (stop < 0 || !/\*\*중단\(exit 5\)\*\*/.test(arr[stop])) return null
+  if (stop < 0 || !/\*\*중단\(exit [15]\)\*\*/.test(arr[stop])) return null
   for (let i = stop - 1; i >= from; i--) {
     if (/^─+ STORY /.test(arr[i]) || /\*\*중단\(exit \d+\)\*\*/.test(arr[i])) return null
     const m = /^⏸ \[([^\]]+)\] review: 실제 구현자 모델 기록이 없어/.exec(arr[i])
@@ -938,17 +977,17 @@ export function provenanceStopFromSlots(lines = []) {
   return null
 }
 
-/** 감시자 플레이북 「구현자 기록 부재」의 state.json 복원(순수 · st 를 직접 고친다).
+/** 구현자 기록 복원(감시자 플레이북 「구현자 기록 부재」 · 엔진 ensureImplementer 공용 · 순수 · st 를 직접 고친다) — who 는 implementerFromRunLog 가 읽은 것만 넘긴다.
  *  검증 매니페스트는 `workers[<story>::dev]` **와** `done[<story>::dev]` 가 둘 다 있어야 dev 구현자를 싣는다
  *  (auto-story-pipeline finalizeManifest · `actual && isDone`). workers 만 복원하면 다음 마감 재검수가 T6 「구현자 기록 없음」으로
  *  또 선다(2026-10-11 실사고). 있는 칸은 건드리지 않고 없는 칸만 같은 시각(at)으로 채운다. 반환 added = 새로 적은 칸 이름. */
-export function restoreDevProvenance(st, story, who, at) {
+export function restoreDevProvenance(st, story, who, at, provenance = 'watchdog-restore') {
   st.workers ??= {}
   st.done ??= {}
   const key = `${story}::dev`
   const added = []
   if (!st.workers[key]?.model) {
-    st.workers[key] = { ...who, at, provenance: 'watchdog-restore', note: '감시자 복원 — 스토리 Dev Agent Record 에서 구현 모델을 읽음(없으면 opus 기본)' }
+    st.workers[key] = { ...who, at, provenance, note: '복원 — 엔진 실행 일지(run-summary.log)의 구현 실행 기록에서 읽음' }
     added.push('workers')
   }
   if (!st.done[key]) {

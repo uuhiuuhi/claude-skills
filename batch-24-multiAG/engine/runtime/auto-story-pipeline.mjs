@@ -56,7 +56,7 @@
 //     커밋 시점 = 스토리의 마지막 단계 완료 후 1회 · amend·force·태그 0 · 푸시 실패는 경고 후 계속(아침 사람 재시도).
 //   · 단계별 로그를 _bmad-output/implementation-artifacts/auto-pipeline-logs/ 에 기록
 //
-// exit code: 0=완료 / 1=단계·qa 실패 / 2=인자 오류 / 3=인증 오류(재로그인 필요) / 4=no-op(산출물 무변경)
+// exit code: 0=완료 / 1=단계·qa 실패(구현자 기록 누락 포함 — 한도가 아니다) / 2=인자 오류 / 3=인증 오류(재로그인 필요) / 4=no-op(산출물 무변경)
 //            / 5=사용량 한도(리셋 후 같은 명령 재실행=이어하기) / 6=커밋 가드 STOP(금지 경로·시크릿 패턴·브랜치 규칙 위반)
 //
 // 사용 (실행 cwd = 대상 프로젝트 루트):
@@ -92,11 +92,11 @@ import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMod
 import { storyRisk, storyDifficulty } from '../assign.mjs';
 import { readEvidenceFor } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
-import { parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
+import { implementerFromRunLog, parseFileList, restoreDevProvenance, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
-import { countReviewRounds, recoveryReviewPromotion } from '../story-ledger.mjs';
-import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
+import { countReviewRounds, foreignWait, foreignWaitText, openGuardedForeign, recoveryReviewPromotion } from '../story-ledger.mjs';
+import { applyReviewTail, applyReviewTailBlock, confirmForeignReceipts, routeForeignFindings, settleForeignFindings } from './review-tail.mjs';
+import { safeReviewScope, dropFileSections, foreignJudge, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
@@ -847,13 +847,13 @@ const REVIEW_POLICY = (s) => {
 };
 const prompts = {
   create: (s) => `/bmad-create-story ${s}\n\n${GUARD} 스토리 스펙(AC·파일 그라운딩)을 작성·저장하고 종료.`,
-  dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}`,
+  dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}${foreignDevBrief(s)}`,
   review: (s, excluded = []) => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
   // replan — 시니어 개발 기획자 재계획(자율운전 · 2026-09-03). 스토리 md·인박스·sprint-status 만 쓴다(코드 0줄).
   replan: (s) => [
     `[REPLAN] 스토리 ${s} 재계획 — 너는 시니어 개발 기획자다. 결정이 필요한 항목은 스스로 판단해 기록하고(사람은 인박스에서 사후 확인한다) 스토리 파일(_bmad-output/implementation-artifacts/${s}*.md)을 갱신하라. 코드는 고치지 않는다.`,
     "",
-    GUARD,
+    GUARD + foreignDevBrief(s),
     "",
     "절차:",
     "1) 스토리 파일 · epics.md 의 해당 절 · 열린 [Review][Patch]/[Review][Decision] · Dev Agent Record · Status 를 읽는다.",
@@ -936,6 +936,48 @@ function scopeReviewFiles(story, storyFile, files, ownOnly = false) {
     warn(`리뷰 범위 좁히기 실패(${e?.message ?? e}) — 종전 전체 범위로 리뷰한다`);
     return { kept: [...files], excludedByOwner: [], excludedOutside: [], owners: [], fallback: "오류" };
   }
+}
+
+// ── 중요 지적(high·5범주)의 이관 확인(2026-12-23 · 22-7) — 판정은 review-scope.foreignJudge · 여기는 파일 읽기·쓰기만 한다 ──
+function foreignJudgeFor(story, storyFile, ownText) {
+  const readStory = (key) => { const f = findStoryFile(key); return f ? { key: basename(f, ".md"), file: rel(f), text: readFileSync(f, "utf8") } : null; };
+  let sprintText = null;
+  try { sprintText = readFileSync(sprintStatusFile, "utf8"); } catch { /* 상태표를 못 읽으면 담당 미확인 = 닫지 않는다 */ }
+  return foreignJudge({ story, ownKey: basename(storyFile, ".md"), ownText, sprintText, readStory });
+}
+/** 이관 확인 대기 상태(없으면 null) — story-ledger.foreignWait. */
+function foreignWaitOf(story) {
+  const sf = findStoryFile(story);
+  if (!sf) return null;
+  const text = readFileSync(sf, "utf8");
+  return foreignWait(text, foreignJudgeFor(story, sf, text));
+}
+/** 앞선 라운드에서 열린 채 남은 이관 대기 지적을 지금 상태로 다시 확인한다(담당이 생겼으면 원장 접수를 확인하고 닫는다) — 검토 워커를 띄우기 **전에** 부른다. */
+function settleHeldForeign(story) {
+  const sf = findStoryFile(story);
+  if (!sf) return;
+  const md = readFileSync(sf, "utf8");
+  if (!openGuardedForeign(md).length) return;
+  const r = settleForeignFindings(md, {
+    storyKey: basename(sf, ".md"), source: "이관 재확인", date: today(), judge: foreignJudgeFor(story, sf, md), guardedOnly: true,
+    readLedger: deferredWorkBase, writeLedger: (t) => writeFileSync(deferredWorkFile, t),
+  });
+  if (r.error) note(`⚠ [${story}] 이관 원장 기록 실패(${r.error?.code ?? r.error?.message}) — 이관 대기 지적은 열린 채 남는다`);
+  if (!r.closed.length) return;
+  writeFileSync(sf, r.text);
+  note(`[${story}][REVIEW] 앞선 라운드 이관 대기 ${r.closed.length}건 — 담당 접수 확인 뒤 닫음(${r.closed.map((c) => `${c.path}→${c.owner}`).join(", ")})`);
+}
+/** 열린 표식 줄이 있을 때만 구현·재계획 지시문에 붙는 문장(없으면 빈 문자열 = 종전 지시문). */
+function foreignDevBrief(story) {
+  const sf = findStoryFile(story);
+  if (!sf) return "";
+  const text = readFileSync(sf, "utf8");
+  const open = openGuardedForeign(text);
+  if (!open.length) return "";
+  const judge = foreignJudgeFor(story, sf, text);
+  const mine = open.filter((f) => judge(f).kind === "own");
+  return " [이관 확인 대기] `[다른 스토리 소관: …]` 표식이 든 열린 지적은 엔진이 담당 스토리의 접수를 확인하고 닫는다 — 고치거나 닫거나 Task 로 옮기지 마라."
+    + (mine.length ? ` 단 다음은 이 스토리 몫으로 확인됐으니 보통의 열린 지적처럼 고쳐라: ${mine.map((f) => `「${f.line.trim().slice(0, 160)}」`).join(" ")}` : "");
 }
 
 function collectReviewDiff(story, storyFile, scoped) {
@@ -1097,27 +1139,35 @@ function applyCodexReview(story, res, w) {
   // (👤 2026-09-07 리뷰 꼬리 정책) N차 이상이면 high 가 아닌 열린 Patch 를 ⏭️ Defer 로 닫는다(이월 금지 5범주 제외 · review-tail.mjs).
   // **삽입 전 렌더 블록**에 적용한다 — insertReviewFindings 는 Tasks 절 끝에 넣으므로 파일 순서상 마지막 리뷰가 아닐 수 있다(Codex 교차리뷰 1차 M3).
   // (2026-10-02) [다른 스토리 소관: …] 표식 지적은 이 스토리 몫이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 deferred-work 에 이관한다
-  const foreign = routeForeignFindings(r.block, { date: today(), ownerOf: (p) => ownerOfPath(ri.owners ?? [], p) });
-  if (foreign.closed.length) note(`[${story}][CODEX][REVIEW] 다른 스토리 소관 ${foreign.closed.length}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(", ")})`);
-  const tail = applyReviewTailBlock(foreign.text, { round: reviewRoundOf(md) + 1, fromRound: deferTailFromRound, date: today(), story: storyKey, noDeferPaths });
-  if (tail.applied) note(`[${story}][CODEX][REVIEW] 리뷰 꼬리 정책 — ${tail.why}`);
-  let next = insertReviewFindings(md, tail.applied ? tail.text : foreign.text);
-  // (F30) 이번 라운드 0건이어도 **이전 라운드의 열린 Patch/Decision** 이 남아 있으면 done 이 아니다
-  let newStatus = r.newStatus;
-  const openLeft = countOpenFindings(next, "Patch") + countOpenFindings(next, "Decision");
-  const tasksLeft = openTaskCount(next); // (2026-12-16) Tasks 절 미완 체크칸(기계·단계 B 사람 게이트) — 남으면 done 아님(review 유지)
-  if (newStatus === "done" && openLeft > 0) {
-    newStatus = "in-progress";
-    note(`[${story}][CODEX][REVIEW] 이번 라운드 0건 — 그러나 이전 라운드 열린 findings ${openLeft}건 잔존 ⇒ in-progress 유지(done 아님)`);
-  } else if (newStatus === "done" && tasksLeft > 0) {
-    newStatus = "review";
-    note(`[${story}][CODEX][REVIEW] 리뷰는 통과 — 그러나 Tasks 절 미완 체크칸 ${tasksLeft}건(기계 Task·사람 게이트) ⇒ review 유지(done 아님)`);
-  } else if (newStatus !== "done" && openLeft === 0 && tasksLeft === 0 && tail.applied) {
-    newStatus = "done";
-    note(`[${story}][CODEX][REVIEW] 꼬리 이월 뒤 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)`);
-  }
-  const st = setStoryStatus(next, newStatus);
-  next = st.text;
+  // (2026-12-23) high·5범주는 담당 확인 + 원장 접수 확인 뒤에만 닫힌다 — 접수를 못 읽으면 아래 확정 단계에서 다시 짠다(compose).
+  const foreignOpts = { date: today(), ownerOf: (p) => ownerOfPath(ri.owners ?? [], p), judge: foreignJudgeFor(story, storyFile, md) };
+  let foreign = routeForeignFindings(r.block, foreignOpts);
+  /** 이관 결과로 스토리 본문·상태를 짠다 — withTail=false 는 이월 원장을 못 쓴 때(꼬리 이월도 닫지 않는다). notes 는 확정 뒤에 남긴다. */
+  const compose = (withTail = true) => {
+    const notes = [];
+    if (foreign.closed.length) notes.push(`다른 스토리 소관 ${foreign.closed.length}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(", ")})`);
+    if (foreign.held.length) notes.push(`다른 스토리 소관 중요 지적 ${foreign.held.length}건은 닫지 않는다 — ${foreign.held.map((h) => `${h.path}: ${h.why}`).join(" / ")}`);
+    const tail = withTail ? applyReviewTailBlock(foreign.text, { round: reviewRoundOf(md) + 1, fromRound: deferTailFromRound, date: today(), story: storyKey, noDeferPaths }) : { applied: false, deferred: [] };
+    if (tail.applied) notes.push(`리뷰 꼬리 정책 — ${tail.why}`);
+    const next = insertReviewFindings(md, tail.applied ? tail.text : foreign.text);
+    // (F30) 이번 라운드 0건이어도 **이전 라운드의 열린 Patch/Decision** 이 남아 있으면 done 이 아니다
+    let newStatus = r.newStatus;
+    const openLeft = countOpenFindings(next, "Patch") + countOpenFindings(next, "Decision");
+    const tasksLeft = openTaskCount(next); // (2026-12-16) Tasks 절 미완 체크칸(기계·단계 B 사람 게이트) — 남으면 done 아님(review 유지)
+    if (newStatus === "done" && openLeft > 0) {
+      newStatus = "in-progress";
+      notes.push(`이번 라운드 이 스토리 몫 0건 — 그러나 열린 findings ${openLeft}건 잔존(이전 라운드 · 이관 확인 대기) ⇒ in-progress 유지(done 아님)`);
+    } else if (newStatus === "done" && tasksLeft > 0) {
+      newStatus = "review";
+      notes.push(`리뷰는 통과 — 그러나 Tasks 절 미완 체크칸 ${tasksLeft}건(기계 Task·사람 게이트) ⇒ review 유지(done 아님)`);
+    } else if (newStatus !== "done" && openLeft === 0 && tasksLeft === 0 && tail.applied) {
+      newStatus = "done";
+      notes.push(`꼬리 이월 뒤 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)`);
+    }
+    const st = setStoryStatus(next, newStatus);
+    return { text: st.text, statusChanged: st.changed, newStatus, tail, notes };
+  };
+  let out = compose();
 
   // ── (N8 · 2026-09-02 2차 리뷰) 트랜잭션형 적용 ────────────────────────────────────────
   // 종전에는 스토리·sprint 를 **먼저 쓰고** 인박스를 나중에 썼다. 인박스가 디렉터리이거나 쓰기 불가면
@@ -1137,35 +1187,69 @@ function applyCodexReview(story, res, w) {
     writes.push({ path: decisionsInboxFile, text: appendDecisionsInbox(base, { storyKey, date: today(), decisions: r.decisions, mode: FULL ? "post-hoc" : "wait" }), label: "인박스" });
   }
   // 확정 순서 = 인박스 → 이월 원장 → 스토리 → sprint — 원장 기록이 실패하면 지적은 열린 채 남아야 한다(Codex 2차 H2)
-  const deferredAll = [...r.deferred, ...tail.deferred];
+  const deferredAll = [...r.deferred, ...out.tail.deferred];
   if (deferredAll.length || foreign.closed.length) {
-    let dw = deferredWorkBase();
-    if (deferredAll.length) dw = appendDeferredWork(dw, `Deferred from: Codex code review of ${storyKey} (${today()} · codex exec${tail.applied ? ` · 리뷰 꼬리 정책 ${tail.deferred.length}건` : ""})`, deferredAll);
-    if (foreign.closed.length) dw = appendForeignDeferred(dw, { storyKey, date: today(), source: "Codex code review", items: foreign.closed });
-    writes.push({ path: deferredWorkFile, text: dw, label: "deferred-work" });
+    const entry = { path: deferredWorkFile, text: "", label: "deferred-work" };
+    try {
+      let dw = deferredWorkBase();
+      if (deferredAll.length) dw = appendDeferredWork(dw, `Deferred from: Codex code review of ${storyKey} (${today()} · codex exec${out.tail.applied ? ` · 리뷰 꼬리 정책 ${out.tail.deferred.length}건` : ""})`, deferredAll);
+      if (foreign.closed.length) dw = appendForeignDeferred(dw, { storyKey, date: today(), source: "Codex code review", items: foreign.closed });
+      entry.text = dw;
+    } catch (e) { entry.error = e; } // 원장을 못 읽었다 — 확정 순서(인박스 다음)에서 실패로 다룬다
+    writes.push(entry);
   }
-  writes.push({ path: storyFile, text: next, label: "스토리" });
-  if (existsSync(sprintStatusFile)) {
-    const s = setSprintStatus(readFileSync(sprintStatusFile, "utf8"), storyKey, newStatus, today());
-    if (s.changed) { writes.push({ path: sprintStatusFile, text: s.text, label: "sprint-status" }); sprintNote = `sprint-status ${storyKey}=${newStatus}`; }
-    else sprintNote = `⚠ sprint-status 에 키 ${storyKey} 없음 — 스토리 파일만 갱신`;
-  }
+  const storyWrites = () => {
+    const list = [{ path: storyFile, text: out.text, label: "스토리" }];
+    if (existsSync(sprintStatusFile)) {
+      const s = setSprintStatus(readFileSync(sprintStatusFile, "utf8"), storyKey, out.newStatus, today());
+      if (s.changed) { list.push({ path: sprintStatusFile, text: s.text, label: "sprint-status" }); sprintNote = `sprint-status ${storyKey}=${out.newStatus}`; }
+      else sprintNote = `⚠ sprint-status 에 키 ${storyKey} 없음 — 스토리 파일만 갱신`;
+    }
+    return list;
+  };
+  writes.push(...storyWrites());
   const tmps = [];
   const cleanupTmps = () => { for (const t of tmps) { try { unlinkSync(t); } catch { /* 이미 없음 */ } } };
-  try {
-    for (const w2 of writes) {
+  const stage = (list) => {
+    for (const w2 of list) {
+      if (w2.error) continue;
       const tmp = `${w2.path}.auto-tmp-${process.pid}`;
       mkdirSync(dirname(w2.path), { recursive: true });
       writeFileSync(tmp, w2.text);
       tmps.push(tmp);
       w2.tmp = tmp;
     }
-  } catch (e) {
+    return list;
+  };
+  try { stage(writes); } catch (e) {
     cleanupTmps();
     return { ok: false, why: `리뷰 결과를 임시 파일에 쓰지 못했다(${e?.code ?? e?.message}) — 원본 파일은 하나도 바뀌지 않았다` };
   }
-  for (const w2 of writes) {
-    try { renameSync(w2.tmp, w2.path); } catch (e) {
+  let queue = writes;
+  while (queue.length) {
+    const w2 = queue.shift();
+    try {
+      if (w2.error) throw w2.error;
+      renameSync(w2.tmp, w2.path);
+      if (w2.label === "deferred-work") {
+        // (2026-12-23) 접수 증거 = 방금 쓴 원장을 **다시 읽어** 담당 몫 줄이 보이는 것. 안 보이는 high·5범주는 열린 채로 본문을 다시 짠다.
+        let ledger = null;
+        try { ledger = readFileSync(deferredWorkFile, "utf8"); } catch { /* 못 읽음 = 접수 미확인 */ }
+        const checked = confirmForeignReceipts(r.block, foreign, ledger, foreignOpts);
+        if (checked !== foreign) { foreign = checked; out = compose(); queue = stage(storyWrites()); }
+      }
+    } catch (e) {
+      if (w2.label === "deferred-work" && (foreign.held.length || foreign.closed.some((f) => f.guarded))) {
+        // 원장을 못 썼다 — 이관·꼬리 이월을 하나도 닫지 않은 본문을 스토리에 남겨 중요 지적이 사라지지 않게 하고, 실행은 종전대로 멈춘다(exit 4).
+        const lost = `이월 원장(${rel(deferredWorkFile)}) 기록 실패 ${e?.code ?? e?.message}`;
+        const held = confirmForeignReceipts(r.block, foreign, null, foreignOpts, "원장(deferred-work) 쓰기 실패").held;
+        foreign = { text: `${r.block}\n- ⚠ ${lost} — 이 라운드의 이월·이관은 원장에 없다`, closed: [], held };
+        out = compose(false);
+        try { for (const s of stage(storyWrites())) renameSync(s.tmp, s.path); } catch (e2) { note(`⚠ [${story}][CODEX][REVIEW] 열린 지적을 스토리에 남기지 못했다(${e2?.code ?? e2?.message})`); }
+        for (const m of out.notes) note(`[${story}][CODEX][REVIEW] ${m}`);
+        cleanupTmps();
+        return { ok: false, why: `${lost} — 지적은 스토리에 열린 채 남겼다(완료 차단)` };
+      }
       cleanupTmps();
       // 인박스가 첫 확정 대상이라, 여기서 실패하면 스토리·sprint 는 **아직 원본 그대로**다.
       if (w2.label === "인박스") {
@@ -1174,12 +1258,17 @@ function applyCodexReview(story, res, w) {
       return { ok: false, why: `${w2.label}(${rel(w2.path)}) 확정 실패: ${e?.code ?? e?.message}` };
     }
   }
+  cleanupTmps();
+  for (const m of out.notes) note(`[${story}][CODEX][REVIEW] ${m}`);
+  // 이관 확인을 못 받아 열린 채 남은 중요 지적은 이 스토리의 열린 지적이다(T6 높음 · 매니페스트 계수)
+  const heldN = (tag) => foreign.held.filter((h) => h.tag === tag).length;
+  const counts = { ...r.counts, decision: r.counts.decision + heldN("Decision"), patch: r.counts.patch + heldN("Patch"), high: r.counts.high + foreign.held.filter((h) => h.tag === "Patch" && h.high).length };
   if (inboxCreated) note(`[${story}][CODEX][REVIEW] DECISIONS-INBOX.md 가 없어 기본 형식으로 생성했다: ${rel(decisionsInboxFile)}`);
   if (r.decisions.length) note(`[${story}][CODEX][REVIEW] 결정 대기 ${r.decisions.length}건 인박스 등재(단일 창구)`);
   const readEvidence = [...new Set([ri.storyFile, ri.diffFile, ...(ri.changedFiles ?? [])].filter(Boolean))]
     .filter((path) => readEvidenceFor(path, { commands: res.events?.commandList ?? [], filePaths: res.events?.filePaths ?? [] }));
-  reviewResults[story] = { provider: "codex", model: w.spec.model || "default", result: newStatus === "done" ? "clean" : "findings", counts: r.counts, status: newStatus, warnings: v.warnings, readEvidence };
-  note(`[${story}][CODEX][REVIEW] 기재 완료 — decision ${r.counts.decision} · patch ${r.counts.patch}(high ${r.counts.high}${r.counts.promoted ? ` · 5범주 승격 ${r.counts.promoted}` : ""}) · defer ${r.counts.defer} · optional ${r.counts.optional} → status=${newStatus} · ${sprintNote}${st.changed ? "" : " · ⚠ 스토리 Status 줄 없음"}`);
+  reviewResults[story] = { provider: "codex", model: w.spec.model || "default", result: out.newStatus === "done" ? "clean" : "findings", counts, status: out.newStatus, warnings: v.warnings, readEvidence };
+  note(`[${story}][CODEX][REVIEW] 기재 완료 — decision ${counts.decision} · patch ${counts.patch}(high ${counts.high}${counts.promoted ? ` · 5범주 승격 ${counts.promoted}` : ""}) · defer ${counts.defer} · optional ${counts.optional} → status=${out.newStatus} · ${sprintNote}${out.statusChanged ? "" : " · ⚠ 스토리 Status 줄 없음"}`);
   return { ok: true };
 }
 
@@ -1244,7 +1333,7 @@ function prepareWorker(stage, story, variant) {
     } else if (role === "repair") {
       prompt = codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD });
     } else {
-      prompt = codexDevPrompt({ story, storyFile: storyRel, sprintStatusFile: rel(sprintStatusFile), qaCmd, guard: GUARD });
+      prompt = codexDevPrompt({ story, storyFile: storyRel, sprintStatusFile: rel(sprintStatusFile), qaCmd, guard: GUARD + foreignDevBrief(story) });
     }
     // build*Command 는 **문자열이 아니라** `{ file, argv, display, sandbox }` 를 돌려준다(셸 결합 제거 · #6).
     // 실행에는 객체를 통째로 넘기고 로그에는 display 만 쓴다.
@@ -1426,17 +1515,20 @@ function runClaude(stage, story, variant = null) {
     const sfTail = findStoryFile(story);
     let mdTail = sfTail ? readFileSync(sfTail, 'utf8') : '';
     // (2026-10-02 5-18·4-18 오귀속 실사고) [다른 스토리 소관: …] 표식 줄은 이 스토리의 열린 지적이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 이관한다.
-    // 쓰기 순서 = 이월 원장 → 스토리(원장 기록이 실패하면 줄은 열린 채 남는다 — 그래도 표식 줄은 계수에서 빠진다).
+    // 쓰기 순서 = 이월 원장 → 스토리(원장 기록이 실패하면 줄은 열린 채 남는다 — high·5범주가 아닌 표식 줄은 계수에서 빠진다).
+    // (2026-12-23) high·5범주는 담당 확인 + 원장을 다시 읽어 접수를 확인한 것만 닫고, 나머지는 열린 채 이 스토리 완료를 막는다.
     let foreignClosed = 0;
     if (sfTail && postOk) {
-      const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p) });
+      const foreign = settleForeignFindings(mdTail, {
+        storyKey: basename(sfTail, '.md'), source: 'bmad-code-review', date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p),
+        judge: foreignJudgeFor(story, sfTail, mdTail), readLedger: deferredWorkBase, writeLedger: (t) => writeFileSync(deferredWorkFile, t),
+      });
+      if (foreign.error) note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${foreign.error?.code ?? foreign.error?.message}) — 표식 줄은 열린 채 남는다(high·5범주는 완료를 막고, 나머지는 계수에서 빠진다)`);
+      if (foreign.held.length) note(`[${story}][CLAUDE][REVIEW] 다른 스토리 소관 중요 지적 ${foreign.held.length}건은 닫지 않는다 — ${foreign.held.map((h) => `${h.path}: ${h.why}`).join(' / ')}`);
       if (foreign.closed.length) {
-        try {
-          writeFileSync(deferredWorkFile, appendForeignDeferred(deferredWorkBase(), { storyKey: basename(sfTail, '.md'), date: today(), source: 'bmad-code-review', items: foreign.closed }));
-          writeFileSync(sfTail, foreign.text);
-          mdTail = foreign.text; foreignClosed = foreign.closed.length;
-          note(`[${story}][CLAUDE][REVIEW] 다른 스토리 소관 ${foreignClosed}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(', ')})`);
-        } catch (e) { note(`⚠ [${story}][CLAUDE][REVIEW] 다른 스토리 소관 이관 기록 실패(${e?.code ?? e?.message}) — 표식 줄은 열린 채 남는다(계수에서는 빠진다)`); }
+        writeFileSync(sfTail, foreign.text);
+        mdTail = foreign.text; foreignClosed = foreign.closed.length;
+        note(`[${story}][CLAUDE][REVIEW] 다른 스토리 소관 ${foreignClosed}건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관(${foreign.closed.map((c) => `${c.path}→${c.owner}`).join(', ')})`);
       }
     }
     let tailApplied = false;
@@ -1469,7 +1561,7 @@ function runClaude(stage, story, variant = null) {
     const normalizeRead = path => resolve(path).replace(/\\/g, '/').toLowerCase();
     const readEvidence = required.filter(path => (res.events?.filePaths ?? []).some(read => normalizeRead(read) === normalizeRead(path)));
     const text = readFileSync(findStoryFile(story), 'utf8');
-    const counts = { patch: countOpenFindings(text, 'Patch'), decision: countOpenFindings(text, 'Decision'), high: (text.match(/^- \[ \](?!.*\[다른 스토리 소관:).*\[(?:high|critical)\]/gmi) ?? []).length };
+    const counts = { patch: countOpenFindings(text, 'Patch'), decision: countOpenFindings(text, 'Decision'), high: (text.match(/^- \[ \].*\[(?:high|critical)\]/gmi) ?? []).length }; // 표식이 든 high 도 닫히기 전에는 센다(2026-12-23)
     const verified = required.length > 1 && readEvidence.length === required.length;
     reviewResults[story] = { provider: 'claude', model: w.spec.model || 'cli-default', result: verified ? counts.patch + counts.decision ? 'findings' : 'clean' : 'not-run(missing read evidence)', counts, readEvidence };
     if (!verified) note(`[${story}][CLAUDE][REVIEW] 열람 근거 미달 ${readEvidence.length}/${required.length} — 완료 차단 · 읽지 않은 필수 파일: ${required.filter((p) => !readEvidence.includes(p)).join(', ') || '(필수 목록이 1건 이하)'}`);
@@ -1635,6 +1727,20 @@ function knownDevModel(story) {
   } catch { /* no previous implementation record */ }
   return '';
 }
+const reviewAvoid = (story) => knownDevModel(story) || (stages.includes('dev') ? models.dev : '');
+/** 교차 검토를 증명할 구현자 기록이 있는가(2026-12-23 · BarosOne 21-1 이 기록 없이 12회 반복) — 없으면 엔진 자신의 실행 일지에서 확실히 읽히는 것만 되살린다.
+ *  21-1 은 구현이 exit 0 으로 끝난 직후 커밋 가드가 멈춰 기록 칸만 비었고, 일지에는 구현 모델이 그대로 남아 있었다. 못 읽으면 추측하지 않는다(false). */
+function ensureImplementer(story) {
+  if (reviewAvoid(story)) return true;
+  let found = null;
+  try { found = implementerFromRunLog(readFileSync(runLog, 'utf8'), story); } catch { /* 일지 없음 */ }
+  if (!found) return false;
+  restoreDevProvenance(state, story, { provider: found.provider, model: found.model }, found.at, 'run-log');
+  state.schema = "batch-24-multiag/state/1";
+  writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
+  note(`↺ [${story}] 구현자 기록 복원 — ${found.model}(실행 일지 ${found.at} 구현 실행 exit 0)`);
+  return true;
+}
 function runRoutedStage(stage, story, variant) {
   const profile = routedProfile(story);
   const availability = dryRun ? {} : providerAvailability();
@@ -1649,12 +1755,7 @@ function runRoutedStage(stage, story, variant) {
   const attempted = [];
   // 👤 2026-10-11 「추천안 2」: modelPolicy.recoveryDevFloor=1 이면 회수 dev 는 처음부터 하한 sonnet(한도 완화와 같은 길) — 신규 dev·review 는 불변.
   let limitRelief = policyRelief({ stage, batchKind, policy: routingConfig.modelPolicy }); // 회수 dev 가 한도를 만나면 true — choose 의 품질 하한이 sonnet 까지 내려간다
-  const avoid = stage === 'review' ? (knownDevModel(story) || (stages.includes('dev') ? models.dev : '')) : '';
-  if (stage === 'review' && !avoid && !dryRun) {
-    note(`⏸ [${story}] review: 실제 구현자 모델 기록이 없어 교차 제공자 리뷰를 증명할 수 없다`);
-    writeExitInfo({ code: 5, kind: 'routing-blocked', story, stage, why: 'missing implementation provenance' });
-    process.exit(5);
-  }
+  const avoid = stage === 'review' ? reviewAvoid(story) : ''; // 비면(구현자 기록 없음) 본문 루프가 이 단계를 부르지 않는다(ensureImplementer)
   // 👤 2026-09-26 (나) modelPolicy.codexDev 가 이 위험도의 구현을 허용하면 dev 는 codex(sol) 우선 — 아니면 종전(해시 홀짝 · 고위험 fable).
   const codexDevHere = stage === 'dev' && codexDevAllowed(profile.risk, routingConfig.modelPolicy?.codexDev);
   const preferProvider = stage === 'dev' ? (codexDevHere ? 'codex' : preferredDevProvider(story)) : stage === 'review' && providerOf(avoid) === 'claude' ? 'codex' : 'claude';
@@ -1918,7 +2019,7 @@ function finalizeManifest(story, commitSha) {
         const actual = state.workers?.[key(story, st)];
         if (actual && isDone(story, st)) {
           const spec = parseModelSpec(actual.model);
-          workers[st] = { provider: spec.provider, model: spec.model, at: actual.at, provenance: 'successful-worker' };
+          workers[st] = { provider: spec.provider, model: spec.model, at: actual.at, provenance: actual.provenance ?? 'successful-worker' };
         }
       }
     }
@@ -2031,6 +2132,8 @@ ensureBranch();
 
 const recoveryPendingStories = []; // (2026-09-10 · 동결 예외) 회수 대기 — 마감 재검수(review 전용)가 지적을 남긴 스토리. exit 1 로 세면 러너가 뒤 배치를 전부 세운다(09-10 새벽 3슬롯 연속 실사고)
 const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 대기 — 남은 스토리까지 돌린 뒤 한 번에 exit 8(Codex 리뷰 P2-4: 뒤 스토리가 편성만 되고 안 돈 채 사라지지 않게)
+const foreignPendingStories = []; // (2026-12-23) 이관 확인 대기 — 열린 것이 담당 미확인 중요 지적뿐인 스토리. 고장이 아니라 exit 8
+const provenanceMissingStories = []; // (2026-12-23) 구현자 기록 누락 — 한도(5)가 아니라 스토리 단위 정지(1)
 for (const story of stories) {
   note(`──────── STORY ${story} ────────`);
 
@@ -2096,6 +2199,19 @@ for (const story of stories) {
       continue;
     }
 
+    if (stage === 'review' && !dryRun) {
+      // (2026-12-23) 열린 것이 이관 확인 대기뿐이면 검토 워커를 띄우지 않는다 — 다시 검토해도 담당이 생기지 않는다. 먼저 지금 상태로 한 번 맞춰 본다.
+      settleHeldForeign(story);
+      const wait = foreignWaitOf(story);
+      if (wait?.only) { note(`⏸ [${story}] review: 이관 확인 대기 ${wait.held.length}건만 남음 — 검토를 되풀이하지 않는다(${foreignWaitText(wait.held)})`); break; }
+      // (2026-12-23) 구현자 기록 누락은 사용량 한도가 아니다 — 이 스토리만 보류하고(exit 1 · 차단기가 센다) 배치의 다른 스토리는 계속한다.
+      if (routingEnabled && !ensureImplementer(story)) {
+        note(`⏸ [${story}] review: 실제 구현자 모델 기록이 없어 교차 제공자 리뷰를 증명할 수 없다 — 이 스토리만 보류(기다려도 풀리지 않는다 · 한도 아님)`);
+        provenanceMissingStories.push(story);
+        break;
+      }
+    }
+
     // ---- 실행 전 하위 단계 기록 무효화 (재실행 정합) ----
     if (stage === "create") invalidate(story, "dev", "qa", "review");
     // 계획·화면이 바뀌면 구현부터 다시 — 단 **이번 실행에 dev 가 없으면**(마감 재검수 replan→review) dev 완료·구현자 기록을 남긴다:
@@ -2124,9 +2240,16 @@ for (const story of stories) {
       markDone(story, "qa");
     }
   }
+  if (provenanceMissingStories.includes(story)) continue; // 검토 전에 멈췄다 — 산출물·상태는 그대로 · 아래에서 한 번에 exit 1
   const final = finalizeManifest(story, null);
   if (!dryRun && (final?.completion?.verdict !== 'ready' || final?.quality?.codeFingerprint !== codeFingerprint())) {
     holdStory(story);
+    const foreignLeft = foreignWaitOf(story);
+    if (foreignLeft?.only) {
+      note(`⏳ [${story}] 이관 확인 대기(exit ${REVIEW_PENDING_EXIT}) — ${foreignWaitText(foreignLeft.held)} · 담당 스토리가 확인되면 편성기가 다시 연다 · done/commit/push 없음 · 차단기 미계수`);
+      foreignPendingStories.push(story);
+      continue;
+    }
     if (!doCommit && !(stages.includes('dev') && stages.includes('review'))) { note(`↷ [${story}] 요청 단계 완료 · completion=${final?.completion?.verdict ?? 'not-verified'} · done/commit/push 없음`); continue; }
     // (👤 2026-09-07 · 동결 예외) 회수(dev 전용) 배치는 review 단계가 없어 T6 를 채울 수 없다 — 이건 고장이 아니라 다음 편성(마감 재검수)의 몫.
     // STOP(exit 1)로 세면 차단기가 낮 창을 잠근다(09-07 실사고 · 3-8 2회 + 2-26 2회). exit 8 「리뷰 대기」로 나가고 러너가 구분한다. done/commit/push 없음은 불변.
@@ -2154,10 +2277,18 @@ for (const story of stories) {
 }
 
 // (👤 2026-09-07 · 동결 예외) 리뷰 대기 스토리가 있으면 e2e·push 전에 exit 8 — 이 배치 산출물의 push 는 다음 편성(마감 재검수) 뒤 러너 몫(STOP 잔여물 보존과 같은 경로).
-if (reviewPendingStories.length || recoveryPendingStories.length) {
-  const pending = [...reviewPendingStories, ...recoveryPendingStories];
-  note(`⏳ 리뷰 대기 ${reviewPendingStories.length}건 · 회수 대기 ${recoveryPendingStories.length}건(${pending.join(", ")}) — exit ${REVIEW_PENDING_EXIT} · done/commit/push 없음 · 러너는 고장으로 세지 않는다`);
-  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? 'review-pending' : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: reviewPendingStories.length ? 'T6 only — no review stage in this batch' : 'closeout review left findings — next plan opens recovery' });
+// (2026-12-23) 구현자 기록 누락은 대기(8)보다 앞선다 — 러너가 스토리 단위 STOP 으로 기록하고 차단기가 반복을 센다. why 문구는 감시자 플레이북이 읽는 열쇠라 그대로 둔다.
+if (provenanceMissingStories.length) {
+  note(`✖ PROVENANCE STOP — 구현자 기록 누락 ${provenanceMissingStories.length}건(${provenanceMissingStories.join(", ")}) · exit 1 · 사용량 한도가 아니다`);
+  writeExitInfo({ code: 1, kind: 'provenance-missing', story: provenanceMissingStories[0], stage: 'review', why: 'missing implementation provenance', stories: provenanceMissingStories });
+  process.exit(1);
+}
+if (reviewPendingStories.length || recoveryPendingStories.length || foreignPendingStories.length) {
+  const pending = [...reviewPendingStories, ...recoveryPendingStories, ...foreignPendingStories];
+  const kind = reviewPendingStories.length ? 'review-pending' : recoveryPendingStories.length ? 'recovery-pending' : 'foreign-pending';
+  const why = { 'review-pending': 'T6 only — no review stage in this batch', 'recovery-pending': 'closeout review left findings — next plan opens recovery', 'foreign-pending': 'guarded findings wait for a confirmed owner story' }[kind];
+  note(`⏳ 리뷰 대기 ${reviewPendingStories.length}건 · 회수 대기 ${recoveryPendingStories.length}건${foreignPendingStories.length ? ` · 이관 확인 대기 ${foreignPendingStories.length}건` : ''}(${pending.join(", ")}) — exit ${REVIEW_PENDING_EXIT} · done/commit/push 없음 · 러너는 고장으로 세지 않는다`);
+  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind, story: pending.join('+'), stage: 'completion', why });
   process.exit(REVIEW_PENDING_EXIT);
 }
 

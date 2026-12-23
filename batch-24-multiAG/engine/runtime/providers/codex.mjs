@@ -26,7 +26,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { assertSafeConfig, assertSafeModel, assertSafePath, spawnSafe, UnsafeArgumentError } from './spawn-safe.mjs'
-import { FOREIGN_MARK_RE, foreignScopeBrief } from '../review-scope.mjs'
+import { FOREIGN_MARK_RE, NO_DEFER_RE, foreignScopeBrief } from '../review-scope.mjs'
 
 export const CODEX_REASONING_EFFORTS = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
 
@@ -708,6 +708,7 @@ export const GATES_BRIEF = Object.freeze([
   '수리 중이라면 지금 걸린 관문 하나만 고치고 끝내지 말고, 나머지 관문도 같은 라운드에 확인한다.',
 ])
 
+
 export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [] }) {
   const files = changedFiles.length ? changedFiles.map((f) => `  - ${f}`).join('\n') : '  (diff 파일 참조)'
   return [
@@ -818,7 +819,8 @@ export function codexRepairPrompt({ story, storyFile, qaCmd = 'npm run qa', atte
 //   0건:      `- ✅ Clean review — 발견 0건 …` (체크박스 아님 · 라운드 기록은 반드시 남긴다 — NO-OP 방지)
 // 이월 금지 5범주(보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치)는 심각도·kind 와
 // 무관하게 patch 로 승격한다 — 리뷰어가 defer/optional 로 내도 엔진이 되돌린다(👤 2026-09-01 P0-④).
-export const NO_DEFER_RE = /(보안|권한|인가|인증|RLS|policy|정책 우회|세션|토큰|비밀번호|개인정보|마스킹|연락처|주민|데이터 손실|유실|삭제 복구|복구 불가|백업|결제|청구|금액|과금|외부 발송|발송|배포|deploy|마이그레이션 롤백|security|privacy|PII|data loss|billing|payment)/i
+// 어휘(NO_DEFER_RE)는 review-scope.mjs 가 소유한다 — 원장 해석기(story-ledger)도 같은 잣대로 이관 대기 지적을 센다.
+export { NO_DEFER_RE }
 const oneLine = (s) => String(s ?? '').replace(/\s*\r?\n\s*/g, ' ').replace(/\s{2,}/g, ' ').trim()
 const loc = (f) => (f.file ? ` [${oneLine(f.file)}${f.line > 0 ? ':' + f.line : ''}]` : '')
 

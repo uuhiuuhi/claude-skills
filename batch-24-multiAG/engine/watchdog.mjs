@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, implementerFromRunLog, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
 import { dirtyPaths, parsePorcelainZ, preserveRunReport, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
@@ -142,12 +142,12 @@ const lastHold = slots.filter((l) => /^⏸ \[|^✖ |^⚠ /.test(l)).pop() ?? ''
 const slotsMtimeMin = existsSync(join(STATE_DIR, 'slots.log')) ? (Date.now() - statSync(join(STATE_DIR, 'slots.log')).mtimeMs) / 60000 : 9999
 const taskInfo = ps(`Get-ScheduledTaskInfo -TaskName ${RUNNER_TASK} | ForEach-Object { $_.LastRunTime.ToString('s') + '|' + $_.NextRunTime.ToString('s') + '|' + $_.LastTaskResult }`).stdout.trim()
 const taskState = ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout.trim()
-// 부기가 없는데 마지막 슬롯의 exit 5 가 「구현자 기록 부재」였으면 같은 부기로 되살린다 — at = 이번 슬롯 시작(새 슬롯마다 반복 +1).
+// 부기가 없는데 마지막 슬롯의 중단(exit 1 · 옛 엔진은 5)이 「구현자 기록 부재」였으면 같은 부기로 되살린다 — at = 이번 슬롯 시작(새 슬롯마다 반복 +1).
 // 종전엔 서명이 「- **중단(exit 5)**: 마감 재검수 — 제목」 줄뿐이라 플레이북이 못 잡고 반복도 늘지 않았다(2026-11-15 4-74 12시간 정지).
 const provenanceStop = exitInfoBase ? null : provenanceStopFromSlots(slots)
 const provenanceAt = provenanceStop && taskInfo ? new Date(taskInfo.split('|')[0]) : null
 const exitInfo = exitInfoBase ?? (provenanceStop && provenanceAt && !Number.isNaN(provenanceAt.getTime())
-  ? { code: 5, kind: 'routing-blocked', story: provenanceStop.story, stage: 'review', why: 'missing implementation provenance', at: provenanceAt.toISOString(), from: 'slots.log' }
+  ? { code: 1, kind: 'provenance-missing', story: provenanceStop.story, stage: 'review', why: 'missing implementation provenance', at: provenanceAt.toISOString(), from: 'slots.log' }
   : null)
 
 // 정지 서명 — 엔진이 부기(exit-info.json)를 남기지 못하는 정지(워크트리 새로고침 거부 · 커밋 가드 · 핀 불일치 = 엔진 진입 전)는
@@ -195,17 +195,6 @@ else if (downSyncDormant) verdict = 'downsync'
 log(`판정 — ${verdict}`)
 
 // ── 2. 플레이북(알려진 원인 → 자동 수리) ─────────────────────────────────────────────────
-function implementerFromStory(story) {
-  const p = join(STORIES, `${story}.md`); if (!existsSync(p)) return null
-  const md = readFileSync(p, 'utf8')
-  const rec = md.slice(md.search(/Dev Agent Record|구현 기록|Completion Notes/i) >= 0 ? md.search(/Dev Agent Record|구현 기록|Completion Notes/i) : 0)
-  if (/codex.*gpt-6-astra|astra/i.test(rec)) return { provider: 'codex', model: 'codex:gpt-6-astra' }
-  if (/gpt-5\.6-sol|\bsol\b/i.test(rec)) return { provider: 'codex', model: 'codex:gpt-5.6-sol' }
-  if (/opus/i.test(rec)) return { provider: 'claude', model: 'opus' }
-  if (/fable/i.test(rec)) return { provider: 'claude', model: 'fable' }
-  if (/sonnet/i.test(rec)) return { provider: 'claude', model: 'sonnet' }
-  return null
-}
 const PLAYBOOK = [
   {
     // 차단기(같은 서명 2회 · 창 누적 4회)가 걸리면 러너는 슬롯마다 즉시 나가 창이 끝날 때까지 아무 배치도 안 돈다.
@@ -221,13 +210,18 @@ const PLAYBOOK = [
     },
   },
   {
-    name: '구현자 기록 부재(routing-blocked · missing implementation provenance)',
+    name: '구현자 기록 부재(provenance-missing · missing implementation provenance)',
     match: (s) => /missing implementation provenance|구현자 모델 기록/.test(s),
     fix: () => {
       const story = exitInfo?.story; if (!story) return '스토리 미상'
       const p = join(LOGS, 'state.json'); const st = readJson(p, { done: {}, workers: {} })
       // 매니페스트는 workers 와 done 이 둘 다 있어야 구현자를 싣는다 — workers 만 복원하면 T6 에서 또 선다(2026-10-11 실사고).
-      const who = implementerFromStory(story) ?? { provider: 'claude', model: 'opus' }
+      // 구현자를 추측하지 않는다(2026-12-23) — 종전엔 스토리 본문 낱말로 고르고 없으면 opus 로 채웠다. 엔진 실행 일지에서 확실히 읽히는 것만 적는다.
+      let runLog = ''
+      try { runLog = readFileSync(join(LOGS, 'run-summary.log'), 'utf8') } catch { /* 일지 없음 = 근거 없음 */ }
+      const seen = implementerFromRunLog(runLog, story)
+      if (!seen) return '엔진 실행 일지에 확실한 구현자 근거 없음 — 채우지 않음(편성기가 다시 구현해 기록을 만들거나 그 스토리만 뺀다)'
+      const who = { provider: seen.provider, model: seen.model }
       const { key: K, added, worker } = restoreDevProvenance(st, story, who, now().toISOString())
       if (!added.length) return `이미 기록 있음(workers+done) ${JSON.stringify(worker).slice(0, 80)}`
       if (DRY) return `(리허설) state.json workers+done[${K}] 복원 + 보존 커밋`

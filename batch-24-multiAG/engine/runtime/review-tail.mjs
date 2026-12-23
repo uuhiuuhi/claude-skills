@@ -10,15 +10,14 @@
 // 대상: applyReviewTail = 파일의 **이번 라운드 블록**(before 를 주면 before 에 없던 리뷰 헤딩 중 마지막 — 삽입 위치가 파일 끝이 아닐 수 있다 · 2차 M3 ·
 //       없으면 마지막 리뷰 헤딩)부터 같거나 얕은 깊이의 다음 ATX 헤딩(앞 공백 0~3 · 탭 구분 허용 · 2차 M5) 전 ·
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
-import { NO_DEFER_RE } from './providers/codex.mjs'
-import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE } from './review-scope.mjs'
+import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth, findingContinuation as collectContinuation } from '../story-ledger.mjs'
+import { FOREIGN_MARK_RE, GUARD_TAG_RE, NO_DEFER_RE, isGuardedFinding } from './review-scope.mjs'
+import { appendForeignDeferred, hasForeignReceipt } from './story-writes.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
 // ── 5범주 틈 좁히기(👤 2026-09-07 「나」) — 단어 목록(NO_DEFER_RE)만으로는 리뷰어가 에둘러 쓰면 medium 이 이월될 수 있다. 두 겹을 더한다.
-// ① 리뷰어 표식: 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지.
-const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
+// ① 리뷰어 표식([5범주]·[guard]·[no-defer]) — review-scope.GUARD_TAG_RE.
 // ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지. 엔진 기본(프로젝트 공통 어휘) + autonomy.noDeferPaths(프로젝트 정규식 문자열 배열).
 //    경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게).
 export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
@@ -46,19 +45,7 @@ export function buildNoDeferPathRes(extra = []) {
   return res
 }
 const pathGuarded = (full, res) => pathTokens(full).some((p) => res.some((re) => re.test(p)))
-// 지적의 이어지는 줄 = 들여쓴 줄(중첩 불릿 `  - …` 포함) · 빈 줄 뒤에 들여쓴 문단이 오면 그 문단까지(CommonMark 목록 항목 경계 · Codex 3차 H1).
-// 헤딩·펜스(앞 공백 0~3)는 항목이 아니다.
-const isIndented = (line) => /^[ \t]+\S/.test(line) && !atxHeadingDepth(line) && !/^ {0,3}(`{3,}|~{3,})/.test(line)
-/** i 다음부터 to 전까지 이어지는 줄을 모은다 — 반환 [줄들, 다음 인덱스] */
-function collectContinuation(lines, i, to) {
-  const cont = []; let j = i + 1
-  while (j < to) {
-    if (lines[j].trim() === '') { let k = j + 1; while (k < to && lines[k].trim() === '') k++; if (k < to && isIndented(lines[k])) { j = k; continue } break }
-    if (!isIndented(lines[j])) break
-    cont.push(lines[j]); j++
-  }
-  return cont
-}
+// 지적의 이어지는 줄은 story-ledger.findingContinuation(collectContinuation)이 모은다 — 계수기와 같은 경계.
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim()
 
 function rewriteRegion(lines, from, to, { round, date, story, noDeferPaths }) {
@@ -156,18 +143,20 @@ export function applyReviewTailBlock(block, { round, fromRound = 3, date = '', s
 // ── 다른 스토리 소관 지적 이관(2026-10-02 5-18·4-18 오귀속 실사고) ──────────────────────────────────────────────
 // 리뷰어가 변경 파일 목록 밖 파일의 문제에 `[다른 스토리 소관: <경로>]` 를 붙이면 그 줄은 이 스토리의 열린 Patch 가 아니다.
 // 엔진이 `- [x] ~~원문~~ — ⏭️ 다른 스토리 소관: <경로>(이관 · 소유 <키> · 날짜)` 로 닫고(원장 가드 닫힘 기호 ⏭️) deferred-work 로 넘긴다 —
-// 지적은 사라지지 않는다. 이월 금지 5범주·high 도 같은 길로 **소유 스토리 몫으로** 이관하되 guarded 표시를 남긴다.
-const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
+// 지적은 사라지지 않는다. 이월 금지 5범주·high(guarded)는 다르다(2026-12-23 · 22-7 5차 high 4건이 「소유 미상」·엉뚱한 스토리로 닫혔다) —
+// judge(review-scope.foreignJudge)가 담당을 확인한 것(ready)만 닫고 나머지는 연 채 held 로 돌려준다. 판정기가 없으면 닫지 않는다.
+const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
 /**
  * @param {string} md 스토리 원문 또는 렌더 블록
- * @param {{date?:string, ownerOf?:(path:string)=>string}} o ownerOf = 경로 → 소유 스토리 키('' = 미상)
- * @returns {{text:string, closed:{path:string, owner:string, guarded:boolean, text:string}[]}}
+ * @param {{date?:string, ownerOf?:(path:string)=>string, judge?:Function|null, guardedOnly?:boolean}} o ownerOf = 경로 → 소유 스토리 키('' = 미상 · guarded 아닌 지적만 쓴다)
+ *   · guardedOnly = guarded 줄만 다룬다(앞선 라운드 대기분 재확인용)
+ * @returns {{text:string, closed:{path:string, owner:string, guarded:boolean, text:string}[], held:{path:string, tag:string, high:boolean, kind:string, why:string, text:string}[]}}
  */
-export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {}) {
+export function routeForeignFindings(md, { date = '', ownerOf = () => '', judge = null, guardedOnly = false } = {}) {
   const text = String(md ?? '')
   const nl = text.includes('\r\n') ? '\r\n' : '\n'
   const lines = text.split(/\r?\n/)
-  const closed = []
+  const closed = [], held = []
   let fence = null
   for (let i = 0; i < lines.length; i++) {
     const f = fenceStep(fence, lines[i]); fence = f.state
@@ -176,14 +165,52 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '' } = {})
     if (!m) continue
     const cont = collectContinuation(lines, i, lines.length)
     const full = [lines[i], ...cont].join('\n')
-    const path = m[3].trim()
-    let owner
-    try { owner = String(ownerOf(path) ?? '') } catch { owner = '' }
-    owner = owner || '소유 미상'
-    const guarded = /\[(?:high|critical)\]/i.test(lines[i]) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)
+    const path = m[4].trim()
+    const guarded = isGuardedFinding(lines[i], full)
     const body = m[2].replace(/\s+$/, '')
+    const itemText = oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : ''))
+    let owner
+    if (guarded) {
+      let v
+      try { v = judge?.({ path, full, text: itemText }) } catch (e) { v = { kind: 'wait', why: '담당 판정 오류(' + (e?.message ?? e) + ')' } }
+      if (v?.kind !== 'ready' || !v.owner) {
+        held.push({ path, tag: m[3], high: /\[(?:high|critical)\]/i.test(lines[i]), kind: v?.kind === 'own' ? 'own' : 'wait', why: v?.why ?? '담당을 확인하지 못함', text: itemText })
+        continue
+      }
+      owner = v.owner
+    } else {
+      if (guardedOnly) continue
+      try { owner = String(ownerOf(path) ?? '') } catch { owner = '' }
+      owner = owner || '소유 미상'
+    }
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ 다른 스토리 소관: ' + path + '(이관 · 소유 ' + owner + (date ? ' · ' + date : '') + ')'
-    closed.push({ path, owner, guarded, text: oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : '')) })
+    closed.push({ path, owner, guarded, text: itemText })
   }
-  return { text: closed.length ? lines.join(nl) : text, closed }
+  return { text: closed.length ? lines.join(nl) : text, closed, held }
+}
+
+/** 원장에 접수 줄이 확인되지 않은 guarded 이관은 닫지 않은 것으로 되돌린다 — ledger = **쓴 뒤 다시 읽은** 원장(못 읽었으면 null). */
+export function confirmForeignReceipts(md, plan, ledger, opts, why = '원장(deferred-work)에서 접수 줄을 다시 확인하지 못함') {
+  const lost = new Set(plan.closed.filter((c) => c.guarded && !hasForeignReceipt(ledger, c)).map((c) => c.text))
+  if (!lost.size) return plan
+  return routeForeignFindings(md, { ...opts, judge: (f) => { const v = opts.judge(f); return v.kind === 'ready' && lost.has(f.text) ? { kind: 'wait', why } : v } })
+}
+
+/**
+ * 이관 한 번 = 판정 → 원장 쓰기 → 다시 읽어 확인 → 닫힌 본문. 스토리 파일은 호출부가 이 결과로 쓴다.
+ * 원장 쓰기가 실패하면 아무 줄도 닫지 않는다(guarded 아닌 줄은 종전처럼 열린 채 계수에서만 빠진다).
+ * @param {{storyKey:string, source:string, date?:string, ownerOf?:Function, judge:Function, guardedOnly?:boolean, readLedger:()=>string, writeLedger:(text:string)=>void}} o
+ * @returns {{text:string, closed:object[], held:object[], error:Error|null}}
+ */
+export function settleForeignFindings(md, { storyKey, source, readLedger, writeLedger, ...opts }) {
+  const plan = routeForeignFindings(md, opts)
+  if (!plan.closed.length) return { ...plan, error: null }
+  try {
+    writeLedger(appendForeignDeferred(readLedger(), { storyKey, date: opts.date, source, items: plan.closed }))
+  } catch (error) {
+    return { text: String(md ?? ''), closed: [], held: confirmForeignReceipts(md, plan, null, opts, '원장(deferred-work) 쓰기 실패').held, error }
+  }
+  let ledger = null
+  try { ledger = readLedger() } catch { /* 다시 못 읽음 = 접수 미확인 */ }
+  return { ...confirmForeignReceipts(md, plan, ledger, opts), error: null }
 }

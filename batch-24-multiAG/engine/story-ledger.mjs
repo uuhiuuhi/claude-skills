@@ -15,6 +15,7 @@
 // P1 예고(구조화 필드): 신규 기록은 자유문장 해석 대신 `status/type/severity/human_gate/
 // defer_allowed` 필드를 함께 적고, 이 파서가 「필드가 있으면 필드 우선 · 없으면 종전
 // 문장 해석 폴백」으로 읽는다 — 기존 963건 일괄 변환은 하지 않는다(래칫).
+import { FOREIGN_MARK_RE, isGuardedFinding } from './runtime/review-scope.mjs'
 
 /**
  * 열린 findings 를 센다 — ⚠️ **표기 흔들림을 흡수해야 한다**.
@@ -24,9 +25,54 @@
  * 그래서 굵게/기울임 표시와 들여쓰기를 허용한다. `- [x]`(해소분)는 그대로 제외된다.
  */
 // (2026-10-02 5-18·4-18 오귀속 실사고) `[다른 스토리 소관: <경로>]` 표식 줄은 그 스토리의 열린 지적이 아니다 — 세지 않는다
-// (runtime/story-writes.countOpenFindings 와 같은 정규식 · 줄은 원장에 남고 엔진이 소유 스토리로 이관한다).
+// (줄은 원장에 남고 엔진이 소유 스토리로 이관한다 · runtime/story-writes.countOpenFindings 는 이 함수 그대로다).
+// (2026-12-23 22-7 5차 high 4건 오이관) 단 high·5범주 표식 줄은 담당 접수가 확인돼 닫힐 때까지 **센다** — 이관 기록이 실패해 열린 채 남아도 done 이 되던 구멍.
 export const openFindings = (text, tag) =>
-  (text.match(new RegExp('^[ \\t]*- \\[ \\] [*_]{0,2}\\[Review\\]\\[' + tag + '\\](?![^\\n]*\\[다른 스토리 소관:)', 'gm')) ?? []).length
+  (text.match(new RegExp('^[ \\t]*- \\[ \\] [*_]{0,2}\\[Review\\]\\[' + tag + '\\](?![^\\n]*\\[다른 스토리 소관:)', 'gm')) ?? []).length +
+  openGuardedForeign(text).filter((f) => f.tag === tag).length
+
+/** i 번째 줄(목록 항목)에 이어지는 줄 = 들여쓴 줄(중첩 불릿 포함) · 빈 줄 뒤에 들여쓴 문단이 오면 그 문단까지(CommonMark 목록 항목 경계 · Codex 3차 H1).
+ *  헤딩·펜스(앞 공백 0~3)는 항목이 아니다. to = 볼 범위의 끝(제외). */
+export function findingContinuation(lines, i, to = lines.length) {
+  const isIndented = (line) => /^[ \t]+\S/.test(line) && !atxHeadingDepth(line) && !/^ {0,3}(`{3,}|~{3,})/.test(line)
+  const cont = []; let j = i + 1
+  while (j < to) {
+    if (lines[j].trim() === '') { let k = j + 1; while (k < to && lines[k].trim() === '') k++; if (k < to && isIndented(lines[k])) { j = k; continue } break }
+    if (!isIndented(lines[j])) break
+    cont.push(lines[j]); j++
+  }
+  return cont
+}
+
+/** 아직 닫히지 않은 high·5범주 「다른 스토리 소관」 지적들(펜스 밖) — {i, tag, path, line, full}. 경로가 없거나 표식이 덜 닫힌 줄도 센다(path ''). */
+export function openGuardedForeign(text) {
+  const src = String(text ?? '')
+  if (!FOREIGN_MARK_RE.test(src)) return []
+  const lines = src.split(/\r?\n/), out = []
+  let fence = null
+  lines.forEach((line, i) => {
+    const f = fenceStep(fence, line); fence = f.state
+    if (f.toggled || fence) return
+    const m = /^[ \t]*- \[ \] [*_]{0,2}\[Review\]\[(Patch|Decision)\].*?\[다른 스토리 소관:(?:[ \t]*([^\]]*)\])?/.exec(line)
+    if (!m) return
+    const full = [line, ...findingContinuation(lines, i)].join('\n')
+    if (isGuardedFinding(line, full)) out.push({ i, tag: m[1], path: (m[2] ?? '').trim(), line, full })
+  })
+  return out
+}
+
+/** 이관 확인을 기다리는 지적과, 그것을 뺀 나머지 신호(편성기·엔진 공용 · 2026-12-23).
+ *  judge = runtime/review-scope.foreignJudge — 'own'(이 스토리 몫)으로 판정된 줄은 대기가 아니라 보통의 열린 지적이다.
+ *  @returns {null | {held: object[], signals: object, only: boolean}} 대기가 없으면 null · only = 대기 말고는 기계가 할 일이 없다(개발·재검토를 되풀이해도 안 풀린다) */
+export function foreignWait(text, judge) {
+  const held = openGuardedForeign(text).map((f) => ({ ...f, verdict: judge(f) })).filter((f) => f.verdict.kind !== 'own')
+  if (!held.length) return null
+  const drop = new Set(held.map((f) => f.i))
+  const signals = readStorySignals(String(text).split(/\r?\n/).filter((_, i) => !drop.has(i)).join('\n'))
+  return { held, signals, only: signals.unfinishedTasks === 0 && signals.openPatches === 0 && !signals.openDecision }
+}
+/** 대기 사유 한 줄 — 편성 제외 사유와 실행 일지가 같은 말을 쓴다. */
+export const foreignWaitText = (held) => held.map((f) => `${f.path || '(경로 없음)'} — ${f.verdict.why}`).join(' / ')
 
 /**
  * 사람 게이트 줄 판정 — 미완 Task 가 「사람만 풀 수 있는 항목」인가.

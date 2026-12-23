@@ -3,6 +3,8 @@
 // 왜 엔진(node)이 직접 쓰나: Codex 리뷰는 read-only 샌드박스라 파일을 못 쓴다. 대신 구조화 JSON 을 받아
 // 여기서 bmad-code-review 와 같은 자리·같은 형식으로 기재한다(형식은 providers/codex.mjs 렌더러 소유).
 // 개행은 원문(CRLF/LF)을 따른다 — Windows 파일 교훈(CRLF 주의).
+import { openFindings } from '../story-ledger.mjs'
+
 const eol = (text) => (String(text).includes('\r\n') ? '\r\n' : '\n')
 const withEol = (block, nl) => String(block).replace(/\r?\n/g, nl)
 
@@ -44,12 +46,10 @@ export function setSprintStatus(yaml, key, status, date) {
   return { text: next, changed: next !== text }
 }
 
-/** 열린 findings 수 — ⚠️ night-batch-ops/engine/story-ledger.mjs `openFindings` 와 **같은 정규식**이어야 한다
- *  (전역 스킬은 프로젝트 파일을 import 할 수 없어 사본을 둔다 · 굵게/기울임·들여쓰기 허용 · `[x]` 제외).
- *  이전 라운드의 열린 Patch/Decision 이 남아 있으면 「이번 라운드 0건」이어도 done 이 아니다(F30). */
-// (2026-10-02 5-18·4-18 오귀속 실사고) `[다른 스토리 소관: <경로>]` 표식 줄은 이 스토리의 열린 지적이 아니다 — 세지 않는다(줄은 원장에 남는다).
-export const countOpenFindings = (text, tag) =>
-  (String(text ?? '').match(new RegExp('^[ \\t]*- \\[ \\] [*_]{0,2}\\[Review\\]\\[' + tag + '\\](?![^\\n]*\\[다른 스토리 소관:)', 'gm')) ?? []).length
+/** 열린 findings 수 — 편성기와 엔진이 다르게 세면 안 되므로 story-ledger `openFindings` 를 그대로 쓴다(2026-12-23 — 종전엔 정규식 사본).
+ *  이전 라운드의 열린 Patch/Decision 이 남아 있으면 「이번 라운드 0건」이어도 done 이 아니다(F30).
+ *  `[다른 스토리 소관: …]` 표식 줄은 세지 않되, high·5범주는 담당 접수가 확인돼 닫힐 때까지 센다. */
+export const countOpenFindings = (text, tag) => openFindings(String(text ?? ''), tag)
 
 /** DECISIONS-INBOX.md 맨 위(H1 아래)에 결정 대기 절을 끼운다 — 편성기 규칙 2 는 인박스에 스토리 번호(예 2.3)가
  *  있는지 본다(단일 창구). 형식은 현행 인박스 관례(`## 🟠 결정 대기 — … (등재 <날짜> …)`). */
@@ -100,8 +100,13 @@ export function appendDeferredWork(text, heading, bullets) {
   return t.replace(/\s*$/, '') + nl + nl + body + nl
 }
 
+/** 이관 접수 증거 — 원장에 이 지적이 이 담당 몫의 **열린 목록 줄**로 적혀 있는가(쓴 뒤 다시 읽은 원장으로 확인한다). */
+export const hasForeignReceipt = (ledger, it) => Boolean(it?.owner) &&
+  String(ledger ?? '').split(/\r?\n/).some((l) => l.startsWith(`- ${it.text} — ⏭️ 다른 스토리 소관(소유 = ${it.owner} · `))
+
 /** 다른 스토리 소관 지적(review-tail.routeForeignFindings 의 closed)을 소유 스토리별 절로 deferred-work 끝에 붙인다 — **멱등**:
- *  같은 지적 원문이 이미 「다른 스토리 소관(」 꼬리로 적혀 있으면 다시 넣지 않는다(다음 라운드가 같은 지적을 또 내도 한 번만). */
+ *  같은 지적 원문이 이미 「다른 스토리 소관(」 꼬리로 적혀 있으면 다시 넣지 않는다(다음 라운드가 같은 지적을 또 내도 한 번만).
+ *  high·5범주(guarded)는 **그 담당 몫의 열린 줄**이 있을 때만 이미 적힌 것으로 본다 — 「소유 미상」·다른 담당·해결 표시(✅)가 붙은 옛 줄은 접수가 아니다. */
 export function appendForeignDeferred(text, { storyKey = '', date = '', source = 'code review', items = [] } = {}) {
   let t = String(text ?? '')
   const seen = new Set()
@@ -110,7 +115,7 @@ export function appendForeignDeferred(text, { storyKey = '', date = '', source =
     // 2026-12-19 BarosOne 원장 651: 닫을 때 줄 머리(「- 」와 원문 사이)에 ✅ 해결 표시를 붙이는 관행이라 「- 원문」 열쇠로는 못 찾아
     // 같은 지적이 다시 이관됐다 — 목록 줄 어디에든 「원문 — ⏭️ 다른 스토리 소관(」이 있으면 이미 이관된 것으로 본다.
     const key = `${it.text} — ⏭️ 다른 스토리 소관(`
-    if (seen.has(it.text) || t.split(/\r?\n/).some((l) => /^\s*- /.test(l) && l.includes(key))) continue
+    if (seen.has(it.text) || (it.guarded ? hasForeignReceipt(t, it) : t.split(/\r?\n/).some((l) => /^\s*- /.test(l) && l.includes(key)))) continue
     seen.add(it.text)
     const owner = it.owner || '소유 미상'
     if (!byOwner.has(owner)) byOwner.set(owner, [])
