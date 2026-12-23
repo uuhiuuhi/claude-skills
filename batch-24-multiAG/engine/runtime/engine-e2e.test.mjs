@@ -354,10 +354,10 @@ function makeFixture({ scripts = {}, stories = { '2-1-a': 'src/a.ts' }, inbox = 
   return { T, home, state, bin, proj, art }
 }
 
-function runEngine(fx, { args = [], env = {}, cwd = null } = {}) {
+function runEngine(fx, { args = [], env = {}, cwd = null, stories = '2-1-a' } = {}) {
   const tmp = join(fx.T, 'tmp'); mkdirSync(tmp, { recursive: true }) // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게
   const r = spawnSync(process.execPath, [
-    ENGINE, '--stories', '2-1-a', '--stage-timeout-min', '5', '--wait-auth-min', '0', ...args,
+    ENGINE, '--stories', stories, '--stage-timeout-min', '5', '--wait-auth-min', '0', ...args,
   ], {
     cwd: cwd ?? fx.proj, encoding: 'utf8', timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     env: {
@@ -567,6 +567,176 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[medium\] \[다른 스토리 소관: src\/b\.ts\] 이웃 화면 정렬 .*~~ — ⏭️ 다른 스토리 소관: src\/b\.ts\(이관 · 소유 2-2-b · \d{4}-\d{2}-\d{2}\)$/m)
     assert.match(readFileSync(join(fx.art, 'deferred-work.md'), 'utf8'), /^## Deferred from: bmad-code-review of 2-1-a \(\d{4}-\d{2}-\d{2}\) — 다른 스토리 소관\(소유 = 2-2-b\)$/m)
     assert.match(r.log('run-summary.log'), /다른 스토리 소관 이관 뒤 열린 findings 0 ⇒ done/)
+  })
+})
+
+// ── 2026-12-23 BarosOne 21-1 — 구현자 기록 누락을 사용량 한도(exit 5)로 다뤄 12회 반복 ──────────────────────────────
+describe('[engine-e2e][구현자 기록] 기록 누락은 한도가 아니다 — 되살리지 않고, 다시 구현하거나 그 스토리만 멈춘다', { timeout: 300_000 }, () => {
+  const setup = ({ log = '', state = null, codex = true, files = {} } = {}) => {
+    const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
+    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    for (const [k, f] of [['2-1-a', 'a'], ['2-2-b', 'b']]) {
+      writeFileSync(join(fx.proj, 'src', `${f}.ts`), `export const ${f} = 2\n`)
+      const md = join(fx.art, `${k}.md`)
+      writeFileSync(md, readFileSync(md, 'utf8').replace(`# Story ${k}`, `# Story ${k}\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1').replace('Status: ready-for-dev', 'Status: review'))
+    }
+    const logs = join(fx.art, 'auto-pipeline-logs')
+    writeFileSync(join(logs, 'run-summary.log'), log)
+    for (const [n, body] of Object.entries(files)) writeFileSync(join(logs, n), body)
+    if (state) writeFileSync(join(logs, 'state.json'), JSON.stringify(state))
+    ok(git(fx.proj, ['add', '-A']), 'add')
+    ok(git(fx.proj, ['commit', '-q', '-m', 'round 1']), 'commit')
+    const p = join(fx.T, 'routing.json')
+    writeFileSync(p, JSON.stringify({ modelPolicy: { enabled: true }, providers: { claude: { enabled: true, max: 3 }, codex: { enabled: codex, max: 1, roles: ['review'] } } }))
+    return { fx, args: ['--routing-config', p, '--model-state-dir', fx.state, '--batch-kind', 'closeout', '--stages', 'review', '--review-model', 'codex', '--force'] }
+  }
+  const known = (k) => ({ done: { [`${k}::dev`]: '2026-12-16T00:00:00.000Z' }, workers: { [`${k}::dev`]: { model: 'opus', provider: 'claude', at: '2026-12-16T00:00:00.000Z' } } })
+  // 21-1 실물 모양: 구현 워커 exit 0 직후 커밋 가드가 멈춰 state.json 의 구현자 칸이 비었다
+  const LOG = (k) => [
+    `[2026-12-16T22:41:29.600Z] → [${k}] dev (model=opus, perm=acceptEdits)`,
+    `[2026-12-16T22:41:29.600Z] [${k}][CLAUDE][DEV] start model=opus cwd=C:\\Projects\\x`,
+    `[2026-12-16T23:42:39.183Z]    exit=0 log=C:\\Projects\\x\\auto-pipeline-logs\\${k}-dev.log`,
+    `[2026-12-16T23:42:41.373Z] ✖ COMMIT GUARD STOP — [${k}] dev: 원격 ref 가 실행 전후로 달라졌다. log=C:\\Projects\\x\\auto-pipeline-logs\\${k}-dev.log`, ''].join('\n')
+  it('근거가 어디에도 없으면 exit 1 · provenance-missing 으로 그 스토리만 멈추고 같은 배치의 다른 스토리는 검토한다 · 구현자를 채우지 않는다', () => {
+    const { fx, args } = setup({ state: known('2-2-b') })
+    const r = runEngine(fx, { args, stories: '2-1-a,2-2-b' })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    const info = JSON.parse(r.log('exit-info.json'))
+    assert.deepEqual([info.code, info.kind, info.story, info.why], [1, 'provenance-missing', '2-1-a', 'missing implementation provenance'])
+    assert.match(r.out, /⏸ \[2-1-a\] review: 실제 구현자 모델 기록이 없어/)
+    assert.doesNotMatch(r.calls, /codex read-only 2-1-a/)
+    assert.match(r.calls, /codex read-only 2-2-b/, '다른 스토리까지 멈췄다')
+    assert.equal(JSON.parse(r.log('state.json')).workers?.['2-1-a::dev'], undefined, '구현자를 추측해 채웠다')
+  })
+  it('실행 일지의 구현 exit 0 · 옛 감시자가 채운 기록 · 옛 매니페스트는 구현자 증거가 아니다 — 검토하지 않고 보류한다', () => {
+    const restored = known('2-1-a'); restored.workers['2-1-a::dev'].provenance = 'watchdog-restore'
+    const man = JSON.stringify({ workers: { dev: { provider: 'claude', model: 'opus' } } })
+    for (const [why, o] of Object.entries({ 일지: { log: LOG('2-1-a') }, 감시자: { state: restored }, 매니페스트: { files: { '2-1-a-verification.json': man } } })) {
+      const { fx, args } = setup(o)
+      const r = runEngine(fx, { args })
+      assert.equal(r.status, 1, why + r.out.slice(-3000))
+      assert.equal(JSON.parse(r.log('exit-info.json')).kind, 'provenance-missing', why)
+      assert.doesNotMatch(r.calls, /codex read-only 2-1-a/, why)
+    }
+  })
+  it('구현 단계가 든 배치 — 복원된 기록뿐이면 dev 를 건너뛰지 않고 다시 구현해 진짜 기록을 남긴다', () => {
+    const restored = known('2-1-a'); restored.workers['2-1-a::dev'].provenance = 'watchdog-restore'
+    const { fx, args } = setup({ state: restored })
+    const r = runEngine(fx, { args: args.filter((a) => a !== '--force').map((a) => (a === 'review' ? 'dev,review' : a)) })
+    assert.match(r.calls, /^dev 2-1-a$/m, r.out.slice(-3000))
+    assert.equal(JSON.parse(r.log('state.json')).workers['2-1-a::dev'].provenance, undefined)
+  })
+  it('보류한 스토리의 변경이 작업 트리에 남아 있으면 다음 스토리로 가지 않는다', () => {
+    const { fx, args } = setup({ state: known('2-2-b') })
+    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const a = 3 // 검토 안 된 변경\n')
+    const r = runEngine(fx, { args, stories: '2-1-a,2-2-b' })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.match(r.out, /배치를 여기서 멈춘다.*안 돈 스토리: 2-2-b/)
+    assert.doesNotMatch(r.calls, /codex read-only 2-2-b/)
+  })
+  it('CLI 기본 모델로 구현한 기록(model 빈칸 · provider 있음)도 증거다 — 라우팅을 켜든 끄든 다른 제공자가 검토하고 교차 검토가 성립한다', () => {
+    const state = known('2-1-a'); state.workers['2-1-a::dev'].model = ''
+    for (const routed of [true, false]) {
+      const { fx, args } = setup({ state })
+      const r = runEngine(fx, { args: routed ? args : ['--stages', 'review', '--review-model', 'codex', '--force'] })
+      assert.match(r.calls, /codex read-only 2-1-a/, r.out.slice(-3000))
+      const m = r.manifest('2-1-a')
+      assert.deepEqual([m.workers.dev?.provider, m.completion.criteria.find((c) => c.id === 'T6').result], ['claude', 'pass'], `라우팅 ${routed}`)
+    }
+  })
+  it('진짜 막힘(가용한 검토 모델 없음)은 종전대로 exit 5 · routing-blocked', () => {
+    const { fx, args } = setup({ state: known('2-1-a'), codex: false })
+    const r = runEngine(fx, { args })
+    assert.equal(r.status, 5, r.out.slice(-3000))
+    assert.equal(JSON.parse(r.log('exit-info.json')).kind, 'routing-blocked')
+  })
+})
+
+// ── 2026-12-23 Baroos 9-8 — PC 과부하로 시험 일꾼이 못 떠 종료 1 → 고칠 코드가 없는데 수리 예산을 썼다 ──────────────────────
+describe('[engine-e2e][환경 실패] 시험 일꾼이 못 뜬 것은 코드 실패가 아니다 — 수리 없이 다시 검사하고, 상한이면 그 스토리만 남긴다', { timeout: 600_000 }, () => {
+  // unit·coverage 관문 = E2E_POOL 의 횟수만큼 vitest 일꾼 오류를 낸 뒤 진짜 시험을 돈다
+  const POOL = String.raw`
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+const o = JSON.parse(process.env.E2E_POOL), counter = join(process.env.E2E_STATE, 'pool-count')
+const n = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0
+writeFileSync(counter, String(n + 1))
+if (n < o.fail) {
+  console.log(' RUN  v4.1.10 ' + process.cwd() + '\n ✓ tests/other.test.ts > 다른 시험 1ms\n\n Test Files  ' + (o.mixed ? '1 failed | 1 passed (2)' : '1 passed (1)') + '\n      Tests  ' + (o.mixed ? '1 failed | 1 passed (2)' : '1 passed (1)') + '\n     Errors  1 error\n')
+  console.error('Vitest caught 1 unhandled error during the test run.\n\nError: [vitest-pool]: Failed to start forks worker for test files ' + process.cwd().replace(/\\/g, '/') + '/tests/2-1-a.test.mjs.\n\nCaused by: Error: [vitest-pool-runner]: Timeout waiting for worker to respond\n')
+  process.exit(1)
+}
+const r = spawnSync(process.execPath, ['tools/fixture-coverage.mjs'], { stdio: 'inherit' })
+if (o.evidence !== false) console.log(' ✓ tests/2-1-a.test.mjs > 못 돌았던 시험 1ms')
+process.exit(r.status ?? 1)
+`
+  const run = (pool, { stories = '2-1-a', retries = null, on = null } = {}) => {
+    const fx = on ?? makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
+    if (!on) {
+      writeFileSync(join(fx.proj, 'tools', 'pool-fixture.mjs'), POOL)
+      const pkg = JSON.parse(readFileSync(join(fx.proj, 'package.json'), 'utf8'))
+      pkg.scripts['test:affected'] = pkg.scripts.coverage = 'node tools/pool-fixture.mjs'
+      writeFileSync(join(fx.proj, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
+      ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'pool']), 'commit')
+    }
+    const cfg = join(fx.T, 'cfg.json')
+    writeFileSync(cfg, JSON.stringify({ quality: { environmentRetryWaitSec: 0, ...(retries === null ? {} : { environmentRetries: retries }) } }))
+    const r = runEngine(fx, { stories, args: ['--stages', 'dev', '--auto-repair', '3', '--routing-config', cfg], env: { E2E_POOL: JSON.stringify(pool) } })
+    return { fx, r, m: r.manifest('2-1-a'), runs: Number(readFileSync(join(fx.state, 'pool-count'), 'utf8')), info: () => JSON.parse(r.log('exit-info.json')), state: JSON.parse(r.log('state.json') || '{}') }
+  }
+  it('일꾼 오류만 — 같은 검사를 다시 해서 못 돌았던 파일까지 통과하면 완료 · 수리 0회 · 같은 원인 0회', () => {
+    const { r, m, runs, state } = run({ fail: 1 })
+    assert.equal(r.status, 0, r.out.slice(-3000))
+    assert.equal(runs, 2)
+    assert.match(r.out, /\[QUALITY\]\[ENV\] 시험 일꾼이 뜨지 못함.*\(1\/2\).*못 돈 파일: tests\/2-1-a\.test\.mjs/)
+    assert.doesNotMatch(r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['pass', 0, []])
+    assert.ok(state.done['2-1-a::qa'])
+  })
+  it('상한 소진(기본 2회) — 수리하지 않고 환경 사유로 남긴다 · 검사 못 한 변경이 남았으니 다음 스토리로 가지 않는다 · 한도(exit 5)가 아니다', () => {
+    const { r, m, runs, info, state } = run({ fail: 3 }, { stories: '2-1-a,2-2-b' })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.equal(runs, 3)
+    const i = info()
+    assert.deepEqual([i.code, i.kind, i.story], [1, 'environment', '2-1-a'])
+    assert.doesNotMatch(r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['fail', 0, []])
+    assert.notEqual(m.completion.verdict, 'ready')
+    assert.equal(state.done['2-1-a::qa'], undefined, '검사를 못 마쳤는데 qa 완료로 적었다')
+    assert.doesNotMatch(r.calls, /dev 2-2-b/, '검사 못 한 변경을 둔 채 다음 스토리로 갔다')
+  })
+  it('재개 — 못 돈 파일의 통과 줄이 없는 결과는 캐시되지 않고, 변경이 커밋된 뒤에도 그 파일이 실제로 통과해야 끝난다', () => {
+    const first = run({ fail: 1, evidence: false }, { retries: 1 })
+    assert.equal(first.r.status, 1, first.r.out.slice(-3000))
+    const same = run({ fail: 0, evidence: false }, { on: first.fx }) // 코드도 기준 커밋도 그대로 — 종전에는 여기서 캐시로 통과했다
+    assert.equal(same.r.status, 1, same.r.out.slice(-3000))
+    assert.ok(same.runs > first.runs, '캐시를 읽고 검사를 돌리지 않았다')
+    assert.equal(same.state.done['2-1-a::qa'], undefined)
+    assert.deepEqual(same.state.unstarted['2-1-a'].files, [{ gate: 'unit', file: 'tests/2-1-a.test.mjs', project: '' }])
+    ok(git(first.fx.proj, ['add', '-A']), 'add'); ok(git(first.fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존']), 'commit')
+    const done = run({ fail: 0 }, { on: first.fx })
+    assert.equal(done.r.status, 0, done.r.out.slice(-3000))
+    assert.ok(done.state.done['2-1-a::qa'])
+    assert.equal(done.state.unstarted['2-1-a'], undefined, '증명된 뒤에도 남았다')
+  })
+  it('실패가 섞이면 종전대로 코드 실패 — 다시 검사하지 않고 수리로 간다', () => {
+    const { r, runs } = run({ fail: 99, mixed: true })
+    assert.notEqual(r.status, 0)
+    assert.match(r.out, /\[QUALITY\]\[FAIL\] kind=unit/)
+    assert.match(r.out, /\[REPAIR\] 수리 1\/3/)
+    assert.doesNotMatch(r.out, /\[QUALITY\]\[ENV\]/)
+    assert.equal(runs, 4, '첫 검사 + 수리마다 1회(수리 상한 3) — 환경 재시도가 끼지 않는다')
+  })
+  it('다시 한 검사가 초록이어도 못 돌았던 파일의 통과 줄이 없으면 통과로 치지 않는다 · 설정으로 재시도 횟수 조절', () => {
+    const { r, m, info, state } = run({ fail: 1, evidence: false }, { retries: 1 })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.match(r.out, /\(1\/1\)[\s\S]*통과 기록이 없음/)
+    assert.equal(info().kind, 'environment')
+    assert.notEqual(m.checks.qa, 'pass')
+    assert.deepEqual([m.checks.unit, m.quality.gates.find((g) => g.name === 'unit').result, m.checks.lint], ['not-verified', 'not-verified', 'pass'], '못 돈 시험이 남은 관문만 통과가 아니다')
+    assert.notEqual(m.completion.verdict, 'ready')
+    assert.equal(state.done['2-1-a::qa'], undefined)
   })
 })
 

@@ -29,8 +29,8 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
-import { dirtyPaths, parsePorcelainZ, preserveRunReport, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
+import { dirtyPaths, parsePorcelainZ, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
 const has = (k) => args.includes(k)
@@ -142,12 +142,12 @@ const lastHold = slots.filter((l) => /^⏸ \[|^✖ |^⚠ /.test(l)).pop() ?? ''
 const slotsMtimeMin = existsSync(join(STATE_DIR, 'slots.log')) ? (Date.now() - statSync(join(STATE_DIR, 'slots.log')).mtimeMs) / 60000 : 9999
 const taskInfo = ps(`Get-ScheduledTaskInfo -TaskName ${RUNNER_TASK} | ForEach-Object { $_.LastRunTime.ToString('s') + '|' + $_.NextRunTime.ToString('s') + '|' + $_.LastTaskResult }`).stdout.trim()
 const taskState = ps(`(Get-ScheduledTask -TaskName ${RUNNER_TASK}).State`).stdout.trim()
-// 부기가 없는데 마지막 슬롯의 exit 5 가 「구현자 기록 부재」였으면 같은 부기로 되살린다 — at = 이번 슬롯 시작(새 슬롯마다 반복 +1).
+// 부기가 없는데 마지막 슬롯의 중단(exit 1 · 옛 엔진은 5)이 「구현자 기록 부재」였으면 같은 부기로 되살린다 — at = 이번 슬롯 시작(새 슬롯마다 반복 +1).
 // 종전엔 서명이 「- **중단(exit 5)**: 마감 재검수 — 제목」 줄뿐이라 플레이북이 못 잡고 반복도 늘지 않았다(2026-11-15 4-74 12시간 정지).
 const provenanceStop = exitInfoBase ? null : provenanceStopFromSlots(slots)
 const provenanceAt = provenanceStop && taskInfo ? new Date(taskInfo.split('|')[0]) : null
 const exitInfo = exitInfoBase ?? (provenanceStop && provenanceAt && !Number.isNaN(provenanceAt.getTime())
-  ? { code: 5, kind: 'routing-blocked', story: provenanceStop.story, stage: 'review', why: 'missing implementation provenance', at: provenanceAt.toISOString(), from: 'slots.log' }
+  ? { code: 1, kind: 'provenance-missing', story: provenanceStop.story, stage: 'review', why: 'missing implementation provenance', at: provenanceAt.toISOString(), from: 'slots.log' }
   : null)
 
 // 정지 서명 — 엔진이 부기(exit-info.json)를 남기지 못하는 정지(워크트리 새로고침 거부 · 커밋 가드 · 핀 불일치 = 엔진 진입 전)는
@@ -174,7 +174,8 @@ log(`진단 — task=${taskState || '?'}(${taskInfo || '-'}) lock=${lock}${lockD
 // 한도(날씨) 서명 — 엔진 exit 5 의 라우팅 차단(no eligible model · shared cooldown)·429·한도는 대기가 답이다(러너도 차단기에서 뺀다).
 // 09-12 00:20 실사고: 주간 한도 중 9-4 create 「no eligible model; shared cooldown applies」 반복 2회를 「플레이북 밖」으로 판정해 헛 Claude 진단(exit 1) + 오경보.
 const WEATHER_RE = /rate limit|429|limit reached|한도|spend|usage|no eligible model|shared cooldown|cooldown applies/i
-const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || Number(exitInfo?.code) === 5 && /routing-blocked/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
+// 환경 정지(시험 일꾼이 못 뜸)도 고칠 것이 없다 — 되풀이의 상한은 러너 차단기(BREAKER_ENV_TOTAL)가 맡는다(차단기 서명 breaker| 는 여기 걸리지 않는다).
+const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || sig.split('|')[2] === ENV_STOP || Number(exitInfo?.code) === 5 && /routing-blocked/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
 const triedRecently = (sig) => { const t = wd.fixed[sig]; return Boolean(t && !t.done && t.at && (Date.now() - Date.parse(t.at)) < RETRY_AFTER_MIN * 60000) }
 // 하향 동기 충돌은 ✖ STOP 이 아니라 「이 라운드 휴면」 + 정상 종료로 보인다(2026-09-22 실사고) —
 // 러너가 일을 한 건도 못 받고 30분마다 잠만 자는 상태를 따로 잡는다.
@@ -195,17 +196,6 @@ else if (downSyncDormant) verdict = 'downsync'
 log(`판정 — ${verdict}`)
 
 // ── 2. 플레이북(알려진 원인 → 자동 수리) ─────────────────────────────────────────────────
-function implementerFromStory(story) {
-  const p = join(STORIES, `${story}.md`); if (!existsSync(p)) return null
-  const md = readFileSync(p, 'utf8')
-  const rec = md.slice(md.search(/Dev Agent Record|구현 기록|Completion Notes/i) >= 0 ? md.search(/Dev Agent Record|구현 기록|Completion Notes/i) : 0)
-  if (/codex.*gpt-6-astra|astra/i.test(rec)) return { provider: 'codex', model: 'codex:gpt-6-astra' }
-  if (/gpt-5\.6-sol|\bsol\b/i.test(rec)) return { provider: 'codex', model: 'codex:gpt-5.6-sol' }
-  if (/opus/i.test(rec)) return { provider: 'claude', model: 'opus' }
-  if (/fable/i.test(rec)) return { provider: 'claude', model: 'fable' }
-  if (/sonnet/i.test(rec)) return { provider: 'claude', model: 'sonnet' }
-  return null
-}
 const PLAYBOOK = [
   {
     // 차단기(같은 서명 2회 · 창 누적 4회)가 걸리면 러너는 슬롯마다 즉시 나가 창이 끝날 때까지 아무 배치도 안 돈다.
@@ -221,23 +211,12 @@ const PLAYBOOK = [
     },
   },
   {
-    name: '구현자 기록 부재(routing-blocked · missing implementation provenance)',
+    name: '구현자 기록 부재(provenance-missing · missing implementation provenance)',
     match: (s) => /missing implementation provenance|구현자 모델 기록/.test(s),
-    fix: () => {
-      const story = exitInfo?.story; if (!story) return '스토리 미상'
-      const p = join(LOGS, 'state.json'); const st = readJson(p, { done: {}, workers: {} })
-      // 매니페스트는 workers 와 done 이 둘 다 있어야 구현자를 싣는다 — workers 만 복원하면 T6 에서 또 선다(2026-10-11 실사고).
-      const who = implementerFromStory(story) ?? { provider: 'claude', model: 'opus' }
-      const { key: K, added, worker } = restoreDevProvenance(st, story, who, now().toISOString())
-      if (!added.length) return `이미 기록 있음(workers+done) ${JSON.stringify(worker).slice(0, 80)}`
-      if (DRY) return `(리허설) state.json workers+done[${K}] 복원 + 보존 커밋`
-      writeFileSync(p, JSON.stringify(st, null, 2))
-      // 고친 state.json 을 미커밋으로 두면 다음 슬롯의 worktree-refresh 가 「unfinished changes」로 시작을 거부한다(2026-11-01 00:50 실사고).
-      // state.json 한 파일만 러너 갈래(auto/*)에 커밋한다 — 푸시는 러너가 한다.
-      const kept = preserveRunReport({ cwd: RUNNER, logDir: p, message: `chore(batch): 감시자 복원분 보존 — ${story} 구현자 기록(${worker.provider}/${worker.model})` })
-      const keptText = kept.committed ? `보존 커밋 ${kept.committed.slice(0, 8)}` : `보존 커밋 안 됨(${kept.failed ?? kept.skipped})`
-      return `state.json workers+done[${K}] 확인 — 새로 적은 칸 ${added.join('+')} · 구현자 ${worker.provider}/${worker.model} · ${keptText}`
-    },
+    // 감시자는 구현자를 채우지 않는다(2026-12-23) — 종전엔 스토리 본문 낱말이나 기본값 opus 로, 그다음엔 실행 일지로 채웠는데 어느 쪽도 지금 코드의 구현자를 증명하지 못한다.
+    // 고친 것이 없으니 「고침」으로 적지도, 차단기를 풀고 다시 띄우지도 않는다(noFix) — 안 그러면 같은 이유로 또 멈추고 「수리 뒤 재발」로 넘어간다.
+    noFix: true,
+    fix: () => '구현자 기록은 채우지 않음 — 다음 편성이 다시 구현해 새 기록을 만들거나(full) 그 스토리만 뺀다(guarded)',
   },
   {
     name: '런타임 핀 불일치(tracked tooling differs from reviewed runtime pin)',
@@ -468,7 +447,7 @@ function claudeDiagnose(signatureText) {
     `당신은 ${PROJECT} 24시간 러너의 **감시자 진단 세션**입니다(사람은 자리에 없습니다). 러너가 같은 이유로 반복 정지했는데 플레이북에 없는 원인입니다. 원인을 찾아 **상태·설정 파일 수준에서** 고치고, 고칠 수 없으면 왜인지와 사람이 할 일을 적으세요.`,
     `정지 부기: ${signatureText}`,
     `보세요: ${join(LOGS, 'exit-info.json')} · ${join(LOGS, 'night-last-run.md')} · ${join(STATE_DIR, 'slots.log')} 끝 300줄 · 최근 증거 폴더 ${join(STATE_DIR, 'archive')} 최신 · 메모리 ${MEMORY_MD}(있으면 · 러너 정지 실사례: 핀 불일치 · dirty 워크트리 · codex 판 · 429 · 구현자 기록).`,
-    `허용: ${STATE_DIR} 안의 상태 파일 · ${LOGS} 의 state.json · 러너 클론 auto.config.json 1줄 · runtime-pin 재기록 · codex 재설치 · git stash/branch 로 잔여물 보존. 금지: 앱 코드 수정 · main 머지 · 배포 · 운영 DB · 외부 발송 · 엔진(claude-skills) 수정.`,
+    `허용: ${STATE_DIR} 안의 상태 파일 · ${LOGS} 의 state.json · 러너 클론 auto.config.json 1줄 · runtime-pin 재기록 · codex 재설치 · git stash/branch 로 잔여물 보존. 금지: state.json 의 구현자 기록(workers) 채우기 · 앱 코드 수정 · main 머지 · 배포 · 운영 DB · 외부 발송 · 엔진(claude-skills) 수정.`,
     `끝나면 ${out} 에 「원인 / 조치 / 남은 사람 몫」 3절로 적고, 조치했으면 마지막 줄에 FIXED, 못 했으면 UNFIXED 라고 쓰세요.`,
   ].join('\n')
   const r = spawnSync('claude', ['-p', '--model', 'opus', '--permission-mode', 'acceptEdits', '--max-turns', '40', prompt], { cwd: PROJECT_DIR, encoding: 'utf8', shell: true, timeout: 25 * 60 * 1000 })
@@ -481,12 +460,12 @@ function claudeDiagnose(signatureText) {
 if (verdict === 'repeat' || has('--force-restart')) {
   const hit = PLAYBOOK.find((p) => p.match(signature + ' ' + lastHold))
   if (hit?.weather) { log(`플레이북 — ${hit.name}: ${hit.fix()}`) }
-  else if (hit && /^창 차단기/.test(hit.name) && !/차단기 리셋\(/.test((wd._breakerResult = hit.fix()))) {
+  else if (hit && (hit.noFix || /^창 차단기/.test(hit.name)) && !/차단기 리셋\(/.test((wd._breakerResult = hit.fix()))) {
     // 원인 미해소 — 창을 열지 않는다. fixed 로 적지 않고(다음엔 RETRY_AFTER_MIN 뒤 재시도) 재기동도 하지 않는다(기동해도 「이 창 차단」으로 즉시 죽는다).
     const result = wd._breakerResult; delete wd._breakerResult
     wd.fixed[signature] = { done: false, at: now().toISOString(), by: hit.name, result }
     log(`플레이북 — ${hit.name}: ${result}`)
-    notify(`창 차단기 걸림(${breakerWin}) — ${result} · ${RETRY_AFTER_MIN}분 뒤 재시도`)
+    notify(`${hit.noFix ? `반복 정지 — ${exitInfo?.story ?? '?'}` : `창 차단기 걸림(${breakerWin})`} — ${result} · ${RETRY_AFTER_MIN}분 뒤 재시도`)
   } else if (hit) {
     const result = wd._breakerResult ?? hit.fix(); delete wd._breakerResult
     // ⚠ 2026-09-22 실사고: 플레이북이 「미해결 — 사람 몫」을 돌려줘도 done:true 로 적혀, 같은 서명이 다시 나면

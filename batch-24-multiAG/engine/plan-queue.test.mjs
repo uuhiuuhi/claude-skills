@@ -568,6 +568,12 @@ describe('[OPS-F1] 계획 검증·배정 배선 — 큐 형식은 그대로', ()
 })
 
 // ── 👤 2026-09-26 (나) codexDev — 편성기가 sol 구현·astra 리뷰 짝을 낸다 ─────────────────────────
+/** 마감 재검수 후보(2-1-c)의 구현자 기록 — 없으면 원장이 없는 저장소에서도 검토만으로 편성하지 않는다(2026-12-23) */
+const withDevRecord = (fx) => {
+  const logs = join(fx.root, '_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs'); mkdirSync(logs, { recursive: true })
+  writeFileSync(join(logs, 'state.json'), JSON.stringify({ done: { '2-1-c::dev': '2026-08-25T00:00:00.000Z' }, workers: { '2-1-c::dev': { model: 'opus', provider: 'claude' } } }), 'utf8')
+  return fx
+}
 describe('[codexDev] 👤 2026-09-26 (나) — 편성기가 sol 구현·astra 리뷰 짝을 내고, 꺼지면 종전 경계', () => {
   const SOL = 'codex:gpt-5.6-sol', ASTRA = 'codex:gpt-6-astra'
   const CFG = {
@@ -578,7 +584,7 @@ describe('[codexDev] 👤 2026-09-26 (나) — 편성기가 sol 구현·astra �
   }
   // 고위험(마이그레이션 + auth 경로) 회수 스토리
   const risky = story({ findings: '- [ ] [Review][Patch] a' }).replace('- `src/a.ts`', '- `supabase/migrations/20260926_x.sql`\n- `src/auth/guard.ts`')
-  const at = (fx, config) => plan({ ...fixture(fx), config, max: 12, today: '2026-08-26' })
+  const at = (fx, config) => plan({ ...withDevRecord(fixture(fx)), config, max: 12, today: '2026-08-26' })
 
   it('회수·신규·마감 배치 모델 — 고위험이라도 sol/astra 짝을 claude 로 되돌리지 않는다', () => {
     const rec = at({ sprint: '  2-1-a: review\n', stories: { '2-1-a': risky } }, CFG)
@@ -612,7 +618,7 @@ describe('[codexDev.review] 👤 2026-09-26 20:5x 「opus 를 astra 로 대체 �
     modelPolicy: { enabled: true, codexDev: { enabled: true, maxRisk: 10, models: [ASTRA], review: 'opus' } },
   }
   const risky = story({ findings: '- [ ] [Review][Patch] a' }).replace('- `src/a.ts`', '- `supabase/migrations/20260926_x.sql`\n- `src/auth/guard.ts`')
-  const at = (fx, config) => plan({ ...fixture(fx), config, max: 12, today: '2026-08-26' })
+  const at = (fx, config) => plan({ ...withDevRecord(fixture(fx)), config, max: 12, today: '2026-08-26' })
   it('회수·신규 = astra/opus · 마감 재검수 = opus(구현자가 opus 였던 스토리는 엔진이 실행 시점에 astra 로 교차)', () => {
     assert.deepEqual(at({ sprint: '  2-1-a: review\n', stories: { '2-1-a': risky } }, CFG).queue.batches[0].models, { dev: ASTRA, review: 'opus' })
     assert.deepEqual(at({ sprint: '  2-1-b: backlog\n', stories: {} }, CFG).queue.batches[0].models, { dev: ASTRA, review: 'opus' })
