@@ -164,14 +164,17 @@ export function statusCounts(text) {
   return c
 }
 
-/** 날짜별 done 줄 수 차이 — 그날 끝 시각 이전 마지막 커밋의 상태표 done 수 − 전날 값(research-inside D K4 와 같은 방법). */
+/**
+ * 날짜별 완료 수(diff) = **그날 새로 done 이 된 스토리 키 수**(전날 끝에 done 이 아니었고 그날 끝에 done) — 총수의 차가 아니라서 되돌아간 스토리가 완료를 깎지 않는다.
+ * 하루의 끝 값 = HEAD 의 **첫 부모 줄기**(--first-parent)에서 그 시각 이전 마지막 커밋의 상태표. 합쳐진 옆 갈래의 옛 상태표는 보지 않는다(👤 12-23 — Baroos 12-21 이 637 로 읽혀 -298·+298 이 나온 결함).
+ */
 export function doneByDay(clone, nowMs, days) {
   const list = daysBack(nowMs, days + 1) // 첫날 = 기준값 · 그다음 완결 days 일 + 오늘
-  const counts = {}
+  const doneKeys = {} // 날짜 → 그날 끝에 done 인 스토리 키(Set) 또는 「모름」
   const sinceMs = endOfLocalDay(list[0]).getTime() - 30 * 86400000
   let hist = []
   try {
-    hist = git(clone, ['log', '--format=%H %ct', `--since=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).split('\n').filter(Boolean).map((l) => { const [sha, ct] = l.split(' '); return { sha, ct: Number(ct) } })
+    hist = git(clone, ['log', '--first-parent', '--format=%H %ct', `--since=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).split('\n').filter(Boolean).map((l) => { const [sha, ct] = l.split(' '); return { sha, ct: Number(ct) } })
   } catch (e) {
     // 목록을 못 읽었는데 창 밖 옛 커밋으로 채우면 차이가 0 으로 보인다 — 전부 「모름」
     const why = U(`git log 실패: ${String(e.message).split('\n')[0].slice(0, 100)}`)
@@ -179,7 +182,7 @@ export function doneByDay(clone, nowMs, days) {
   }
   let older
   const olderThanWindow = () => {
-    if (older === undefined) { try { older = git(clone, ['rev-list', '-1', `--before=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).trim() } catch { older = '' } }
+    if (older === undefined) { try { older = git(clone, ['rev-list', '--first-parent', '-1', `--before=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).trim() } catch { older = '' } }
     return older
   }
   const shas = {}
@@ -188,21 +191,21 @@ export function doneByDay(clone, nowMs, days) {
     // rev-list -1 --before 와 같은 뜻(걷는 순서에서 처음 만나는 「그 시각 이전」 커밋) — 한 번 읽은 목록에서 고른다
     let sha = hist.find((h) => h.ct * 1000 <= before)?.sha ?? ''
     if (!sha) sha = olderThanWindow() // 창(30일) 안에 없으면 그보다 앞의 마지막 커밋 — git 한 번만
-    if (!sha) counts[day] = U('그날 이전 상태표 커밋 없음'); else shas[day] = sha
+    if (!sha) doneKeys[day] = U('그날 이전 상태표 커밋 없음'); else shas[day] = sha
   }
   const days2 = Object.keys(shas)
   let blobs = []
-  try { blobs = gitBlobs(clone, days2.map((d) => `${shas[d]}:${SPRINT_REL}`)) } catch (e) { blobs = days2.map(() => undefined); for (const d of days2) counts[d] = U(`cat-file 실패: ${e.message.split('\n')[0]}`) }
+  try { blobs = gitBlobs(clone, days2.map((d) => `${shas[d]}:${SPRINT_REL}`)) } catch (e) { blobs = days2.map(() => undefined); for (const d of days2) doneKeys[d] = U(`cat-file 실패: ${e.message.split('\n')[0]}`) }
   days2.forEach((d, i) => {
     if (blobs[i] === undefined) return
-    if (blobs[i] === null) { counts[d] = U('그 커밋에 상태표 없음'); return }
-    const c = statusCounts(blobs[i])
-    counts[d] = Object.keys(c).length ? c.done ?? 0 : U('그 커밋의 상태표에 스토리 줄 0(구조 이상)') // 빈·깨진 상태표를 done 0 으로 읽지 않는다
+    if (blobs[i] === null) { doneKeys[d] = U('그 커밋에 상태표 없음'); return }
+    const { stories } = parseSprint(blobs[i])
+    doneKeys[d] = stories.size ? new Set([...stories].filter(([, s]) => s.status === 'done').map(([k]) => k)) : U('그 커밋의 상태표에 스토리 줄 0(구조 이상)') // 빈·깨진 상태표를 done 0 으로 읽지 않는다
   })
   const diff = {}
   for (let i = 1; i < list.length; i++) {
-    const a = counts[list[i - 1]]; const b = counts[list[i]]
-    diff[list[i]] = isUnknown(a) || isUnknown(b) ? U('앞뒤 날 중 하나 모름') : b - a
+    const a = doneKeys[list[i - 1]]; const b = doneKeys[list[i]]
+    diff[list[i]] = isUnknown(a) || isUnknown(b) ? U('앞뒤 날 중 하나 모름') : [...b].filter((k) => !a.has(k)).length
   }
   const nums = Object.values(diff).filter((v) => typeof v === 'number')
   const full = list.slice(1, -1).map((d) => diff[d]).filter((v) => typeof v === 'number') // 오늘(진행 중) 뺀 완결 일
@@ -728,6 +731,7 @@ export async function scanProject(p, { nowMs, days, checkPid = true, remote = U(
   const sprintText = safe(() => readText(join(p.clone, SPRINT_REL)))
   const out = {
     id: p.id, name: p.name, pairOk: true, clone: p.clone, state: p.state,
+    runnerWindow: p.runnerWindow ?? null, // projects.json 의 러너 창 찾는 규칙 그대로(보고기가 「완료 없음」 질문을 보낼 창을 고를 때 쓴다)
     watchdog: safe(() => readWatchdog(p.state, nowMs)),
     liveness: safe(() => readLiveness(p.state, nowMs, { checkPid })),
     schedule: safe(() => readSchedule(p, pair.cfg, taskQuery)),

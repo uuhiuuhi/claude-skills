@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { scan, readPlannerObs, readAlertPath } from './orch-scan.mjs'
+import { scan, readPlannerObs, readAlertPath, doneByDay } from './orch-scan.mjs'
 import {
   buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, overlayPushes, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
-  oneLine, quote, cut, clampLines, addDays, scanFreshness, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
+  oneLine, quote, cut, clampLines, addDays, scanFreshness, findRunnerWindow, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
 } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul' // 견본의 시각 표기를 고정(이 PC 는 한국 시각 — 다른 시간대에서도 같은 견본이 나오게)
@@ -203,7 +203,7 @@ test('③ 완료 임박 — 사람 몫 대기는 👤 차례 묶음 1건 · 입�
   assert.equal(a.stage.stage, 'human-wait'); assert.equal(a.stage.humanItems, 2)
   assert.equal(b.stage.stage, 'exhausted'); assert.equal(b.stage.entry.met, 2); assert.deepEqual(b.stage.entry.unmet, ['③러너 정지']); assert.deepEqual(b.stage.entry.unknown, ['④작업 트리·origin'])
   assert.equal(c.stage.stage, 'in-progress')
-  assert.match(text, /· Baroos: 정상 .*일감 바닥 · 완료 단계: 사람 몫 대기/)
+  assert.match(text, /· Baroos: ⚠ 완료 없음\(7일 이상 · 사람 몫만 남음\) .*일감 바닥 · 완료 단계: 사람 몫 대기/)
   assert.match(text, /· BarosOne: 정상 .*남음 0 .*완료 단계: 자동 편성 소진 · 입장 조건 2\/4 · 미충족 ③러너 정지 · 모름 ④작업 트리·origin/)
   assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['human-wait'])
   assert.match(text, /1\) \[Baroos\] 자동으로 할 일은 끝남 — 사람 몫 2건이 남음/)
@@ -854,6 +854,126 @@ test('유지보수 잠금(O5 3차 둘 다) — 러너 쪽 유지보수 잠금(ga
   const aged = (min) => buildReport(fresh1([proj(d)]), { nowMs: NOW + min * M }).json
   assert.deepEqual([aged(5).humanTurns.all.map((t) => t.kind), aged(5).projects[0].stage.stage], [['last-check'], 'handover-ready'])
   assert.deepEqual([aged(6).humanTurns.all.map((t) => t.kind), aged(6).projects[0].stage.stage, aged(6).projects[0].stage.label], [['handover-recheck'], 'handover-candidate', '인계 가능 후보 — 다시 수집해 확인'])
+})
+
+// ── 완료 없음(👤 12-23) — 남은 일이 있는데 어제 완료 0건이면 「정상」이 아니다 ───────────────────────────────────
+const NOW23 = Date.parse('2026-12-23T08:30:00+09:00')
+/** 하루치 숫자만 바꾼 프로젝트(감시자·needs-human 은 now 기준으로 새것) — diff = 날짜별 완료 수 */
+const quietProj = (diff, set = {}, now = NOW23) => proj([dayObs('2026-12-21', 2, {}), dayObs('2026-12-22', 1, {}), dayObs('2026-12-23', 1, {})].map((o, i) => (i === 2 ? { ...o, at: iso(now - H) } : o)), {
+  id: 'baroos', name: 'Baroos', stories: { done: 935, backlog: 72 }, doneByDay: { diff, avgFullDays: 1 }, watchdog: { status: 'reporting', verdict: 'ok', verdictAt: stamp(now - 5 * M), task: 'Running' }, needsHuman: { status: 'empty', stale: false, writtenAt: iso(now - 10 * M), items: [] }, ...set,
+})
+const rep23 = (projects, opts = {}) => buildReport({ schema: 'orch-scan/1', now: iso(NOW23), days: 7, projects, alertPath: {} }, { nowMs: NOW23, ...opts })
+const ZERO3 = { '2026-12-19': 2, '2026-12-20': 0, '2026-12-21': 0, '2026-12-22': 0, '2026-12-23': 0 }
+
+test('사용자 사례 — Baroos 12-20~12-22 완료 0건: 합쳐진 옆 갈래의 옛 상태표(637)를 하루 끝 값으로 읽지 않는다 → 「정상」이 아니라 「⚠ 완료 없음(3일째)」', () => {
+  const clone = join(ROOT, 'side-merge'); const art = join(clone, '_bmad-output', 'implementation-artifacts'); mkdirSync(art, { recursive: true })
+  const table = (done, note) => writeFileSync(join(art, 'sprint-status.yaml'), [`# ${note}`, 'development_status:', ...Array.from({ length: 1007 }, (_, i) => `  1-${i + 1}-a: ${i < done ? 'done' : 'backlog'}`), ''].join('\n'))
+  const commit = (msg, at) => { gitT(clone, ['add', '-A']); gitT(clone, ['commit', '-q', '-m', msg], at) }
+  gitT(clone, ['init', '-q', '-b', 'auto/test'])
+  table(637, '처음'); commit('옛 상태표', '2026-12-05T10:00:00+09:00')
+  gitT(clone, ['branch', 'side'])
+  table(933, '처음'); commit('본 줄기 933', '2026-12-18T10:00:00+09:00')
+  table(935, '처음'); commit('본 줄기 935', '2026-12-19T10:00:00+09:00')
+  gitT(clone, ['checkout', '-q', 'side']); table(637, '옆 갈래 메모'); commit('옆 갈래 — 옛 상태표 637', '2026-12-21T22:00:00+09:00')
+  gitT(clone, ['checkout', '-q', 'auto/test']); gitT(clone, ['merge', '-q', '--no-commit', '--no-ff', '-s', 'ours', 'side'])
+  table(935, '옆 갈래 메모'); commit('옆 갈래 합치기', '2026-12-22T10:00:00+09:00') // 양쪽 부모와 모두 다른 내용 = 옆 갈래 커밋이 이력에 걸린다
+  const d = doneByDay(clone, NOW23, 7)
+  const { text, json } = rep23([quietProj(d.diff, { doneByDay: d })])
+  assert.match(text, /· Baroos: ⚠ 완료 없음\(3일째\) · 어제 done 0/); assert.doesNotMatch(text, /정상|-298|298/)
+  assert.deepEqual(['2026-12-19', '2026-12-20', '2026-12-21', '2026-12-22', '2026-12-23'].map((x) => d.diff[x]), [2, 0, 0, 0, 0])
+  assert.equal(json.projects[0].noCompletion.days, 3); assert.equal(json.conclusion.code, 'warn')
+})
+
+test('완료 수 = 그날 새로 done 이 된 스토리 키 수 — 되돌아간 스토리가 있어도 깎지 않는다', () => {
+  const clone = join(ROOT, 'reopen'); const art = join(clone, '_bmad-output', 'implementation-artifacts'); mkdirSync(art, { recursive: true })
+  gitT(clone, ['init', '-q', '-b', 'auto/test'])
+  const put = (states, at) => { writeFileSync(join(art, 'sprint-status.yaml'), ['development_status:', ...states.map((s, i) => `  1-${i + 1}-a: ${s}`), ''].join('\n')); gitT(clone, ['add', '-A']); gitT(clone, ['commit', '-q', '-m', 'x'], at) }
+  put(['done', 'done', 'backlog', 'backlog'], '2026-12-20T10:00:00+09:00')
+  put(['review', 'review', 'done', 'backlog'], '2026-12-21T10:00:00+09:00') // 둘이 되돌아가고 하나가 새로 끝남(총수로는 -1)
+  put(['done', 'review', 'done', 'backlog'], '2026-12-22T10:00:00+09:00')
+  const d = doneByDay(clone, NOW23, 7)
+  assert.deepEqual([d.diff['2026-12-21'], d.diff['2026-12-22'], d.diff['2026-12-23']], [1, 1, 0])
+  assert.ok(isUnknown(d.diff['2026-12-20']), '기준값이 없는 날은 모름'); assert.equal(d.avgFullDays, 1); assert.equal(d.daysKnown, 3)
+})
+
+test('완료 없음 판정 — 완료 1건이면 정상 · 남은 일 0·모름이면 경고 없음 · 어제 모름은 0 으로 세지 않음 · 모름에서 연속이 멈춤', () => {
+  const one = (diff, set) => { const r = rep23([quietProj(diff, set)]); return { ...r, nc: r.json.projects[0].noCompletion } }
+  const ok = one({ '2026-12-21': 0, '2026-12-22': 1 })
+  assert.equal(ok.nc, null); assert.match(ok.text, /· Baroos: 정상/); assert.equal(ok.json.conclusion.code, 'ok'); assert.deepEqual([ok.json.asks, ok.json.push], [[], null])
+  assert.equal(one(ZERO3, { stories: { done: 935, cancelled: 2 } }).nc, null, '남은 일 0'); assert.equal(one(ZERO3, { stories: U('못 읽음') }).nc, null)
+  const unk = one({ '2026-12-20': 0, '2026-12-21': 0, '2026-12-22': U('앞뒤 날 중 하나 모름') }); assert.equal(unk.nc, null); assert.match(unk.text, /어제 done 모름/); assert.deepEqual(unk.json.asks, [])
+  assert.equal(one({ '2026-12-20': 0, '2026-12-21': U('x'), '2026-12-22': 0 }).nc.days, 1)
+  assert.equal(one({ '2026-12-20': 0, '2026-12-21': 3, '2026-12-22': 0 }).nc.days, 1)
+  // 수집 창(7일) 전부 0 이면 「7일 이상」 — 그 앞은 안 봤다
+  const all = Object.fromEntries(Array.from({ length: 7 }, (_, i) => [addDays('2026-12-16', i), 0])); assert.match(one(all).text, /⚠ 완료 없음\(7일 이상\)/)
+  // 어제 안에 끝난 수집(어제가 아직 진행 중이던 결과)으로는 판정하지 않는다
+  const old = buildReport({ schema: 'orch-scan/1', now: '2026-12-22T14:55:00.000Z', projects: [quietProj(ZERO3)], alertPath: {} }, { nowMs: Date.parse('2026-12-22T15:05:00.000Z') })
+  assert.equal(old.json.day, '2026-12-23'); assert.equal(old.json.projects[0].noCompletion, null)
+  // 낡은 수집으로는 묻지도 알리지도 않는다
+  const stale = buildReport({ schema: 'orch-scan/1', now: iso(NOW23 - 40 * M), projects: [quietProj(ZERO3)], alertPath: {} }, { nowMs: NOW23 }); assert.deepEqual([stale.json.asks, stale.json.push], [[], null])
+})
+
+test('완료 없음 — 첫날은 푸시 없이 묻기만 · 2일째부터 맨 위 줄 + 👤 차례 + 푸시 · 정지·감시자 낱말은 그대로 두고 덧붙임', () => {
+  const d1 = rep23([quietProj({ '2026-12-21': 1, '2026-12-22': 0 })])
+  assert.match(d1.text.split('\n')[0], /결론: ⚠ 완료 없음 1곳\(Baroos 1일째\)/); assert.doesNotMatch(d1.text, /이상 없음/)
+  assert.equal(d1.json.push, null); assert.equal(d1.json.asks.length, 1); assert.deepEqual(d1.json.humanTurns.all, []); assert.match(d1.text.split('\n')[1], /^· Baroos: ⚠ 완료 없음\(1일째\)/)
+  const d2 = rep23([quietProj({ '2026-12-20': 1, '2026-12-21': 0, '2026-12-22': 0 }), quietProj({ '2026-12-22': 4 }, { id: 'b', name: 'B' })])
+  assert.equal(d2.text.split('\n')[1], '⚠ 이틀 이상 완료 없음: Baroos 2일째(남음 72)'); assert.deepEqual(d2.json.humanTurns.all.map((t) => t.kind), ['no-completion'])
+  assert.equal(d2.json.push, '[총괄] 완료 없음 — Baroos 2일째(남음 72). 총괄 보고를 확인해 주세요.')
+  const stop = rep23([quietProj(ZERO3, { needsHuman: { status: 'active', stale: false, writtenAt: iso(NOW23), items: [{ kind: 'runner-stopped', severity: 'high', since: iso(NOW23 - H), ask: POISON }] } })])
+  assert.match(stop.text, /· Baroos: ⛔ 정지 1건 · ⚠ 완료 없음\(3일째\)/); assert.match(stop.text.split('\n')[0], /⛔ 러너 정지 1건\(Baroos\).*⚠ 완료 없음 1곳/)
+  assert.deepEqual(stop.json.humanTurns.all.map((t) => t.kind), ['needs-human', 'no-completion'])
+  const wd = rep23([quietProj(ZERO3, { watchdog: { status: 'reporting', verdict: 'ok', verdictAt: stamp(NOW23 - 3 * H), task: 'Running' } })])
+  assert.match(wd.text, /⚠ 감시자 멈춤\(12-23 05:30 이후\) · ⚠ 완료 없음\(3일째\)/); assert.match(wd.text.split('\n')[0], /⚠ 이상 1곳\(Baroos\).*⚠ 완료 없음 1곳/)
+  // 15줄 상한에도 맨 위 줄은 남는다 · 문장에 상태 파일의 글이 섞이지 않는다
+  const many = rep23(Array.from({ length: 14 }, (_, i) => quietProj(ZERO3, { id: `p${i}`, name: `P${i}` }))); assert.equal(many.text.split('\n').length, MAX_LINES); assert.match(many.text.split('\n')[1], /^⚠ 이틀 이상 완료 없음: P0 3일째/)
+  for (const s of [stop.json.push, stop.json.asks[0].text]) for (const w of [...INJECT, 'evil', '```']) assert.equal(s.includes(w), false, w)
+  const evil = rep23([quietProj(ZERO3, { name: POISON, watchdog: { status: 'reporting', verdict: POISON, verdictAt: stamp(NOW23), stopNote: POISON }, stories: { done: 1, [POISON]: 3 }, runnerWindow: { cwd: 'C:/x', titleHas: [POISON] } })])
+  assert.match(evil.json.push, /^\[총괄\] 완료 없음 — baroos 3일째\(남음 3\)/); assert.match(evil.json.asks[0].text, /^\[총괄 확인 질문 · baroos\]/)
+  for (const w of [...INJECT, 'evil']) assert.equal(`${evil.json.push}${evil.json.asks[0].text}`.includes(w), false, w)
+})
+
+test('러너 창 질문 문장 — 첫 질문/재질문(앞서 물은 기록이 있을 때만) · 셋을 묻고 근거를 부탁 · 지시·승인 아님 · 같은 날 두 번 묻거나 알리지 않음', () => {
+  const m = (days) => ({ given: true, readable: true, firstDay: '2026-12-20', days: [], records: Object.entries(days).map(([day, completion]) => ({ day, userTurns: 0, realStopPushes: 0, testPushes: 0, decisionsWaiting: 0, completion })) })
+  const first = rep23([quietProj(ZERO3)]).json.asks[0]
+  assert.deepEqual([first.project, first.name, first.days, first.kind], ['baroos', 'Baroos', 3, 'first'])
+  for (const re of [/어제\(12-22\) 완료 0건\(3일째\)/, /남은 일 72건/, /왜 완료가 없었나/, /무엇을 했거나 할 것인가/, /언제 풀리나/, /일지 줄이나 커밋/, /답이 어려우면 모른다고 적어 달라/, /이 글은 묻는 것뿐이고 작업 지시나 승인이 아니다/]) assert.match(first.text, re)
+  assert.doesNotMatch(first.text, /앞서/, '물은 기록이 없으면 「어제 말한 조치」를 지어내지 않는다'); assert.equal(first.text.includes('\n'), false)
+  const again = rep23([quietProj(ZERO3)], { metrics: m({ '2026-12-22': { asked: ['baroos'] } }) }).json.asks[0]
+  assert.equal(again.kind, 'repeat'); assert.match(again.text, /앞서\(12-22\) 물었을 때 말한 조치가 실제로 들어갔는가/)
+  // 연속이 끊긴 뒤의 0건은 새 질문(앞 연속 때의 질문은 재질문 근거가 아니다)
+  assert.equal(rep23([quietProj({ '2026-12-20': 0, '2026-12-21': 1, '2026-12-22': 0 })], { metrics: m({ '2026-12-21': { asked: ['baroos'] } }) }).json.asks[0].kind, 'first')
+  // 오늘 이미 묻고 알렸으면 다시 내지 않는다(판정은 그대로)
+  const done = rep23([quietProj(ZERO3)], { metrics: m({ '2026-12-23': { asked: ['baroos'], pushed: true } }) })
+  assert.deepEqual([done.json.asks, done.json.push, done.json.projects[0].noCompletion.days], [[], null, 3])
+})
+
+test('완료 없음 — 사람 몫만 남음(human-wait)이면 그 사실을 붙이고 러너 창에는 묻지 않는다', () => {
+  const days = ['2026-12-21', '2026-12-22', '2026-12-23'].map((d) => dayObs(d, 0, { 3: 2 })); days[2].at = iso(NOW23 - H)
+  const { text, json } = rep23([quietProj(ZERO3, { planner: { status: 'ok', damaged: OK_DMG, last: { ...days[2], stale24h: false }, recent: days.slice(-2), lastByDay: days } })])
+  assert.equal(json.projects[0].stage.stage, 'human-wait'); assert.match(text, /⚠ 완료 없음\(3일째 · 사람 몫만 남음\)/); assert.deepEqual(json.asks, [])
+  assert.match(json.push, /Baroos 3일째\(남음 72 · 사람 몫만 남음\)/); assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['human-wait']); assert.match(json.humanTurns.all[0].text, /완료 없음 3일째/)
+})
+
+test('러너 창 찾기 — 규칙(작업 폴더·있어야 할 낱말·있으면 안 되는 낱말)에 맞는 창이 정확히 1개일 때만 · 실제 projects.json 과 지금 창 제목', () => {
+  const rules = Object.fromEntries(JSON.parse(readFileSync(join(HERE, '..', 'projects.json'), 'utf8')).projects.map((p) => [p.id, p.runnerWindow]))
+  const S1 = [
+    ['s1', '러너창 이어받기 (12-20 16시)', 'C:\\Projects\\jng-os'], ['s2', '기능개선 직원요청 이어받기', 'C:\\Projects\\jng-os'], ['s3', '깃러너스킬작동', 'C:\\Projects\\jng-os'],
+    ['s4', 'BarosOne 러너 틈 대행 (12-23 교체 · opus 5.6)', 'C:\\Projects\\baros'], ['s5', 'BarosOne 러너일감 지휘 이어받기', 'C:\\Projects\\baros'],
+    ['s6', 'BarosBid 러너 지휘 이어받기 (12-21 요약 2회 교체)', 'C:\\Projects\\BarosBid'], ['s7', 'BarosBid 러너일감 지휘 이어받기', 'C:\\Projects\\BarosBid'],
+    ['s8', '총괄 매일 보고 — 러너 확인', 'C:\\Projects\\jng-os'], ['s9', '깃러너스킬작동', 'C:\\Projects\\baros'], ['s10', '러너 일감 정리', 'C:\\Projects\\BarosBid'],
+  ].map(([id, title, cwd]) => ({ id, title, cwd }))
+  assert.deepEqual(['baroos', 'barosone', 'barosbid'].map((k) => findRunnerWindow(S1, rules[k])), [{ id: 's1', count: 1 }, { id: 's4', count: 1 }, { id: 's6', count: 1 }])
+  assert.deepEqual(findRunnerWindow(S1.filter((s) => s.id !== 's1'), rules.baroos), { id: null, count: 0 })
+  assert.deepEqual(findRunnerWindow([...S1, { id: 's11', title: '러너창 이어받기 (12-23)', cwd: 'c:/projects/JNG-OS/' }], rules.baroos), { id: null, count: 2 })
+  assert.deepEqual(findRunnerWindow([...S1, { id: 's11', title: '러너창 이어받기 (옛)', cwd: 'C:/Projects/jng-os', archived: true }], rules.baroos), { id: 's1', count: 1 }, '보관된 창은 안 센다')
+  for (const rule of [undefined, null, {}, { cwd: 'C:/Projects/jng-os' }, { cwd: '', titleHas: ['러너'], titleNot: [] }, { cwd: 'C:/Projects/jng-os', titleHas: [], titleNot: [] }]) assert.deepEqual(findRunnerWindow(S1, rule), { id: null, count: 0 }, '규칙이 없거나 비면 아무 창도 고르지 않는다')
+  assert.deepEqual(findRunnerWindow('x', rules.baroos), { id: null, count: 0 }); assert.deepEqual(findRunnerWindow([null, 3, { title: '러너', cwd: 'C:/Projects/jng-os' }], rules.baroos), { id: null, count: 1 })
+  // 명령줄: --sessions 를 주면 asks 마다 window 가 붙는다
+  const f = join(ROOT, 'nc-scan.json'); const sf = join(ROOT, 'nc-sessions.json')
+  writeFileSync(f, JSON.stringify({ schema: 'orch-scan/1', now: iso(NOW23), projects: [quietProj(ZERO3, { runnerWindow: rules.baroos })], alertPath: {} })); writeFileSync(sf, JSON.stringify(S1))
+  const run = (...x) => JSON.parse(spawnSync(process.execPath, [REPORT, '--scan', f, '--now', iso(NOW23), '--json', ...x], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul' } }).stdout).asks[0].window
+  assert.deepEqual([run('--sessions', sf), run(), run('--sessions', join(ROOT, 'none.json'))], [{ id: 's1', count: 1 }, null, null])
 })
 
 // ── O5 2차: 실제 정지 푸시의 출처 = 경보 기록(수집기가 날짜별로 다시 센 값) ─────────────────────────────────

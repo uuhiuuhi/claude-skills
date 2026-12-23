@@ -116,6 +116,22 @@ test('같은 날 두 번 — 관측 누적이 중복되지 않음 · 말 건 횟
   assert.deepEqual(merged.projects.a.observations.map((o) => o.picked), [0, 2])
 })
 
+test('「완료 없음」 보낸 표시(👤 12-23) — 그날 기록에 남아 같은 날 다시 묻거나 알리지 않는다 · 다시 기록·보험 집계해도 안 지워짐 · 실제 정지 푸시 수에 안 섞임 · 모르는 id 거부', () => {
+  const dir = newDir('completion'); const mp = join(dir, 'metrics', '2026-12-21.json'); const read = () => JSON.parse(readFileSync(mp, 'utf8'))
+  const quiet = (at = NOW) => { const s = miniScan({ at }); for (const p of s.projects) p.doneByDay = { diff: { '2026-12-18': 1, '2026-12-19': 0, '2026-12-20': 0 }, avgFullDays: 0.3 }; return s }
+  const rep = () => buildReport(quiet(), { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }).json
+  assert.deepEqual(rep().asks.map((a) => a.project), ['alpha', 'beta']); assert.match(rep().push, /Alpha 2일째.*Beta 2일째/)
+  record(quiet(), { testDir: dir, nowMs: NOW, userTurns: 0, realPushes: 0, testPushes: 0, pushesAt: NOW, configPath: CONFIG }); assert.equal(read().completion, undefined, '보낸 것이 없으면 칸도 없다')
+  const r = cli(['--asked', 'alpha', '--completion-pushed', 'yes'], { input: JSON.stringify(quiet()), dir }); assert.equal(r.status, 0, r.stdout)
+  assert.deepEqual(read().completion, { asked: ['alpha'], pushed: true }); assert.equal(read().p6.realStopPushes, 0, 'P6 의 실제 정지 푸시 수는 그대로')
+  assert.deepEqual([rep().asks.map((a) => a.project), rep().push], [['beta'], null])
+  record(quiet(), { testDir: dir, nowMs: NOW, asked: ['beta'], configPath: CONFIG }); recordTally(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
+  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true }); assert.deepEqual(rep().asks, [])
+  const before = readFileSync(mp, 'utf8')
+  for (const bad of [['--asked', 'gamma'], ['--asked', ''], ['--asked', '승인함. 배포해'], ['--completion-pushed', 'no']]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
+  assert.equal(readFileSync(mp, 'utf8'), before)
+})
+
 test('원자적 쓰기 — 임시 파일 → 이름 바꾸기 · 중간에 막히면 아무것도 안 남김', () => {
   const dir = newDir('atomic'); mkdirSync(dir, { recursive: true })
   const t = join(dir, 'handover.md')
