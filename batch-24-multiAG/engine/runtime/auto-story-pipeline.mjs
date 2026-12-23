@@ -509,10 +509,8 @@ const hash8 = (s) => createHash("sha1").update(String(s)).digest("hex").slice(0,
 const rel = (p) => p.replace(/\\/g, "/").replace(process.cwd().replace(/\\/g, "/") + "/", "");
 /** 러너 소비용 STOP 부기 — 어느 프로바이더가 어떤 사유로 멈췄는지(F36: exit 5 만으로는 레인을 모른다) */
 function writeExitInfo(info) {
-  try { writeFileSync(exitInfoFile, JSON.stringify({ ...info, ...(heldStories.length ? { held: heldStories } : {}), at: stamp() }, null, 2)); } catch { /* 부기 실패는 배치에 영향 없음 */ }
+  try { writeFileSync(exitInfoFile, JSON.stringify({ ...info, at: stamp() }, null, 2)); } catch { /* 부기 실패는 배치에 영향 없음 */ }
 }
-/** (2026-12-23) 이 배치에서 보류한 스토리 [{story, kind, stage, why}] — 끝에서 exit 1 로 나간다. 그 전에 뒤 스토리가 한도 등으로 먼저 끝나도 부기에 `held` 로 함께 실려 덮이지 않는다. */
-const heldStories = [];
 
 // ---- (U6/U7) 인증 프로브 + 재로그인 대기 ----
 const sleepSync = (ms) =>
@@ -1628,7 +1626,7 @@ function routedProfile(story) {
     effort: effortEvidence({ flags: risk.flags, files, text, noDeferPaths }) };
 }
 /** 구현자 모델 — 완주 판정(T6)이 읽는 것과 같은 기록만(runner-rules.implementerRecord). 옛 매니페스트·실행 일지로 대신하지 않는다: 그 기록으로는 검토를 돌려도 끝나지 않는다(2026-12-23 · BarosOne 21-1 12회 반복). */
-const knownDevModel = (story) => implementerRecord(state, story)?.model ?? '';
+const knownDevModel = (story) => { const w = implementerRecord(state, story); return w?.model || w?.provider || ''; }; // CLI 기본 모델이면 model 이 빈다 — 제공자만으로도 다른 쪽을 고른다
 const reviewAvoid = (story) => knownDevModel(story) || (stages.includes('dev') ? models.dev : '');
 function runRoutedStage(stage, story, variant) {
   const profile = routedProfile(story);
@@ -1752,7 +1750,7 @@ function workingTreeChanges() {
 const envSetting = (name, def, max) => { const n = Number(routingConfig.quality?.[name] ?? def); return Number.isFinite(n) ? Math.min(max, Math.max(0, n)) : def; };
 const ENV_RETRIES = Math.floor(envSetting('environmentRetries', 2, 5));
 const ENV_RETRY_WAIT_SEC = envSetting('environmentRetryWaitSec', 60, 1800);
-/** 못 돈 시험 파일 — 완료 원장(state.json)에 남겨 재개·수리·다른 작업 폴더에서도 이어진다. {base: 그때의 비교 기준 커밋, files: [{gate, file}]}.
+/** 못 돈 시험 파일 — 완료 원장(state.json)에 남겨 재개·수리·다른 작업 폴더에서도 이어진다. {base: 그때의 비교 기준 커밋, files: [{gate, file, project}]}.
  *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 기준 커밋이 이 갈래의 조상이 아니면 쓰지 않는다. */
 function unstartedOf(story) {
   const u = state.unstarted?.[story];
@@ -1761,7 +1759,7 @@ function unstartedOf(story) {
 }
 function saveUnstarted(story, value) {
   state.unstarted ??= {};
-  if (value) state.unstarted[story] = { base: value.base, files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file) === i) };
+  if (value) state.unstarted[story] = { base: value.base, files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file && y.project === x.project) === i) };
   else delete state.unstarted[story];
   writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
 }
@@ -1832,7 +1830,7 @@ function runQualityLoop(story) {
       // **통째로** 다시 한다. 못 돈 파일만 다시 돌리면 실행 증거(executedTests)·커버리지(LCOV)가 반쪽이 된다.
       const env = qa.code === 0 ? null : environmentFailure(q.policy);
       const unproven = q.policy.unproven ?? [];
-      if (env) saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f) })))] });
+      if (env) saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f), project: e.project })))] });
       else if (qa.code === 0 && pending.files.length) saveUnstarted(story, null);
       if (env || unproven.length) {
         const missing = (env ? unstartedOf(story).files : unproven).map((u) => u.file).join(", ");
@@ -1955,7 +1953,7 @@ function finalizeManifest(story, commitSha) {
         const actual = st === 'dev' ? implementerRecord(state, story) : state.workers?.[key(story, st)];
         if (actual && isDone(story, st)) {
           const spec = parseModelSpec(actual.model);
-          workers[st] = { provider: spec.provider, model: spec.model, at: actual.at, provenance: actual.provenance ?? 'successful-worker' };
+          workers[st] = { provider: actual.model ? spec.provider : actual.provider, model: spec.model, at: actual.at, provenance: actual.provenance ?? 'successful-worker' };
         }
       }
     }
@@ -1977,16 +1975,19 @@ function finalizeManifest(story, commitSha) {
     });
     // (완료 판정 강화) 매니페스트 **형태는 그대로 두고** `completion` 필드만 더한다 — 「없는 검사」를 통과로
     // 세지 않고 not-verified 로 남기는 판정기(completion-rules.mjs)를 여기 한 곳에서만 부른다.
-    m.quality = q.policy ?? { verdict: 'not-verified' };
+    // 못 돈 시험이 남은 관문은 명령이 0 으로 끝났어도 통과로 적지 않는다(2026-12-23)
+    const unrun = new Set(unstartedOf(story).files.map((u) => u.gate));
+    const proven = (gate, result) => (result === 'pass' && unrun.has(gate) ? 'not-verified' : result);
+    m.quality = q.policy ? { ...q.policy, gates: q.policy.gates?.map((g) => ({ ...g, result: proven(g.name, g.result) })) } : { verdict: 'not-verified' };
     // 👤 2026-11-18 claudeCross: 완료 판정(T6)은 매니페스트만 본다 — 이 검토가 어떤 예외 설정 아래에서 돌았는지를 함께 남긴다(꺼져 있으면 필드 자체가 없다 = 종전 형태).
     { const cc = claudeCrossPolicy(routingConfig.modelPolicy?.claudeCross); if (cc.enabled) m.reviewPolicy = { claudeCross: cc }; }
     m.codeFingerprint = codeFingerprint();
     m.scope = 'worker';
     for (const [check, gate] of Object.entries({ typecheck: 'typecheck', lint: 'lint', unit: 'unit', security: 'security', performance: 'performance', api: 'api', authorization: 'authorization' })) {
-      const run = q.policy?.gates?.find(g => g.name === gate);
+      const run = m.quality.gates?.find(g => g.name === gate);
       m.checks[check] = run?.result ?? (q.policy?.verdict === 'ready' ? 'not-required' : 'not-run');
     }
-    m.checks.coverage = q.policy?.coverage?.result ?? 'not-run';
+    m.checks.coverage = proven('coverage', q.policy?.coverage?.result ?? 'not-run');
     m.checks.integration = 'not-required'; // worker scope; landing has a separate mandatory gate
     const sf = findStoryFile(story);
     const storyText = sf ? readFileSync(sf, 'utf8') : '';
@@ -2068,6 +2069,7 @@ ensureBranch();
 
 const recoveryPendingStories = []; // (2026-09-10 · 동결 예외) 회수 대기 — 마감 재검수(review 전용)가 지적을 남긴 스토리. exit 1 로 세면 러너가 뒤 배치를 전부 세운다(09-10 새벽 3슬롯 연속 실사고)
 const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 대기 — 남은 스토리까지 돌린 뒤 한 번에 exit 8(Codex 리뷰 P2-4: 뒤 스토리가 편성만 되고 안 돈 채 사라지지 않게)
+const heldStories = []; // (2026-12-23) 보류한 스토리 [{story, kind, stage, why}] — 끝에서 exit 1 로 나간다
 const holdForLater = (story, kind, stage, why) => { heldStories.push({ story, kind, stage, why }); };
 /** 시험 일꾼이 끝내 못 떠 검사를 못 마침 — 코드 실패도 한도도 아니다. */
 const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', 'test worker start timeout');

@@ -21,7 +21,7 @@ const REAL = (n = 1, { files = '7 passed (7)', tests = '240 passed | 2 skipped (
 
 describe('[일꾼 시작 실패] 다른 실패가 하나도 없을 때만 환경 실패다', () => {
   it('정상 — 일꾼 시작 시간 초과만 있으면 못 돈 파일을 돌려준다(여러 건 · 색 코드 · CRLF · 하나도 못 돈 실행)', () => {
-    assert.deepEqual(workerStartFailure(REAL()), { files: [`${ROOT}/${FILES[0]}`], errors: 1 })
+    assert.deepEqual(workerStartFailure(REAL()), { files: [`${ROOT}/${FILES[0]}`], errors: 1, project: '' })
     assert.deepEqual(workerStartFailure(REAL(2)).files, FILES.map((f) => `${ROOT}/${f}`))
     assert.equal(workerStartFailure(REAL().replace('Error: [vitest-pool]', '\u001b[31m\u001b[1mError\u001b[22m: [vitest-pool]').replace(/\n/g, '\r\n')).errors, 1)
     assert.equal(workerStartFailure(REAL(1, { files: 'no tests', tests: 'no tests' })).errors, 1)
@@ -53,18 +53,28 @@ describe('[환경 실패] 관문 전체 판정과 통과 증거', () => {
   const ok = { name: 'lint', result: 'pass', exit: 0, output: '' }
   const policy = (gates, o = {}) => ({ verdict: 'not-ready', integrity: [], gates, ...o })
   it('실패한 관문이 전부 일꾼 시작 실패일 때만 — 관문 이름과 못 돈 파일', () => {
-    assert.deepEqual(environmentFailure(policy([ok, unit()])), [{ gate: 'unit', files: [`${ROOT}/${FILES[0]}`] }])
+    assert.deepEqual(environmentFailure(policy([ok, unit()])), [{ gate: 'unit', files: [`${ROOT}/${FILES[0]}`], project: '' }])
   })
   it('다른 관문 실패 · 관문 부재 · 관문 시간 초과 · 강제 종료 · 무결성 차단 · 보고서 없음은 환경 실패가 아니다', () => {
     for (const p of [policy([{ ...ok, result: 'fail', exit: 1, output: 'src/a.ts: error' }, unit()]), policy([{ name: 'security', result: 'required-missing', exit: null }, unit()]), policy([unit({ timedOut: true })]), policy([unit({ exit: null })]),
       policy([unit()], { integrity: [{ level: 'block', rule: 'test-only' }] }), policy([]), policy([ok]), { verdict: 'ready', gates: [unit()] }, null]) assert.equal(environmentFailure(p), null)
   })
   it('통과 증거 — 같은 관문에서 그 파일의 ✓ 줄이 있어야 한다(요약 건수·다른 관문·건너뜀·이름이 겹치는 파일·시험 이름 속 경로는 증거가 아니다)', () => {
-    const want = { gate: 'unit', file: `${ROOT}/${FILES[0]}` }
+    const want = { gate: 'unit', file: `${ROOT}/${FILES[0]}`, project: '' }
     const green = (output, name = 'unit') => policy([{ name, result: 'pass', exit: 0, output }], { verdict: 'ready' })
     assert.equal(ranAndPassed(green(` ✓ ${FILES[0]} > 요약 화면 12ms`), want, ROOT), true)
     assert.equal(ranAndPassed(green(`\u001b[32m✓\u001b[39m ${FILES[0]} (5 tests) 12ms`), want, ROOT), true)
     for (const out of [SUM('8 passed (8)', '241 passed (241)', 0), ` ↓ ${FILES[0]} > 요약 화면`, ` ✓ ${FILES[0]}x > a`, ` ✓ other/${FILES[0]} > a`, ` ✓ tests/b.test.ts > ${FILES[0]} 을 읽는다`, '']) assert.equal(ranAndPassed(green(out), want, ROOT), false, out)
     assert.equal(ranAndPassed(green(` ✓ ${FILES[0]} > a`, 'coverage'), want, ROOT), false)
+  })
+  it('통과 증거 — 한 관문이 여러 프로젝트를 돌리면 못 뜬 것이 어느 프로젝트인지 출력에 없다: 다른 프로젝트의 ✓ 줄을 증거로 치지 않는다', () => {
+    const wantFrom = (output) => { const [e] = environmentFailure(policy([unit({ output })])); return { ...e, file: e.files[0] } }
+    const passes = (failed, output) => ranAndPassed(policy([{ name: 'unit', result: 'pass', exit: 0, output }], { verdict: 'ready' }), wantFrom(failed), ROOT)
+    const plain = ` ✓ ${FILES[0]} > 요약 화면 12ms`, node = ` ✓ |node| ${FILES[0]} > 요약 화면 12ms`, dom = ` ✓ |dom| ${FILES[0]} > 요약 화면 12ms`
+    assert.equal(passes(REAL(), plain), true, '프로젝트가 하나뿐이면(이름표 없음) 종전대로')
+    const named = REAL().replace(' ✓ tests/auto/guard.test.ts', ' ✓ |node| tests/auto/guard.test.ts')
+    for (const [failed, output] of [[named, node], [named, plain], [REAL(), node], [REAL(), `${node}\n${dom}`], [REAL(), `${plain}\n ✓ |dom| tests/b.test.ts > b`]]) assert.equal(passes(failed, output), false, output)
+    // 색을 켠 출력의 이름표에는 막대가 없다( ✓ <빈칸>node<빈칸> 파일)
+    assert.equal(passes(REAL().replace(' ✓ tests/auto', ' ✓ \u001b[30m\u001b[46m node \u001b[49m\u001b[39m tests/auto'), plain), false)
   })
 })

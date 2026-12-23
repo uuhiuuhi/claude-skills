@@ -141,9 +141,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     return !(Number.isFinite(reviewAt) && reviewAt >= devAt)
   }
   // (2026-12-23 BarosOne 21-1) 구현자 기록이 없는 스토리를 검토만으로 편성하면 엔진이 매번 멈춘다(12회 반복) — 엔진과 같은 판정(implementerRecord)으로 미리 본다.
-  // 원장 파일 자체가 없으면(엔진을 한 번도 안 돌린 저장소) 판단하지 않고 엔진에 맡긴다.
-  const hasLedger = existsSync(join(ART, 'auto-pipeline-logs', 'state.json'))
-  const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && !RULES.implementerRecord(engineLedger, key)
+  // 원장 파일 자체가 없어도 같다(엔진도 그 스토리를 멈춘다).
+  const noImplementer = (key) => cfg.modelPolicy?.enabled === true && !RULES.implementerRecord(engineLedger, key)
   const sprintText = readIf(join(ART, 'sprint-status.yaml'))
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''
   const inboxText = readIf(join(ART, 'DECISIONS-INBOX.md')) ?? ''

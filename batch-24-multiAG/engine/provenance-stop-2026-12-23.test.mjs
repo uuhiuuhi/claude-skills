@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { plan } from './plan-queue.mjs'
-import { BREAKER_ENV_TOTAL, ENV_STOP, implementerRecord, limitNoWorkKeys, mergeStateJson, notStartedStories, provenanceStopFromSlots, recordRound, shouldArchiveEvidence, stopBlocked, stopRecord, stopWindowId, unmaskHeldStop } from './runner-rules.mjs'
+import { BREAKER_ENV_TOTAL, ENV_STOP, envOnlyStop, implementerRecord, limitNoWorkKeys, mergeStateJson, provenanceStopFromSlots, recordRound, shouldArchiveEvidence, stopBlocked, stopRecord, stopWindowId } from './runner-rules.mjs'
 
 const temps = []
 after(() => { for (const d of temps) rmSync(d, { recursive: true, force: true }) })
@@ -41,9 +41,10 @@ describe('[구현자 기록] 구현이 성공한 직후 엔진이 직접 적은 
   it('정상 — 엔진 기록 · 사람이 확인해 적은 복원(conductor-restore)', () => {
     assert.equal(implementerRecord(ledgerOf(K), K).model, 'opus')
     assert.equal(implementerRecord(withDev({ provenance: 'conductor-restore' }), K).model, 'opus')
+    assert.equal(implementerRecord(withDev({ model: '' }), K)?.provider, 'claude', 'CLI 기본 모델로 구현하면 model 칸이 빈다')
   })
-  it('실패·경계 — 감시자가 채운 기록 · 일지에서 되살린 기록 · done 이나 모델이 빈 기록 · 다른 스토리 · 빈 원장은 증거가 아니다', () => {
-    for (const s of [withDev({ provenance: 'watchdog-restore' }), withDev({ provenance: 'run-log' }), withDev({ model: '' }), { workers: ledgerOf(K).workers }, ledgerOf('21-10-x'), {}, null]) assert.equal(implementerRecord(s, K), null, JSON.stringify(s))
+  it('실패·경계 — 감시자가 채운 기록(모델이 비어도) · 일지에서 되살린 기록 · done 이 없거나 모델·제공자가 모두 빈 기록 · 다른 스토리 · 빈 원장은 증거가 아니다', () => {
+    for (const s of [withDev({ provenance: 'watchdog-restore' }), withDev({ provenance: 'watchdog-restore', model: '' }), withDev({ provenance: 'run-log' }), withDev({ model: '', provider: '' }), { workers: ledgerOf(K).workers }, ledgerOf('21-10-x'), {}, null]) assert.equal(implementerRecord(s, K), null, JSON.stringify(s))
   })
 })
 
@@ -64,6 +65,10 @@ describe('[구현자 기록] 같은 스토리만 보류 · 반복을 센다 · �
     assert.match(r.ex(K).why, /구현자 기록 없음/)
     assert.deepEqual(r.batch('20-8-site').stages, ['review'])
   })
+  it('원장(state.json)이 없는 저장소도 똑같이 — 검토만으로 두 번 돌다 창이 잠기지 않게 full 은 다시 구현, guarded 는 보류', () => {
+    assert.deepEqual(planWith({ ...base, engineState: null }).batch(K).stages, ['replan', 'dev', 'review'])
+    assert.match(planWith({ ...base, engineState: null, config: GUARDED }).ex(K).why, /구현자 기록 없음/)
+  })
   it('감시자가 채운 기록 · 실행 일지 · 옛 매니페스트만 있으면 기록이 없는 것과 같다 — 검토만으로 편성하지 않는다', () => {
     const logs = { 'run-summary.log': `[2026-12-16T22:41:29.600Z] [${K}][CLAUDE][DEV] start model=opus cwd=C:\\x\n[2026-12-16T23:42:39.183Z]    exit=0 log=C:\\x\\${K}-dev.log\n`, [`${K}-verification.json`]: JSON.stringify({ workers: { dev: { provider: 'claude', model: 'opus' } } }) }
     for (const o of [{ logs }, { engineState: withDev({ provenance: 'watchdog-restore' }) }]) assert.deepEqual(planWith({ ...base, ...o }).batch(K).stages, ['replan', 'dev', 'review'])
@@ -71,7 +76,6 @@ describe('[구현자 기록] 같은 스토리만 보류 · 반복을 센다 · �
   it('기록이 있거나 라우팅을 안 쓰면 종전 편성 그대로', () => {
     assert.deepEqual(planWith({ ...base, engineState: ledgerOf(K, '20-8-site') }).batch(K).stages, ['review'])
     assert.deepEqual(planWith({ ...base, config: { ...FULL, modelPolicy: undefined } }).batch(K).stages, ['review'])
-    assert.deepEqual(planWith({ ...base, engineState: null }).batch(K).stages, ['review'], '엔진을 한 번도 안 돌린 저장소는 판단하지 않는다')
   })
   it('차단기 — 기록 누락(exit 1)은 반복을 세고, 한도(exit 5)는 종전대로 세지 않는다 · 한도 환불·증거 규칙 불변', () => {
     const twice = (code) => stopRecord(stopRecord(null, code, '마감 재검수 21-1'), code, '마감 재검수 21-1')
@@ -89,7 +93,6 @@ describe('[구현자 기록] 같은 스토리만 보류 · 반복을 센다 · �
     assert.equal(provenanceStopFromSlots([...slot, '- **중단(exit 6)**: 마감 재검수']), null)
     const wd = readFileSync(new URL('./watchdog.mjs', import.meta.url), 'utf8')
     assert.doesNotMatch(wd, /workers\[[^\]]*\] = |implementerFrom|restoreDevProvenance/)
-    assert.match(wd, /unmaskHeldStop\(readJson\(join\(LOGS, 'exit-info\.json'\)\)\)/)
   })
   it('감시자 — 기록 누락이 되풀이돼도 「고침」으로 적지 않고 차단기를 풀지도 러너를 다시 띄우지도 않는다', { skip: process.platform !== 'win32' && '감시자는 Windows 예약작업 전용' }, () => {
     const root = mkdtempSync(join(tmpdir(), 'wd-provenance-')); temps.push(root)
@@ -115,16 +118,13 @@ describe('[구현자 기록] 같은 스토리만 보류 · 반복을 센다 · �
   })
 })
 
-describe('[차단기·환불] 섞인 정지를 모두 세고, 시작도 못 한 스토리는 횟수를 쓰지 않는다', () => {
-  const held = [{ story: K, kind: 'provenance-missing', stage: 'review', why: 'missing implementation provenance' }]
-  const env = { code: 1, kind: ENV_STOP, held: [{ story: K, kind: ENV_STOP }], label: 'A', stories: [K], batchBase: null }
-  it('뒤 스토리의 한도가 앞 스토리의 멈춤을 덮지 않는다 — 차단기는 앞의 정지를 세고, 그 스토리는 환불하지 않으며, 감시자도 앞의 원인을 본다', () => {
-    const r = { code: 5, kind: 'limit', held, label: '재검수', stories: [K, '20-8-site'], batchBase: null }
-    assert.equal(stopBlocked(recordRound(recordRound(null, [r]), [r])), true)
-    assert.equal(stopBlocked(recordRound(recordRound(null, [{ ...r, held: [] }]), [{ ...r, held: [] }])), false)
-    assert.deepEqual(limitNoWorkKeys([r], () => []), ['20-8-site'])
-    assert.deepEqual(unmaskHeldStop({ code: 5, kind: 'limit', story: '20-8-site', at: 't', held }), { code: 1, ...held[0], at: 't' })
-    for (const info of [null, { code: 5, kind: 'limit' }, { code: 1, kind: 'qa', held }]) assert.equal(unmaskHeldStop(info), info)
+describe('[차단기·환불] 전부 환경 정지인 배치만 따로 세고 환불한다 — 하나라도 섞이면 종전 계산 그대로', () => {
+  const env = { code: 1, env: true, label: 'A', stories: [K], batchBase: null }
+  it('배치 판정(순차·병렬 공용) — 한도 5 · 코드 실패 · 통합 검사 실패 · 구현자 누락 · 부기 없는 실패가 하나라도 있으면 거짓 · 완주(0)와 리뷰 대기(8)는 섞임이 아니다', () => {
+    const e = { code: 1, kind: ENV_STOP }
+    for (const s of [[e], [e, e], [e, { code: 0 }], [e, { code: 8 }]]) assert.equal(envOnlyStop(s), true, JSON.stringify(s))
+    for (const x of [{ code: 5, kind: 'limit' }, { code: 1, kind: 'qa' }, { code: 1 }, { code: 7 }, { code: 1, kind: 'provenance-missing' }, { code: 5, kind: ENV_STOP }]) assert.equal(envOnlyStop([e, x]), false, JSON.stringify(x))
+    for (const s of [[], [{ code: 0 }], [{ code: 8 }]]) assert.equal(envOnlyStop(s), false)
   })
   it('환경 정지 — 코드 실패 횟수를 쓰지 않는다 · 상한에 닿으면 그 창을 쉰다 · 무진전으로 쌓지 않는다', () => {
     let w = null
@@ -134,23 +134,12 @@ describe('[차단기·환불] 섞인 정지를 모두 세고, 시작도 못 한 
     assert.deepEqual(recordRound(w, [{ code: 0, label: 'A' }]).sigs, {})
     assert.deepEqual(limitNoWorkKeys([env], () => []), [K])
   })
-  it('한 라운드·한 배치에 환경 정지와 다른 정지가 섞이면 둘 다 센다 · 환경으로 멈춘 스토리만 환불', () => {
-    const both = { '1|C': 1, [ENV_STOP]: 1 }
-    assert.deepEqual(recordRound(null, [env, { code: 1, kind: 'qa', label: 'C' }]).sigs, both)
-    for (const kind of [null, 'provenance-missing', 'qa']) { // 병렬(kind 없음)·순차 배치 하나 안에서 섞임
-      const mixed = { code: 1, kind, held: [{ story: 'x', kind: ENV_STOP }, ...held], label: 'C', stories: ['x', K], batchBase: null }
-      const w = recordRound(null, [mixed])
-      assert.deepEqual([w.total, w.sigs], [1, both], String(kind))
-      assert.deepEqual(limitNoWorkKeys([mixed], () => []), ['x'])
-    }
-    assert.deepEqual(recordRound(null, [{ code: 5, held: [{ story: 'x', kind: ENV_STOP }], label: 'C' }]).sigs, { [ENV_STOP]: 1 }, '한도는 세지 않는다')
-  })
-  it('순차 배치가 앞 스토리에서 끊기면 시작도 못 한 뒤 스토리는 환불한다 — 이번 배치의 시작 줄로 가른다', () => {
-    const at = (m) => `2026-12-23T01:${m}:00.000Z`, log = `[${at('00')}] ──────── STORY b ────────\n[${at('10')}] ──────── STORY a ────────\n[${at('11')}] ✖ STOP — [a] 본문에 STORY b 라고 적힘\n`
-    assert.deepEqual(notStartedStories(log, ['a', 'b', 'c'], at('05')), ['b', 'c'])
-    assert.deepEqual(notStartedStories(log, ['a', 'b'], at('00')), [])
-    assert.deepEqual(notStartedStories(log, ['a', 'b'], at('30')), [], '하나도 시작 못 한 것은 종전대로 센다')
-    for (const code of [1, 4]) assert.deepEqual(limitNoWorkKeys([{ code, kind: 'qa', stories: ['a', 'b'], notStarted: ['b'], batchBase: null }], () => []), ['b'])
+  it('환경 정지뿐인 배치가 같은 라운드의 다른 배치 고장을 가리지 않는다 · 나머지 배치는 종전 계산(라운드당 첫 고장 1건 · 한도는 안 셈 · 완주면 스트릭 소거)', () => {
+    assert.deepEqual(recordRound(null, [env, { code: 1, label: 'C' }]).sigs, { '1|C': 1, [ENV_STOP]: 1 })
+    assert.deepEqual(recordRound(null, [env, { code: 5, label: 'C' }]).sigs, { [ENV_STOP]: 1 })
+    const prev = { sigs: { '1|C': 1 }, total: 1, stops: 1 }
+    for (const [results, code, label] of [[[{ code: 5, label: 'B' }], 5, 'B'], [[{ code: 8, label: 'B' }, { code: 1, label: 'C' }], 1, 'C'], [[{ code: 8, label: 'B' }], 8, 'B'], [[{ code: 0, label: 'B' }], null, 'B'], [[], null]]) assert.deepEqual(recordRound(prev, results), stopRecord(prev, code, label))
+    assert.deepEqual(limitNoWorkKeys([env, { code: 1, stories: ['x'], batchBase: null }], () => []), [K])
   })
 })
 

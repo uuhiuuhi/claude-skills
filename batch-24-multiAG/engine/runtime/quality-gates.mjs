@@ -4,7 +4,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { resolve, relative, dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, workerStartFailure } from './quality-rules.mjs';
+import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, workerStartFailure, PROJECT_LABEL } from './quality-rules.mjs';
 import { newTestsFromDiff, testKindsVerdict } from './completion-rules.mjs';
 import { integrationGateInvocation } from '../runner-rules.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -226,7 +226,7 @@ function tryFingerprint(fingerprintCode, root) {
   return { error: String(error?.message ?? error) };
 }
 
-// `unstarted` ([{gate, file}] · repo-relative) = test files whose Vitest worker could not start in an earlier run of this story. A result is `ready`
+// `unstarted` ([{gate, file, project}] · repo-relative) = test files whose Vitest worker could not start in an earlier run of this story. A result is `ready`
 // (and cacheable, and usable from cache) only when each of them has a passing line in this output — otherwise a green rerun that silently skipped the
 // file was cached as ready and a resumed story passed without ever running it (2026-12-23).
 export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 'worker', execute = executeGate, fingerprintCode = fingerprint, unstarted = [] } = {}) {
@@ -361,15 +361,17 @@ export function environmentFailure(policy) {
   if (!policy || policy.verdict === 'ready' || policy.integrity?.some?.(f => f.level === 'block')) return null;
   const failed = (policy.gates ?? []).filter(g => g.result !== 'pass');
   if (!failed.length || failed.some(g => g.result !== 'fail' || g.timedOut || !Number.isInteger(g.exit))) return null;
-  const found = failed.map(g => ({ gate: g.name, files: workerStartFailure(g.output)?.files ?? [] }));
-  return found.every(f => f.files.length) ? found : null;
+  const found = failed.map(g => ({ gate: g.name, start: workerStartFailure(g.output) }));
+  return found.every(f => f.start?.files.length) ? found.map(({ gate, start }) => ({ gate, files: start.files, project: start.project })) : null;
 }
 
-/** 못 돌았던 파일이 이번 실행의 **같은 관문**에서 실제로 돌아 통과한 줄(`✓ <파일> …`)을 남겼는가 — 종료 코드나 요약 건수로 대신하지 않는다. */
-export function ranAndPassed(policy, { gate, file }, root = process.cwd()) {
+/** 못 돌았던 파일이 이번 실행의 **같은 관문·같은 프로젝트**에서 실제로 돌아 통과한 줄(`✓ <파일> …`)을 남겼는가 — 종료 코드나 요약 건수로 대신하지 않는다.
+ *  관문이 여러 프로젝트를 돌리면(이름표가 보이면) 못 뜬 프로젝트를 알 수 없으니 증거로 치지 않는다. */
+export function ranAndPassed(policy, { gate, file, project }, root = process.cwd()) {
   const rel = norm(isAbsolute(file) ? relative(root, file) : file);
   const output = stripVTControlCharacters(String(policy?.gates?.find(g => g.name === gate && g.result === 'pass')?.output ?? ''));
-  return output.split(/\r?\n/).some(l => { const m = /^\s*[✔✓√]\s+(?:\|[^|]*\|\s*)?(.+)$/.exec(l); return Boolean(m) && norm(m[1]).startsWith(`${rel} `); });
+  if (project !== '' || PROJECT_LABEL.test(output)) return false;
+  return output.split(/\r?\n/).some(l => { const m = /^\s*[✔✓√]\s+(.+)$/.exec(l); return Boolean(m) && norm(m[1]).startsWith(`${rel} `); });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

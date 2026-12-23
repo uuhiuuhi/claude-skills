@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent, unmaskHeldStop } from './runner-rules.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
 import { dirtyPaths, parsePorcelainZ, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
@@ -100,7 +100,7 @@ function pruneEvidence() {
 
 // ── 1. 진단 ───────────────────────────────────────────────────────────────────────────────
 const wd = readJson(WD_STATE, { repeats: {}, fixed: {}, gated: {}, lastRoundAt: null })
-const exitInfoRaw = unmaskHeldStop(readJson(join(LOGS, 'exit-info.json')))
+const exitInfoRaw = readJson(join(LOGS, 'exit-info.json'))
 // exit 8(리뷰 대기·회수 대기)은 정지가 아니라 다음 편성의 몫 — 반복으로 세면 정상 왕복(마감 재검수↔회수)에 진단 세션을 부른다(2026-09-10 회수 대기 도입과 함께).
 const exitInfoBase = exitInfoRaw && Number(exitInfoRaw.code) === 8 ? null : exitInfoRaw
 const LOCK_PATH = join(STATE_DIR, 'runner.lock')

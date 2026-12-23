@@ -24,20 +24,19 @@ if (process.env.E2E_LOSE === '1') {
   writeFileSync('work.txt', 'x\\n')
   spawnSync('git', ['add', 'work.txt']); spawnSync('git', ['commit', '-qm', 'work'])
 }
-// E2E_STOP = 엔진이 남길 정지 부기(JSON) — 적고 그 코드로 끝난다
+// E2E_STOP = 이번 실행이 할 일(JSON) — {code, info?: 남길 정지 부기, land?: 완료 커밋까지 간 스토리}. {스토리: 할 일} 모양이면 병렬 워커가 제 것을 고른다
 if (process.env.E2E_STOP) {
-  const info = JSON.parse(process.env.E2E_STOP), dir = join('_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs')
+  const all = JSON.parse(process.env.E2E_STOP), me = all[process.argv[process.argv.indexOf('--stories') + 1]] ?? all
+  const dir = join('_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs')
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'exit-info.json'), JSON.stringify({ ...info, at: new Date().toISOString() }))
-  appendFileSync(join(dir, 'run-summary.log'), '[' + new Date().toISOString() + '] ──────── STORY ' + info.story + ' ────────\\n')
-  // E2E_LAND = 앞에서 완료 커밋까지 간 스토리 — 엔진이 남기는 커밋 제목·검증 매니페스트와 같은 모양(뒤이은 통합 검사는 이 시험 프로젝트에 시험 명령이 없어 실제로 실패한다)
-  if (process.env.E2E_LAND) {
-    if (process.env.E2E_LAND !== info.story) appendFileSync(join(dir, 'run-summary.log'), '[' + new Date().toISOString() + '] ──────── STORY ' + process.env.E2E_LAND + ' ────────\\n')
-    mkdirSync('src', { recursive: true }); writeFileSync(join('src', process.env.E2E_LAND + '.ts'), 'export const f = (a: number) => (a > 1 ? 1 : 2)\\n')
-    writeFileSync(join(dir, process.env.E2E_LAND + '-verification.json'), JSON.stringify({ completion: { verdict: 'ready' }, quality: { verdict: 'ready' } }))
-    spawnSync('git', ['add', '-A']); spawnSync('git', ['commit', '-qm', 'auto(' + process.env.E2E_LAND + '): done'])
+  if (me.info) writeFileSync(join(dir, 'exit-info.json'), JSON.stringify({ code: me.code, ...me.info, at: new Date().toISOString() }))
+  // 엔진이 남기는 커밋 제목·검증 매니페스트와 같은 모양(뒤이은 통합 검사는 이 시험 프로젝트에 시험 명령이 없어 실제로 실패한다)
+  if (me.land) {
+    mkdirSync('src', { recursive: true }); writeFileSync(join('src', me.land + '.ts'), 'export const f = (a: number) => (a > 1 ? 1 : 2)\\n')
+    writeFileSync(join(dir, me.land + '-verification.json'), JSON.stringify({ completion: { verdict: 'ready' }, quality: { verdict: 'ready' } }))
+    spawnSync('git', ['add', '-A']); spawnSync('git', ['commit', '-qm', 'auto(' + me.land + '): done'])
   }
-  process.exit(info.code)
+  process.exit(me.code)
 }
 `
 const FETCH_STUB = `
@@ -99,46 +98,52 @@ function killedWhileHolding(fx, cwd = fx.proj) {
 }
 
 describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 가른다(2026-12-23)', { timeout: 300_000 }, () => {
-  const K = '2-1-a'
-  const after = (t, info, { pair = false, land = '' } = {}) => {
+  const [A, B, C] = ['2-1-a', '2-2-b', '2-3-c'], ALL = [A, B, C]
+  const env = (story) => ({ code: 1, info: { kind: 'environment', story } }), limit = (story) => ({ code: 5, info: { kind: 'limit', story } })
+  /** 파일이 안 겹치는 스토리들 = 한 배치. parallel 1 = 순차(엔진 1번) · 그 밖은 스토리마다 워커 1개. stale = 앞 배치가 남긴 옛 부기 */
+  const after = (t, stop, { stories = [A], parallel = 1, stale = null } = {}) => {
     const fx = fixture(t)
-    if (pair) { // 파일이 안 겹치는 두 스토리 = 한 배치 · 병렬 끔(순차)
-      const art = join(fx.proj, '_bmad-output', 'implementation-artifacts'), cfg = join(fx.auto, 'auto.config.json')
-      writeFileSync(cfg, JSON.stringify({ ...JSON.parse(read(cfg)), parallel: 1 }))
-      writeFileSync(join(art, 'sprint-status.yaml'), 'development_status:\n  2-1-a: ready-for-dev\n  2-2-b: ready-for-dev\n')
-      for (const k of ['2-1-a', '2-2-b']) writeFileSync(join(art, `${k}.md`), `# Story ${k}\n\nStatus: ready-for-dev\n\n## Tasks / Subtasks\n\n- [ ] T1\n\n### File List\n\n- \`src/${k}.ts\`\n\n## Dev Notes\n`)
-      git(fx.proj, 'add', '-A'); git(fx.proj, 'commit', '-qm', 'pair')
-    }
-    git(fx.proj, 'rm', '-q', 'tools/auto/night-queue.json'); git(fx.proj, 'commit', '-qm', 'no manual queue') // 수동 큐가 없어야 편성기가 하루 기록(planned)을 남긴다
-    const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(info), E2E_LAND: land } })
-    assert.equal(r.engineRuns, 1, r.out.slice(-2000))
+    const art = join(fx.proj, '_bmad-output', 'implementation-artifacts'), cfg = join(fx.auto, 'auto.config.json')
+    writeFileSync(cfg, JSON.stringify({ ...JSON.parse(read(cfg)), parallel, workers: { batchSize: stories.length } }))
+    writeFileSync(join(art, 'sprint-status.yaml'), `development_status:\n${stories.map((k) => `  ${k}: ready-for-dev\n`).join('')}`)
+    for (const k of stories) writeFileSync(join(art, `${k}.md`), `# Story ${k}\n\nStatus: ready-for-dev\n\n## Tasks / Subtasks\n\n- [ ] T1\n\n### File List\n\n- \`src/${k}.ts\`\n\n## Dev Notes\n`)
+    if (stale) { mkdirSync(join(art, 'auto-pipeline-logs')); writeFileSync(join(art, 'auto-pipeline-logs', 'exit-info.json'), JSON.stringify(stale)) }
+    git(fx.proj, 'rm', '-q', 'tools/auto/night-queue.json') // 수동 큐가 없어야 편성기가 하루 기록(planned)을 남긴다
+    git(fx.proj, 'add', '-A'); git(fx.proj, 'commit', '-qm', 'stories')
+    const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(stop) } })
+    assert.equal(r.engineRuns, parallel === 1 ? 1 : stories.length, r.out.slice(-3000))
     const st = JSON.parse(read(join(fx.state, 'auto-plan-state.json')))
-    return { out: r.out, win: Object.values(st.windows)[0], planned: Object.values(st.days).flatMap((d) => d.planned) }
+    const win = Object.values(st.windows)[0]
+    return { out: r.out, sigs: Object.entries(win.sigs).map(([k, n]) => [k.split('|')[0], n]), total: win.total, planned: Object.values(st.days).flatMap((d) => d.planned).sort() }
   }
-  it('환경 정지는 코드 실패 횟수를 쓰지 않고 무진전으로 쌓이지도 않는다', (t) => {
-    const { win, planned } = after(t, { code: 1, kind: 'environment', story: K, held: [{ story: K, kind: 'environment' }] })
-    assert.deepEqual([win.sigs, win.total, planned], [{ environment: 1 }, 0, []])
+  const real = (r, planned, total = 1) => assert.deepEqual([r.sigs, r.total, r.planned], [total ? [['1', total]] : [], total, planned], r.out.slice(-3000)) // 기준판 계산: 실제 실패 1회 · 환불 없음
+  const onlyEnv = (r) => assert.deepEqual([r.sigs, r.total, r.planned], [[['environment', 1]], 0, []], r.out.slice(-3000))
+  it('전부 환경 정지면 코드 실패 횟수를 쓰지 않고 환불한다(순차 · 병렬)', (t) => {
+    onlyEnv(after(t, env(A)))
+    onlyEnv(after(t, { [A]: env(A), [B]: env(B) }, { stories: [A, B], parallel: 2 }))
   })
-  it('한도로 끝난 배치라도 앞서 구현자 누락으로 멈춘 스토리는 정지로 세고 환불하지 않는다 · 코드 실패는 종전대로', (t) => {
-    const held = after(t, { code: 5, kind: 'limit', story: '2-2-b', held: [{ story: K, kind: 'provenance-missing' }] })
-    assert.deepEqual([held.win.total, held.planned], [1, [K]])
-    const limit = after(t, { code: 5, kind: 'limit', story: K })
-    assert.deepEqual([limit.win.total, limit.planned], [0, []])
-    const qa = after(t, { code: 1, kind: 'qa', story: K })
-    assert.deepEqual([qa.win.total, qa.planned], [1, [K]])
+  it('단독 한도·코드 실패는 종전대로', (t) => {
+    const r = after(t, limit(A))
+    assert.deepEqual([r.total, r.planned], [0, []])
+    real(after(t, { code: 1, info: { kind: 'qa', story: A } }), [A])
   })
-  it('환경 정지 뒤 통합 검사까지 실패하면 환경 정지가 아니라 실제 실패로 센다', (t) => {
-    const { out, win } = after(t, { code: 1, kind: 'environment', story: '2-2-b', held: [{ story: '2-2-b', kind: 'environment' }] }, { pair: true, land: K })
-    assert.match(out, /\[INTEGRATION\]\[FAIL\].*되돌림/, out.slice(-3000))
-    assert.equal(win.total, 1, JSON.stringify(win))
-    assert.equal(win.sigs.environment, undefined, JSON.stringify(win))
+  it('순차 — 환경 정지 뒤 통합 검사까지 실패하면 실제 실패로 센다', (t) => {
+    const r = after(t, { ...env(B), land: A }, { stories: [A, B] })
+    assert.match(r.out, /\[INTEGRATION\]\[FAIL\].*되돌림/, r.out.slice(-3000))
+    real(r, [A, B])
   })
-  it('순차 배치가 앞 스토리에서 끊기면 시작도 못 한 뒤 스토리는 하루 기록에서 빠진다(무진전 횟수를 쓰지 않는다)', (t) => {
-    const { win, planned } = after(t, { code: 1, kind: 'qa', story: K }, { pair: true })
-    assert.deepEqual([win.total, planned], [1, [K]])
-    const back = after(t, { code: 1, kind: 'qa', story: K }, { pair: true, land: K }) // 통합 검사 실패의 되돌림이 엔진 일지까지 지워도 같다
-    assert.match(back.out, /\[INTEGRATION\]\[FAIL\].*되돌림/, back.out.slice(-3000))
-    assert.deepEqual([back.win.total, back.planned], [1, [K]])
+  it('병렬 — A 환경 · B 한도 5 · C 코드 실패: 실제 실패가 한도에 묻히지 않고 아무도 환불하지 않는다', (t) => {
+    real(after(t, { [A]: env(A), [B]: limit(B), [C]: { code: 1, info: { kind: 'qa', story: C } } }, { stories: ALL, parallel: 3 }), ALL)
+  })
+  it('병렬 — A 환경 · B 한도 5 · C 완주인데 통합 검사 실패: 실제 실패로 센다', (t) => {
+    const r = after(t, { [A]: env(A), [B]: limit(B), [C]: { code: 0, land: C } }, { stories: ALL, parallel: 3 })
+    assert.match(r.out, /\[INTEGRATION\]\[FAIL\].*되돌림/, r.out.slice(-3000))
+    real(r, ALL)
+  })
+  it('옛 부기 — 이번 실행이 쓰지 않은 환경 정지 부기는 없는 것으로 본다(순차 · 병렬)', (t) => {
+    const stale = { code: 1, kind: 'environment', story: A, at: '2026-12-20T00:00:00.000Z' }
+    real(after(t, { code: 1 }, { stale }), [A])
+    real(after(t, { code: 1 }, { stories: [A, B], parallel: 2, stale }), [A, B])
   })
 })
 
