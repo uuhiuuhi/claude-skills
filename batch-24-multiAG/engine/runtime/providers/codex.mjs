@@ -708,6 +708,10 @@ export const GATES_BRIEF = Object.freeze([
   '수리 중이라면 지금 걸린 관문 하나만 고치고 끝내지 말고, 나머지 관문도 같은 라운드에 확인한다.',
 ])
 
+/** 같은 원인의 다른 지점을 한 번에(2026-12-23) — 두 검토 지시문(Claude·Codex)이 같은 문장을 쓴다. 22-7 은 같은 원인의 변형이 라운드마다 하나씩 나와 리뷰 10회를 썼다. */
+export const SAME_CAUSE_REVIEW_BRIEF = '[같은 원인 함께] high·5범주 지적을 내면 같은 원인이 나타나는 다른 지점을 **이번 변경 범위 안에서** 찾아 그 지적의 상세에 「같은 원인: 파일:줄, …」 으로 함께 나열하고(없으면 「같은 원인: 없음」), 확인하지 못한 범위는 「확인 못 함: …」 으로 적는다. 변경 범위 밖은 뒤지지 않는다.'
+/** 회수 개발 쪽 짝 문장 — 나열된 지점을 한 라운드에 전부. */
+export const SAME_CAUSE_DEV_BRIEF = '[같은 원인 함께] 열린 리뷰 지적에 「같은 원인:」 지점이 나열돼 있으면 나열된 지점을 모두 고치고, 지점마다 시험으로 확인한다.'
 
 export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [], targetRef = '', extraContext = '', excludedByOwner = [] }) {
   const files = changedFiles.length ? changedFiles.map((f) => `  - ${f}`).join('\n') : '  (diff 파일 참조)'
@@ -737,6 +741,7 @@ export function codexReviewPrompt({ story, storyFile, diffFile, changedFiles = [
     '- 이번 diff 가 만든 회귀가 **아닌** 기존 문제는 kind=defer + preExisting=true 로 분리한다(이 스토리의 findings 가 아니다).',
     '- 테스트가 결함 위에 서 있는 패턴(결함을 재현하지 못하는 테스트 · 같은 인스턴스만 rerender · 항상 통과하는 단언)을 특히 의심하라.',
     '- 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 문제는 심각도와 무관하게 patch 또는 decision 으로 낸다(이월 금지 5범주 — defer/optional 로 내면 엔진이 patch 로 승격한다). · 👤 2026-09-07: severity=high 로 매기고 title 앞에 [5범주] 를 붙여라 — 엔진의 꼬리 이월 정책이 이 표식·파일 경로·범주 어휘로 유지 여부를 정하니 에둘러 쓰지 마라).',
+    `- ${SAME_CAUSE_REVIEW_BRIEF}`,
     '- 발견 0건이면 verdict=clean 이고 findings 는 빈 배열이다 — 억지로 만들지 마라. 확실하지 않으면 severity=low + kind=optional.',
     '- **재검토(이 스토리가 이미 검토를 받은 적이 있을 때)**: 스토리 파일 Review Findings 절의 앞선 라운드를 먼저 읽는다. 새로 내는 patch 는 ① 앞선 지적이 실제로 고쳐지지 않은 것 ② 이번 수리가 만든 회귀 ③ severity=high(이월 금지 5범주 포함) 뿐이다. 앞선 라운드에 없던 medium·low 는 kind=optional 로 적는다 — 라운드마다 새 사소한 지적을 더하면 검토가 끝나지 않는다. 새 중대 결함(high)은 몇 차 라운드든 반드시 낸다.',
     `- ${foreignScopeBrief(excludedByOwner, { codex: true })}`,
@@ -762,6 +767,7 @@ export function codexDevPrompt({ story, storyFile, sprintStatusFile, qaCmd = 'np
     '   - 각 작업은 실패하는 테스트를 먼저 쓰고(RED) → 최소 구현(GREEN) → 정리(REFACTOR). 스토리에 없는 기능을 만들지 마라.',
     '   - 새 의존성이 필요하면 추가하지 말고 Dev Agent Record 에 「의존성 필요 — 사람 승인 대기」로 적고 다음 작업으로 간다.',
     '   - `### Review Findings` 절의 열린 지적(`- [ ] [Review][Patch] …`)을 고쳤으면 그 줄을 `- [x] ~~원문~~ — ✅ 해소(날짜 · Task N)` 형식으로 닫는다(기호 없는 [x] 는 금지 — 거짓 신호로 가드에 걸린다).',
+    `   - ${SAME_CAUSE_DEV_BRIEF}`,
     `4. 검증: \`${qaCmd}\` 를 **파이프 없이** 실행해 exit 0 을 확인한다(네트워크가 막혀 실패하는 검사가 있으면 그 사실만 Dev Agent Record 에 적고, 나머지는 통과시킨다 — 엔진이 게이트를 다시 돈다). ⚠️ 이 샌드박스는 .env 파일이 격리돼 Supabase 접속값이 없다 — 실DB·통합 검사가 「접속값 부재·연결 실패」로만 실패하면 그것은 네 결함이 아니다: typecheck·eslint·환경 무관 단위 테스트까지 확인하고 Dev Agent Record 에 「실DB 검사 = 엔진 qa-gate 가 실행 환경에서 재검증」이라고 적는다. 그 밖의 실패는 근본 원인을 고친다 — 테스트 삭제·단언 약화·skip·.only·ts-ignore·eslint-disable·규칙 비활성화·게이트 설정(package.json scripts·tsconfig·eslint/vite 설정) 변경으로 통과시키는 것은 금지다. 테스트 자체가 틀렸다고 판단해 고치면 Dev Agent Record 에 사유를 적는다.`,
     '5. 작업이 실제로 검증됐을 때만 체크박스를 [x] 로 바꾼다(거짓 완료 금지). 미실행 검증은 「미실행(사람 검증 IOU)」로 정직하게 적는다.',
     '6. 스토리 파일은 **다음 절만** 수정한다: frontmatter baseline_commit · Tasks/Subtasks 체크박스 · Dev Agent Record(Debug Log · Completion Notes · Agent Model Used) · File List · Change Log · Status.',
