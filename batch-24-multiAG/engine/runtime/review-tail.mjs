@@ -11,40 +11,15 @@
 //       없으면 마지막 리뷰 헤딩)부터 같거나 얕은 깊이의 다음 ATX 헤딩(앞 공백 0~3 · 탭 구분 허용 · 2차 M5) 전 ·
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth, findingContinuation as collectContinuation } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE, GUARD_TAG_RE, NO_DEFER_RE, isGuardedFinding, violatesOwnAc } from './review-scope.mjs'
+import { FOREIGN_MARK_RE, GUARD_TAG_RE, MARK_PATH_SRC, NO_DEFER_PATH_DEFAULT_RE, NO_DEFER_RE, buildNoDeferPathRes, isGuardedFinding, pathGuarded, pathTokens, violatesOwnAc } from './review-scope.mjs'
 import { appendForeignDeferred, hasForeignReceipt } from './story-writes.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
 // ── 5범주 틈 좁히기(👤 2026-09-07 「나」) — 단어 목록(NO_DEFER_RE)만으로는 리뷰어가 에둘러 쓰면 medium 이 이월될 수 있다. 두 겹을 더한다.
 // ① 리뷰어 표식([5범주]·[guard]·[no-defer]) — review-scope.GUARD_TAG_RE.
-// ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지. 엔진 기본(프로젝트 공통 어휘) + autonomy.noDeferPaths(프로젝트 정규식 문자열 배열).
-//    경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게).
-export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
-// 경로 토큰 — 허용 문자(유니코드 글자·숫자·_ . - / \)의 연속을 **한 번의 선형 스캔**으로 자른 뒤(Codex 2차 M1: 구분자 없는 4만 자에서 1.9초 → 선형),
-// ① 구분자(/ 또는 \)가 든 것은 경로 ② 구분자 없는 점 토큰은 **위치 표기 안([…]·백틱)** 이거나 점파일(.env)이거나 알려진 파일 확장자일 때만 경로다 —
-// `notifications.length`·`session.duration` 같은 산문 멤버식은 경로가 아니다(Codex 2차 M2). 따옴표·괄호·백틱은 문자 클래스 밖이라 자동 제외(1차 M3).
-const RUN_RE = /[\p{L}\p{N}_.\-/\\]+/gu
-const FILE_EXT_RE = /^(?:[cm]?[jt]sx?|sql|toml|jsonc?|ya?ml|md|env|sh|ps1|bat|cmd|py|rb|go|rs|java|kt|cs|php|tsv|csv|txt|html?|css|scss|svg|pem|key|crt|cer|p12|pfx|lock|cfg|ini|conf|properties|xml|gradle|dockerfile)$/i
-export function pathTokens(text) {
-  const src = String(text); const out = []
-  for (const m of src.matchAll(RUN_RE)) {
-    const raw = m[0]; const s = raw.replace(/[.,;:]+$/, '')
-    if (s.length < 2 || /^\.{1,2}$/.test(s)) continue
-    if (/[/\\]/.test(s)) { out.push(s); continue }
-    const dot = s.lastIndexOf('.'); if (dot < 0) continue
-    const before = src[m.index - 1] ?? '', after = src[m.index + raw.length] ?? ''
-    const inRef = before === '[' || before === '`' || after === ']' || after === '`'
-    if (inRef || s.startsWith('.') || FILE_EXT_RE.test(s.slice(dot + 1))) out.push(s)
-  }
-  return out
-}
-export function buildNoDeferPathRes(extra = []) {
-  const res = [NO_DEFER_PATH_DEFAULT_RE]
-  for (const s of Array.isArray(extra) ? extra : []) { try { res.push(new RegExp(String(s), 'i')) } catch { /* 잘못된 정규식은 무시(설정 오류가 밤을 세우지 않게) */ } }
-  return res
-}
-const pathGuarded = (full, res) => pathTokens(full).some((p) => res.some((re) => re.test(p)))
+// ② 경로 보호: 지적이 가리키는 **파일 경로**가 민감 영역이면 문구와 무관하게 유지 — review-scope.pathGuarded(이관 판정과 같은 것).
+export { NO_DEFER_PATH_DEFAULT_RE, buildNoDeferPathRes, pathTokens }
 // 지적의 이어지는 줄은 story-ledger.findingContinuation(collectContinuation)이 모은다 — 계수기와 같은 경계.
 const oneLine = (s) => String(s).replace(/\s+/g, ' ').trim()
 
@@ -145,7 +120,7 @@ export function applyReviewTailBlock(block, { round, fromRound = 3, date = '', s
 // 엔진이 `- [x] ~~원문~~ — ⏭️ 다른 스토리 소관: <경로>(이관 · 소유 <키> · 날짜)` 로 닫고(원장 가드 닫힘 기호 ⏭️) deferred-work 로 넘긴다 —
 // 지적은 사라지지 않는다. 이월 금지 5범주·high(guarded)는 다르다(2026-12-23 · 22-7 5차 high 4건이 「소유 미상」·엉뚱한 스토리로 닫혔다) —
 // judge(review-scope.foreignJudge)가 담당을 확인한 것(ready)만 닫고 나머지는 연 채 held 로 돌려준다. 판정기가 없으면 닫지 않는다.
-const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
+const FOREIGN_OPEN_RE = new RegExp('^([ \\t]*- )\\[ \\] ([*_]{0,2}\\[Review\\]\\[(Patch|Decision)\\].*?\\[다른 스토리 소관:[ \\t]*' + MARK_PATH_SRC + '\\].*)$')
 /**
  * @param {string} md 스토리 원문 또는 렌더 블록
  * @param {{date?:string, ownerOf?:(path:string)=>string, judge?:Function|null, guardedOnly?:boolean}} o ownerOf = 경로 → 소유 스토리 키('' = 미상 · guarded 아닌 지적만 쓴다)
@@ -186,7 +161,7 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '', judge 
       owner = owner || '소유 미상'
     }
     lines[i] = m[1] + '[x] ~~' + body + '~~ — ⏭️ 다른 스토리 소관: ' + path + '(이관 · 소유 ' + owner + (date ? ' · ' + date : '') + ')'
-    closed.push({ path, owner, guarded, text: itemText })
+    closed.push({ path, owner, guarded, text: itemText, ...(guarded ? { ownerText: v.ownerText ?? '' } : {}) })
   }
   return { text: closed.length ? lines.join(nl) : text, closed, held }
 }

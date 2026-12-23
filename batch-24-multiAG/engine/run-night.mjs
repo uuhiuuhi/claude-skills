@@ -55,7 +55,7 @@ import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
 import { countHeldFiles, findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
 import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
-import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopRecord, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
+import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, ENV_STOP, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, recordRound, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
 const ENGINE = fileURLToPath(resolveAsf('auto-story-pipeline.mjs'))
 // mockup 단계가 든 배치는 목업 폴더(config mockupGate.mockupsDir · 기본 mockups)를 스토리 커밋에 함께 싣는다 —
@@ -704,7 +704,7 @@ ${st.since} 부터 슬롯이 시작하지 못한다(exit 3 · 30분마다 반복
   const { day, win, save } = loadState()
   const winId = stopWindowId(new Date())
   if (stopBlocked(win, { total: CFG.breaker?.windowTotal })) {
-    console.log(`이 창(${winId}) 차단 — 같은 원인 STOP 2회 또는 창 누적 4회(아침에 사람이 본다 · /resume 으로 열 수 있다)`)
+    console.log(`이 창(${winId}) 차단 — 같은 원인 STOP 2회 · 창 누적 4회 · 환경 정지(시험 일꾼이 못 뜸) 4회 중 하나(아침에 사람이 본다 · /resume 으로 열 수 있다)`)
     // ⚠️ 30분 슬롯이 무기한 반복하므로, 차단이 하루 유지되면 알림 없는 억제가 없을 때 같은 문구가
     // 수십 번 나간다(4시간 슬롯 시절엔 드러나지 않던 결함). 창당 1회로 묶고 리허설은 무발신.
     day.notified ??= {}
@@ -1622,7 +1622,8 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
       done({ story: wt.story, code: c })
     }
     assertOperationalRuntime()
-    const child = spawn(process.execPath, engineArgsFor(wt), { cwd: wt.dir, stdio: 'inherit', env: WORKTREE_ENV })
+    // 함께 도는 스토리 이름 — 서로의 워크트리는 안 보이므로 그 스토리에게는 이관하지 않는다(엔진 foreignJudge busy · 2026-12-23)
+    const child = spawn(process.execPath, engineArgsFor(wt), { cwd: wt.dir, stdio: 'inherit', env: { ...WORKTREE_ENV, AUTO_PARALLEL_STORIES: storyList.join(',') } })
     wt.spawned = true
     child.on('close', (c) => finishOne(c ?? 1))
     child.on('error', () => finishOne(1))
@@ -1650,6 +1651,7 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
           wt.stageEvents = readWorktreeTimeline(wt)
           console.log(`[${wt.story}][${wt.devProvider.toUpperCase()}][${laneLabel}] exit=${o.code} · 남은 대기 ${pending.length} · 실행 중 ${running.size}`)
           const info = readExitInfo(wt.dir)
+          wt.stopKind = Number(info?.code) === o.code ? info.kind : null
           const bp = blockedProviderFromExit(info)
           if (bp && !blocked.includes(bp) && pending.length > 0) {
             blocked.push(bp)
@@ -1675,6 +1677,7 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
   // 나머지는 마저 반영한다(성공분을 버리지 않는다), 끝에 배치 STOP 으로 보고.
   await accountSaveBackQuiet() // 쓴 뒤 저장 — 워커들이 갱신했을 토큰을 풀에 되돌려 놓는다(계정 풀 켜짐일 때만)
   let worst = 0
+  let envStop = false // 시험 일꾼이 못 떠 멈춘 스토리가 있다(코드 실패 아님 · 차단기가 따로 센다)
   // landing 전 — 배치 트리에 **추적 로그의 미커밋 변경**이 있으면 cherry-pick 이 「local changes would be overwritten」로
   // 적용 자체를 거부한다(충돌 파일 0 → landingResolution([]) = null → 「자동 해소 불가 충돌」로 오보 · 2026-09-04 18:44 실사고:
   // 순차 배치(AUTO-4)의 엔진이 커밋 뒤에도 run-summary.log 에 「배치 완료」 줄을 더 적어 트리가 dirty 인 채 병렬 AUTO-5 가 왔다).
@@ -1788,7 +1791,10 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
         } else stopNote = ` · **잔여물 landing 실패(${l.why})** — 산출물은 archive/parallel-* 태그 보존`
       } else if (stopKept?.failed) stopNote = ` · ⚠ 잔여물 보존 실패(${stopKept.failed}) — 증거 폴더만 남는다`
       else if (stopKept?.skipped && stopKept.skipped !== 'clean') stopNote = ` · 잔여물 보존 건너뜀(${stopKept.skipped})`
-      record(`- **중단(exit ${r?.code ?? '?'}): ${wt.story} (병렬 dev)** — 성공분 landing 후 배치 STOP${ev ? ` · 증거 보관 ${ev}` : ''}${stopNote}`); worst = worseExit(worst, r?.code ?? 1); continue
+      record(`- **중단(exit ${r?.code ?? '?'}): ${wt.story} (병렬 dev)** — 성공분 landing 후 배치 STOP${ev ? ` · 증거 보관 ${ev}` : ''}${stopNote}`)
+      if (r?.code === 1 && wt.stopKind === ENV_STOP) envStop = true // 다른 고장이 섞였는지 본 뒤 아래에서 합친다
+      else worst = worseExit(worst, r?.code ?? 1)
+      continue
     }
     const head = spawnSync('git', ['-C', wt.dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
     if (head === wt.base) { record(`- 완주(커밋 없음): ${wt.story}`); continue }
@@ -1812,6 +1818,8 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
   if (integration.result !== 'pass' && Object.keys(pendingLandings).length) record(`- ⚠ 통합 게이트 ${integration.result} 로 리뷰 대기 잔여물 착지 ${Object.keys(pendingLandings).length}건도 브랜치에서 되돌아갔다 — 보존 태그: ${Object.values(pendingLandings).map((p) => p.tag).join(', ')} (다음 라운드가 같은 단계를 다시 열거나 사람이 태그를 cherry-pick)`)
   // 되돌림 실패(7)는 다른 실패보다 위다 — 앞선 워커 실패로 worst 가 이미 1이어도 7 로 올린다.
   worst = worseExit(worst, gateOut.worst) // 진짜 실패 > 리뷰 대기(8) > 성공 · 되돌림 실패(7) 최상위
+  const kind = envStop && (worst === 0 || worst === 5 || isReviewPendingExit(worst)) ? ENV_STOP : null // 한도·대기와만 섞였으면 환경 정지다
+  if (envStop) worst = worseExit(worst, 1)
   const pushed = pushBranchOnce({ enabled: Boolean(defaults.push), skipPush: gateOut.skipPush, record })
   writeBatchManifest({
     batchId, label: batch.label ?? '', stories: storyList, stages: batch.stages ?? ['dev'], workers, mode: 'parallel',
@@ -1850,7 +1858,9 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
     }))
   }
   cleanup()
-  return { code: worst, metrics: { events, workers, quality, tokens } }
+  // held = 한도(5)가 앞세워져도 차단기·환불이 놓치지 않을 보류 스토리(순차 배치의 엔진 부기 held 와 같은 모양)
+  const held = wts.filter((wt) => [ENV_STOP, 'provenance-missing'].includes(wt.stopKind)).map((wt) => ({ story: wt.story, kind: wt.stopKind }))
+  return { code: worst, kind, held, metrics: { events, workers, quality, tokens } }
 }
 
 // ⑤ 큐 1개 실행 = 1라운드 — 엔진 배치를 순차로 돌리고 요약을 남긴다.
@@ -1952,7 +1962,7 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
       const pr = await runBatchParallel({ batch, defaults, workers: par, record })
       if (pr !== null) {
         addMetrics(pr.metrics)
-        results.push({ label, code: pr.code, started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
+        results.push({ label, code: pr.code, kind: pr.kind, held: pr.held, started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
         record(`- ${pr.code === 0 ? '완주' : isReviewPendingExit(pr.code) ? `⏳ 리뷰 대기(exit ${pr.code})` : `**중단(exit ${pr.code})**`}: ${label} (병렬)`)
         if (pr.code !== 0 && !isReviewPendingExit(pr.code)) {
           // (2026-09-10) exit 1 = 스토리 단위 STOP(qa RED · 완주 게이트) · exit 4 = NO-OP STOP(워커가 산출물 없이 종료 · 09-11 9-2 헤드리스 도망 패턴) — 잔여물은 보존됐고 원인은 그 스토리 안에 있다. 뒤 배치는 계속 돈다
@@ -2008,6 +2018,8 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     const run = spawnSync(process.execPath, args, { stdio: 'inherit', cwd: process.cwd() })
     await accountSaveBackQuiet()
     let code = run.status ?? 1
+    const engineCode = code
+    const stopInfo = code !== 0 && !dryRun ? readExitInfo(process.cwd()) : null
     let seqIntegration = 'pass'
     // ── 순차 경로의 통합 게이트 · push · 배치 매니페스트 (N1 · 병렬과 같은 함수) ──
     if (seqGate && !dryRun) {
@@ -2033,7 +2045,9 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
         workers: 1, quality: { integration: seqIntegration }, tokens: {},
       })
     }
-    results.push({ label, code, started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
+    // 엔진 부기는 그 배치가 적은 것이고 통합 게이트가 다른 실패로 덮지 않았을 때만 믿는다
+    const mine = stopInfo && Number(stopInfo.code) === engineCode && code === engineCode && Date.parse(stopInfo.at ?? '') >= Date.parse(started)
+    results.push({ label, code, ...(mine ? { kind: stopInfo.kind, held: stopInfo.held ?? [] } : {}), started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
     record(`- ${code === 0 ? '완주' : isReviewPendingExit(code) ? `⏳ 리뷰 대기(exit ${code} · 다음 편성이 마감 재검수)` : `**중단(exit ${code})**`}: ${label}`)
     if (code !== 0) {
       // 순차 워커는 **본 트리**에서 돌았다 — STOP 이 남긴 미완 변경을 그대로 두면 다음 슬롯의 refresh 가
@@ -2128,8 +2142,8 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
   if (autoPlan && !dryRun) {
     const { s, win, save } = loadState()
     // 차단기 v2: 원인 서명(exit 코드 + 배치 라벨) 단위. stops 필드는 원격 명령 /status·/resume 호환용으로 유지된다.
-    const worstAny = results.find((entry) => entry.code !== 0) // 리뷰 대기(8) 포함 — stopRecord 가 8 을 「세지도 지우지도 않음」으로 다룬다
-    Object.assign(win, stopRecord(win, worst ? worst.code : (worstAny ? worstAny.code : null), worst?.label ?? worstAny?.label))
+    // 환경 정지는 따로 세고, 뒤 스토리의 한도에 묻힌 앞 스토리의 정지도 센다(recordRound · 2026-12-23).
+    Object.assign(win, recordRound(win, results))
     // 진전 원장 — 이 라운드 커밋이 만진 스토리 md 키를 남긴다. 편성기의 「무진전 편성 연속」 상한 재료다
     // (같은 스토리를 몇 번 편성했나가 아니라, 편성하고도 아무것도 못 만졌나를 센다).
     // 날짜 칸은 시작일이 아니라 편성 날짜다 — 편성기의 planned 와 같은 칸이어야 무진전 연속이 맞게 리셋된다(12-15 실사고 · ledgerDayKey).
@@ -2145,7 +2159,7 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     s.replans ??= {}
     // 단 한도(exit 5)로 헛돈 배치는 세지 않는다 — 09-12 실사고: 한도 라운드 2번에 replan 2회가 차 「자율 한계」 사람 질문 3건 오발.
     const noWork = new Set(limitNoWorkKeys(results, (r) => roundCommitFileLists(r.batchBase)))
-    for (const r of results) if ((r.stages ?? []).includes('replan')) for (const k of r.stories ?? []) if (!(Number(r.code) === 5 && noWork.has(k))) s.replans[k] = (s.replans[k] ?? 0) + 1
+    for (const r of results) if ((r.stages ?? []).includes('replan')) for (const k of r.stories ?? []) if (!noWork.has(k)) s.replans[k] = (s.replans[k] ?? 0) + 1
     save()
     const fullMode = autoQueueMeta?.mode === 'full'
     const blocked = fullMode ? (autoQueueMeta?.humanGates ?? []).length : (autoQueueMeta?.excluded ?? []).filter((e) => e.why.includes('결정 대기')).length

@@ -14,7 +14,7 @@ const git = (cwd, ...args) => { const r = spawnSync('git', args, { cwd, encoding
 
 // E2E_LOSE=1 이면 엔진이 민감 파일을 격리한 채 끝나고 보관함의 파일까지 사라진다(12-23 실사고 꼴) — 실작업 커밋도 남겨 다음 라운드를 연다.
 const ENGINE_STUB = `
-import { appendFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 appendFileSync(join(process.env.E2E_STATE, 'engine-calls.log'), 'run\\n')
@@ -23,6 +23,13 @@ if (process.env.E2E_LOSE === '1') {
   rmSync(join(hideSensitiveFiles(process.cwd()).holdDir, '.env.local'))
   writeFileSync('work.txt', 'x\\n')
   spawnSync('git', ['add', 'work.txt']); spawnSync('git', ['commit', '-qm', 'work'])
+}
+// E2E_STOP = 엔진이 남길 정지 부기(JSON) — 적고 그 코드로 끝난다
+if (process.env.E2E_STOP) {
+  const info = JSON.parse(process.env.E2E_STOP), dir = join('_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'exit-info.json'), JSON.stringify({ ...info, at: new Date().toISOString() }))
+  process.exit(info.code)
 }
 `
 const FETCH_STUB = `
@@ -55,7 +62,7 @@ function fixture(t, { env = true } = {}) {
   writeFileSync(join(state, 'telegram-token.txt'), 'stub-token'); writeFileSync(join(state, 'telegram-chat.json'), '{"chat_id":1}')
   const preload = join(T, 'fetch-stub.mjs'); writeFileSync(preload, FETCH_STUB)
   const childEnv = {
-    ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, HOME: home, USERPROFILE: home, AUTO_BATCH_STATE_DIR: state, E2E_STATE: state, E2E_LOSE: '',
+    ...process.env, TEMP: tmp, TMP: tmp, TMPDIR: tmp, HOME: home, USERPROFILE: home, AUTO_BATCH_STATE_DIR: state, E2E_STATE: state, E2E_LOSE: '', E2E_STOP: '',
     CLAUDE_BIN: process.execPath, CODEX_BIN: process.execPath, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
   }
   delete childEnv.NODE_TEST_CONTEXT; delete childEnv.AUTO_STORY_RUNTIME; delete childEnv.PIPELINE_SETTINGS_PATH
@@ -82,6 +89,30 @@ function killedWhileHolding(fx, cwd = fx.proj) {
   renameSync(r.stdout.trim(), dead)
   return dead
 }
+
+describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 가른다(2026-12-23)', { timeout: 300_000 }, () => {
+  const K = '2-1-a'
+  const after = (t, info) => {
+    const fx = fixture(t)
+    git(fx.proj, 'rm', '-q', 'tools/auto/night-queue.json'); git(fx.proj, 'commit', '-qm', 'no manual queue') // 수동 큐가 없어야 편성기가 하루 기록(planned)을 남긴다
+    const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(info) } })
+    assert.equal(r.engineRuns, 1, r.out.slice(-2000))
+    const st = JSON.parse(read(join(fx.state, 'auto-plan-state.json')))
+    return { win: Object.values(st.windows)[0], planned: Object.values(st.days).flatMap((d) => d.planned) }
+  }
+  it('환경 정지는 코드 실패 횟수를 쓰지 않고 무진전으로 쌓이지도 않는다', (t) => {
+    const { win, planned } = after(t, { code: 1, kind: 'environment', story: K, held: [{ story: K, kind: 'environment' }] })
+    assert.deepEqual([win.sigs, win.total, planned], [{ environment: 1 }, 0, []])
+  })
+  it('한도로 끝난 배치라도 앞서 구현자 누락으로 멈춘 스토리는 정지로 세고 환불하지 않는다 · 코드 실패는 종전대로', (t) => {
+    const held = after(t, { code: 5, kind: 'limit', story: '2-2-b', held: [{ story: K, kind: 'provenance-missing' }] })
+    assert.deepEqual([held.win.total, held.planned], [1, [K]])
+    const limit = after(t, { code: 5, kind: 'limit', story: K })
+    assert.deepEqual([limit.win.total, limit.planned], [0, []])
+    const qa = after(t, { code: 1, kind: 'qa', story: K })
+    assert.deepEqual([qa.win.total, qa.planned], [1, [K]])
+  })
+})
 
 describe('[run-night] 되돌리지 못한 민감 파일이 있으면 배치를 돌리지 않는다', { timeout: 300_000 }, () => {
   for (const args of [[], ['--auto-plan']]) {

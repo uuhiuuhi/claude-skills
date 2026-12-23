@@ -812,7 +812,7 @@ export function codexRepairPrompt({ story, storyFile, qaCmd = 'npm run qa', atte
 
 // ── 결과 렌더 — 엔진이 스토리 원장 형식으로 기재한다 ────────────────────────────────────
 // 형식 계약(bmad-code-review step-04 + story-ledger 파서 + story-ledger-guard 래칫):
-//   decision: `- [ ] [Review][Decision] <제목> — <상세> [file:line]`
+//   decision: `- [ ] [Review][Decision][<sev>] <제목> — <상세> [file:line]`
 //   patch:    `- [ ] [Review][Patch][<sev>] <제목> [file:line] — <상세>`
 //   defer:    `- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing`   (닫힘 기호 ⏭️ 필수)
 //   optional: `- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)`
@@ -847,14 +847,16 @@ export function renderReviewFindings({ model = '', date, result, targetRef = '',
   lines.push('')
   lines.push(`> 출처 = OpenAI Codex(\`codex exec\` · read-only 샌드박스 · 3렌즈: Blind Hunter · Edge Case Hunter · Acceptance Auditor) · 대상 = ${targetRef || '이번 라운드 변경'} · 엔진(node)이 JSON 결과를 이 형식으로 기재했다(코드 수정 0 · 커밋 0). ${oneLine(result?.summary ?? '')}`)
   lines.push('')
-  for (const f of decision) lines.push(`- [ ] [Review][Decision] ${oneLine(f.title)} — ${oneLine(f.detail)}${loc(f)}`)
-  for (const f of patch) lines.push(`- [ ] [Review][Patch][${f.severity || 'medium'}] ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
+  // (2026-10-02) title 에 [다른 스토리 소관: …] 표식이 든 지적은 이 스토리 몫이 아니다 — 줄은 기재하되(엔진이 소유 스토리로 이관) high·상태 판정에서 뺀다
+  const own = (f) => !FOREIGN_MARK_RE.test(String(f.title ?? ''))
+  // (2026-12-23) Decision 도 심각도를 줄에 남긴다 — 버리면 이관 판정이 high 를 못 알아본다. 넘길 지적의 심각도가 비면 medium 으로 채우지 않는다(모르면 중요한 쪽).
+  const sev = (f) => (f.severity ? `[${f.severity}]` : f.kind === 'patch' && own(f) ? '[medium]' : '')
+  for (const f of decision) lines.push(`- [ ] [Review][Decision]${sev(f)} ${oneLine(f.title)} — ${oneLine(f.detail)}${loc(f)}`)
+  for (const f of patch) lines.push(`- [ ] [Review][Patch]${sev(f)} ${oneLine(f.title)}${loc(f)} — ${oneLine(f.detail)}${f.evidence ? ' (근거: ' + oneLine(f.evidence) + ')' : ''}${f.promoted ? ' (이월 금지 5범주 — 엔진 승격)' : ''}`)
   for (const f of defer) lines.push(`- [x] [Review][Defer] ${oneLine(f.title)}${loc(f)} — ⏭️ deferred, pre-existing — ${oneLine(f.detail)}`)
   for (const f of optional) lines.push(`- [x] [Review][Optional] ${oneLine(f.title)}${loc(f)} — ⏭️ optional(정확성·명시 요구사항 영향 없음) — ${oneLine(f.detail)}`)
   if (decision.length + patch.length + defer.length + optional.length === 0) lines.push('- ✅ Clean review — 발견 0건(3렌즈 통과 · 재오픈 불요)')
   if (acLine) lines.push(acLine)
-  // (2026-10-02) title 에 [다른 스토리 소관: …] 표식이 든 지적은 이 스토리 몫이 아니다 — 줄은 기재하되(엔진이 소유 스토리로 이관) high·상태 판정에서 뺀다
-  const own = (f) => !FOREIGN_MARK_RE.test(String(f.title ?? ''))
   const ownDecision = decision.filter(own).length, ownPatch = patch.filter(own).length
   const counts = { decision: ownDecision, patch: ownPatch, defer: defer.length, optional: optional.length, high: patch.filter((f) => own(f) && f.severity === 'high').length, promoted: patch.filter((f) => f.promoted).length }
   const newStatus = ownDecision + ownPatch > 0 ? 'in-progress' : 'done'

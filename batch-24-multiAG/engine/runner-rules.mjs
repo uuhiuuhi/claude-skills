@@ -440,11 +440,38 @@ export function stopRecord(win, worstCode, label) {
   const w = { sigs: { ...(win?.sigs ?? {}) }, total: win?.total ?? 0, stops: win?.stops ?? 0 }
   if (worstCode == null) return { ...w, sigs: {}, stops: 0 } // 성공 — 스트릭 소거
   if (worstCode === 5 || isReviewPendingExit(worstCode)) return w // 한도는 날씨 · 리뷰 대기는 다음 편성 몫
+  if (worstCode === ENV_STOP) { w.sigs[ENV_STOP] = (w.sigs[ENV_STOP] ?? 0) + 1; return w } // 창 누적·같은 원인 횟수(stops)를 쓰지 않는다
   const sig = `${worstCode}|${label ?? ''}`
   w.sigs[sig] = (w.sigs[sig] ?? 0) + 1
   w.total += 1
-  w.stops = Math.max(...Object.values(w.sigs), 0) // 원격 명령 폴러(/status·/resume) 호환(stops = 최대 스트릭)
+  w.stops = Math.max(...Object.entries(w.sigs).filter(([k]) => k !== ENV_STOP).map(([, n]) => n), 0) // 원격 명령 폴러(/status·/resume) 호환(stops = 최대 스트릭)
   return w
+}
+/** 환경 정지(시험 일꾼이 못 뜸 · 2026-12-23) — 코드 실패가 아니라 PC 사정이라 배치 이름과 상관없이 따로 센다. 코드 실패 횟수는 안 쓰지만, 이어지면 이 상한에서 이 창을 쉰다. */
+export const ENV_STOP = 'environment'
+export const BREAKER_ENV_TOTAL = 4
+
+/** 배치 하나가 차단기에 무엇으로 세어지나 — {code, label}(code 0 = 완주) 또는 code ENV_STOP.
+ *  r.kind = 엔진 부기(exit-info)의 종류 · r.held = 그 배치에서 **앞서 보류된** 스토리 [{story, kind}] — 뒤 스토리가 한도(5)로 끝나도 앞의 정지는 센다. */
+export function breakerStop(r) {
+  const code = Number(r?.code), held = r?.held ?? []
+  if (code === 1 && r.kind === ENV_STOP) return { code: ENV_STOP, label: r.label }
+  if (code === 5 && held.length) return { code: held.every((h) => h.kind === ENV_STOP) ? ENV_STOP : 1, label: r.label }
+  return { code, label: r?.label }
+}
+/** 라운드 결과 전체 → 창 기록 — 종전처럼 라운드당 고장 1건을 세되, 환경 정지는 다른 고장을 가리지 않게 따로 한 번 센다. */
+export function recordRound(win, results) {
+  const stops = (results ?? []).map(breakerStop).filter((s) => s.code !== 0)
+  if (!stops.length) return stopRecord(win, null)
+  const rest = stops.filter((s) => s.code !== ENV_STOP)
+  const main = rest.find((s) => !isReviewPendingExit(s.code)) ?? rest[0]
+  const w = main ? stopRecord(win, main.code, main.label) : win
+  return rest.length < stops.length ? stopRecord(w, ENV_STOP) : w
+}
+/** 엔진 부기 중 「앞서 보류된 스토리」 — 감시자가 뒤 스토리의 한도(5)만 보고 앞의 구현자 기록 누락을 놓치지 않게 그 정지로 바꿔 읽는다. */
+export function unmaskHeldStop(info) {
+  const h = Number(info?.code) === 5 ? (info.held ?? []).find((x) => x.kind !== ENV_STOP) : null
+  return h ? { code: 1, kind: h.kind, story: h.story, stage: h.stage, why: h.why, at: info.at } : info
 }
 export const BREAKER_WINDOW_TOTAL = 4
 /** @param {{total?:number}} o 창 누적 백스톱 — auto.config.json `breaker.windowTotal`(기본 4). 스토리 단위 STOP 격리(2026-09-10)로
@@ -453,7 +480,7 @@ export function stopBlocked(win, { total = BREAKER_WINDOW_TOTAL } = {}) {
   if (!win) return false
   const cap = Number.isFinite(Number(total)) && Number(total) >= 2 ? Number(total) : BREAKER_WINDOW_TOTAL
   if ((win.total ?? 0) >= cap) return true // 창 백스톱
-  return Object.values(win.sigs ?? {}).some((n) => n >= 2)
+  return Object.entries(win.sigs ?? {}).some(([k, n]) => n >= (k === ENV_STOP ? BREAKER_ENV_TOTAL : 2))
 }
 
 /** 「워크트리 새로고침 중단」 연속 슬롯 스트릭 — 2026-10-06 19:30~10-08 11:30 슬롯 191회가 같은 이유로 멈추는 동안 알림 0건이었다.
@@ -572,12 +599,15 @@ export function limitRefundKeys(batchStories, commitFileLists) {
 /** 한도(exit 5) 무작업 배치의 스토리 키 — 라운드 안 **모든** exit 5 배치를 본다. 09-12 00:40 실사고: 「exit 5 는 다음 배치 계속」
  *  뒤로 한 라운드에 exit 5 배치가 10개씩 생기는데 환불은 worst(첫 고장) 하나만 해 나머지 9개가 「편성됐는데 무진전」으로 쌓였고,
  *  replan 단계가 든 배치는 헛돈 것도 회차 +1 로 세어 두 라운드 만에 7-4·7-6·8-4 가 「자율 한계」 사람 질문으로 빠졌다(한도는 날씨다).
- *  fileListsOf(result) 는 그 배치 베이스 이후 라운드 커밋의 파일 목록 — md 를 한 번이라도 만졌으면 환불하지 않는다. */
+ *  fileListsOf(result) 는 그 배치 베이스 이후 라운드 커밋의 파일 목록 — md 를 한 번이라도 만졌으면 환불하지 않는다.
+ *  (2026-12-23) 환경 정지도 고장이 아니라 PC 사정이라 같은 규칙으로 환불한다(무진전으로 쌓이면 고칠 코드가 없는데 재계획이 열린다).
+ *  같은 배치에서 앞서 **다른 까닭으로** 보류된 스토리(held)는 뒤 스토리의 한도에 묻어 환불하지 않는다. */
 export function limitNoWorkKeys(results, fileListsOf) {
   const keys = []
   for (const r of results ?? []) {
-    if (Number(r?.code) !== 5) continue
-    keys.push(...limitRefundKeys(r.stories ?? [], r.batchBase ? fileListsOf(r) : []))
+    if (Number(r?.code) !== 5 && breakerStop(r).code !== ENV_STOP) continue
+    const stopped = new Set((r.held ?? []).filter((h) => h.kind !== ENV_STOP).map((h) => h.story))
+    keys.push(...limitRefundKeys((r.stories ?? []).filter((k) => !stopped.has(k)), r.batchBase ? fileListsOf(r) : []))
   }
   return keys
 }
@@ -917,51 +947,22 @@ export function blockedProviderFromExit(info) {
   return info.provider === 'codex' ? 'codex' : info.provider === 'claude' ? 'claude' : null
 }
 
-/** 엔진 실행 일지(run-summary.log)에서 이 스토리의 구현 모델을 읽는다(순수 · 2026-12-23) — 추측이 아니라 엔진이 실행 때 적은 줄만 근거다.
- *  21-1 실사고: 구현 워커(opus)가 exit 0 으로 끝난 직후 커밋 가드가 멈춰 state.json 의 구현자 칸이 비었고, 마감 재검수가 12회 연속 헛돌았다.
- *  확실할 때만 돌려준다: ① 일지에 남은 이 스토리의 구현·수리 실행이 **전부 같은 모델** ② 마지막 실행이 exit 0(시간 초과·NO-OP 아님) ③ 모델 이름이 구체적(cli-default·codex:default 아님).
- *  하나라도 아니면 null — 어느 모델의 코드가 남았는지 모르는 것이다.
- *  @returns {{provider:string, model:string, at:string}|null} */
-export function implementerFromRunLog(text, story) {
-  const models = new Set()
-  let cur = null, last = null
-  for (const raw of String(text ?? '').split(/\r?\n/)) {
-    const m = /^\[([^\]]+)\] (.*)$/.exec(raw)
-    if (!m) continue
-    const [, at, line] = m
-    if (line.startsWith(`[${story}][`)) {
-      const s = /^\[(CLAUDE|CODEX)\]\[(?:DEV|REPAIR)\] start model=(\S+)/.exec(line.slice(story.length + 2))
-      if (s) { cur = { provider: s[1].toLowerCase(), model: s[2] }; models.add(s[2]); last = null }
-      continue
-    }
-    const x = /^\s+exit=(\S+)(.*?) log=(.+)$/.exec(line)
-    if (x && cur) {
-      const name = x[3].trim().split(/[\\/]/).pop()
-      if (name === `${story}-dev.log` || (name.startsWith(`${story}-dev-repair-`) && /^\d+\.log$/.test(name.slice(`${story}-dev-repair-`.length)))) {
-        last = x[1] === '0' && !x[2].trim() ? { ...cur, at } : null
-        cur = null
-      }
-      continue
-    }
-    if (line.startsWith(`✖ NO-OP STOP — [${story}] dev`)) last = null
-  }
-  if (cur || !last || models.size !== 1 || /default$/.test(last.model) || last.model.startsWith('codex') !== (last.provider === 'codex')) return null
-  return last
-}
-
-/** 마감 재검수를 열어도 구현자 기록이 없어 멈출 스토리인가 — 엔진(ensureImplementer)과 **같은 근거**를 같은 순서로 본다(편성기용 · 순수).
- *  @param {{state?:object, manifest?:object|null, runLog?:()=>string, story:string}} o runLog 는 앞의 둘에 없을 때만 읽는다 */
-export function implementerMissing({ state = {}, manifest = null, runLog = () => '', story }) {
-  if (state?.workers?.[`${story}::dev`]?.model || manifest?.workers?.dev?.model) return false
-  return !implementerFromRunLog(runLog(), story)
+/** 구현자 증거(순수 · 엔진·편성기 공용) — 구현 단계가 성공한 직후 엔진이 직접 적은 기록만이다(workers 와 done 둘 다 · 완주 판정 T6 이 읽는 칸과 같다). 없으면 null.
+ *  (2026-12-23) 실행 일지에서 되살리거나 감시자가 채운 기록은 증거가 아니다 — 일지의 exit 0 뒤에 그 변경이 되돌려졌을 수 있고, 옛 감시자는 근거가 없으면 opus 로 채웠다.
+ *  감시자 기록은 2026-09-22 도입 때부터 전부 provenance watchdog-restore 라 가려진다. 사람이 확인해 적은 conductor-restore 는 남긴다.
+ *  증거가 없으면 채우지 않는다: 편성기가 다시 구현하게 열거나(full) 그 스토리만 보류한다(guarded). */
+const NOT_IMPLEMENTER_EVIDENCE = new Set(['watchdog-restore', 'run-log'])
+export function implementerRecord(state, story) {
+  const k = `${story}::dev`, w = state?.workers?.[k]
+  return w?.model && state?.done?.[k] && !NOT_IMPLEMENTER_EVIDENCE.has(w.provenance) ? w : null
 }
 
 /** 감시자 「구현자 기록 부재」 서명을 슬롯 출력에서 되살린다(순수).
  *  엔진은 exit 5 와 함께 exit-info.json(why: missing implementation provenance)을 남기지만 그 부기는 러너 본 폴더가 아니라
  *  실행 폴더에 남거나 다음 스토리 부기에 덮여, 감시자는 「- **중단(exit 5)**: 마감 재검수 — <제목>」 한 줄만 서명으로 봤다 —
  *  플레이북 정규식이 그 줄에서 원인 문구를 못 찾아 12시간 넘게 복원이 돌지 않았다(2026-11-15 4-74 실사고).
- *  마지막 슬롯(`워크트리 기준:` 줄 이후)의 마지막 중단 줄(exit 1 — 2026-12-23 부터 한도 5 와 분리 · 옛 엔진은 5) 바로 앞(같은 스토리 구간)에 엔진의
- *  「⏸ [<키>] review: 실제 구현자 모델 기록이 없어 …」 줄이 있으면 그 스토리 키를 돌려준다. 없으면 null. */
+ *  마지막 슬롯(`워크트리 기준:` 줄 이후)의 마지막 중단 줄(exit 1 — 2026-12-23 부터 한도 5 와 분리 · 옛 엔진은 5) 앞, **같은 배치 안**에 엔진의
+ *  「⏸ [<키>] review: 실제 구현자 모델 기록이 없어 …」 줄이 있으면 그 스토리 키를 돌려준다(뒤 스토리가 한도로 끝나도 앞의 보류를 찾는다). 없으면 null. */
 export function provenanceStopFromSlots(lines = []) {
   const arr = Array.isArray(lines) ? lines : []
   let from = 0
@@ -970,31 +971,11 @@ export function provenanceStopFromSlots(lines = []) {
   for (let i = arr.length - 1; i >= from; i--) if (/\*\*중단\(exit \d+\)\*\*/.test(arr[i])) { stop = i; break }
   if (stop < 0 || !/\*\*중단\(exit [15]\)\*\*/.test(arr[stop])) return null
   for (let i = stop - 1; i >= from; i--) {
-    if (/^─+ STORY /.test(arr[i]) || /\*\*중단\(exit \d+\)\*\*/.test(arr[i])) return null
+    if (/^- (?:완주|⏳ 리뷰 대기\(exit \d+[^)]*\)|\*\*중단\(exit \d+\)\*\*):/.test(arr[i]) && !/\(병렬 /.test(arr[i])) return null // 앞 배치의 결과 줄(병렬 스토리별 줄은 같은 배치)
     const m = /^⏸ \[([^\]]+)\] review: 실제 구현자 모델 기록이 없어/.exec(arr[i])
     if (m) return { story: m[1] }
   }
   return null
-}
-
-/** 구현자 기록 복원(감시자 플레이북 「구현자 기록 부재」 · 엔진 ensureImplementer 공용 · 순수 · st 를 직접 고친다) — who 는 implementerFromRunLog 가 읽은 것만 넘긴다.
- *  검증 매니페스트는 `workers[<story>::dev]` **와** `done[<story>::dev]` 가 둘 다 있어야 dev 구현자를 싣는다
- *  (auto-story-pipeline finalizeManifest · `actual && isDone`). workers 만 복원하면 다음 마감 재검수가 T6 「구현자 기록 없음」으로
- *  또 선다(2026-10-11 실사고). 있는 칸은 건드리지 않고 없는 칸만 같은 시각(at)으로 채운다. 반환 added = 새로 적은 칸 이름. */
-export function restoreDevProvenance(st, story, who, at, provenance = 'watchdog-restore') {
-  st.workers ??= {}
-  st.done ??= {}
-  const key = `${story}::dev`
-  const added = []
-  if (!st.workers[key]?.model) {
-    st.workers[key] = { ...who, at, provenance, note: '복원 — 엔진 실행 일지(run-summary.log)의 구현 실행 기록에서 읽음' }
-    added.push('workers')
-  }
-  if (!st.done[key]) {
-    st.done[key] = at
-    added.push('done')
-  }
-  return { key, added, worker: st.workers[key] }
 }
 
 // ── 오케스트레이터 모델 사다리 (👤 2026-09-04 「사다리(fable→opus)를 정본에 넣기 진행해줘」) ─────────────

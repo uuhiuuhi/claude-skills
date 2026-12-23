@@ -31,7 +31,8 @@ import {
   MOCKUP_GATE_DEFAULT, openFindings, isHumanGateLine,
   readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction, foreignWait, foreignWaitText,
 } from './story-ledger.mjs'
-import { foreignJudge } from './runtime/review-scope.mjs'
+import { foreignJudge, setNoDeferPaths } from './runtime/review-scope.mjs'
+import { refreshFindings } from './runtime/story-writes.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
 import { buildDag, parseDependsOn, shortKey as shortOf, validatePlan } from './plan-dag.mjs'
@@ -141,14 +142,12 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (/^not-run/.test(String(engineLedger?.reviews?.[key]?.result?.result ?? ''))) return true
     return !(Number.isFinite(reviewAt) && reviewAt >= devAt)
   }
-  // (2026-12-23 BarosOne 21-1) 구현자 기록이 없는 스토리를 검토만으로 편성하면 엔진이 매번 멈춘다(12회 반복) — 엔진과 같은 근거(원장 · 검증 매니페스트 · 실행 일지)로 미리 본다.
+  // (2026-12-23 BarosOne 21-1) 구현자 기록이 없는 스토리를 검토만으로 편성하면 엔진이 매번 멈춘다(12회 반복) — 엔진과 같은 판정(implementerRecord)으로 미리 본다.
   // 원장 파일 자체가 없으면(엔진을 한 번도 안 돌린 저장소) 판단하지 않고 엔진에 맡긴다.
-  let runLogText = null
   const hasLedger = existsSync(join(ART, 'auto-pipeline-logs', 'state.json'))
-  const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && RULES.implementerMissing({
-    state: engineLedger, manifest: readJson(join(ART, 'auto-pipeline-logs', `${key}-verification.json`)), story: key,
-    runLog: () => (runLogText ??= readIf(join(ART, 'auto-pipeline-logs', 'run-summary.log')) ?? ''),
-  })
+  const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && !RULES.implementerRecord(engineLedger, key)
+  setNoDeferPaths(cfg.autonomy?.noDeferPaths)
+  const deferredText = readIf(join(ART, 'deferred-work.md')) ?? ''
   const sprintText = readIf(join(ART, 'sprint-status.yaml'))
   // (2026-12-23 BarosOne 22-7) 다른 스토리로 넘긴 high·5범주 지적은 담당이 확인될 때까지 원 스토리에 열린 채 남는다 — 엔진과 같은 판정기로 본다.
   const storyText = new Map()
@@ -158,14 +157,11 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     return text === null ? null : { key, file: `_bmad-output/implementation-artifacts/${key}.md`, text }
   }
   const foreignWaitFor = (key, text) => foreignWait(text, foreignJudge({ story: key, ownKey: key, ownText: text, sprintText, readStory: readStoryFor }))
-  /** 열린 것이 이관 확인 대기뿐이고 담당이 아직 확인되지 않았으면 제외한다(true) — 개발도 재검토도 이것을 못 푼다. 담당이 확인되면 다음 편성이 마감 재검수로 다시 연다. */
+  /** 열린 것이 **담당을 못 찾은** 지적뿐이면 제외하고 사람 확인 자리에 올린다(true · ③ 사람 몫) — 개발도 재검토도 이것을 못 푼다. 담당이 확인되면 다음 편성이 마감 재검수로 다시 연다.
+   *  담당이 있는 것이 하나라도 섞였으면 먼저 편성한다 — 엔진이 그것부터 담당에게 넘기고(검토 워커 없이) 나머지만 남긴다. */
   const heldOut = (key, wait) => {
-    const stuck = wait?.only ? wait.held.filter((f) => f.verdict.kind !== 'ready') : []
-    if (!stuck.length) return false
-    const why = '담당을 못 찾아 완료가 막힌 지적 ' + stuck.length + '건(이관 확인 대기): ' + foreignWaitText(stuck) + ' (개발·재검토로 풀리지 않음 — 담당 스토리가 확인되면 자동 편성)'
-    exclude(key, why, 1, { waitOn: [...new Set(stuck.flatMap((f) => f.verdict.candidates).map(shortOf))] })
-    // 조용히 오래 남지 않게 사람 확인 자리(human-gates.json · 「내가 할 일 뭐야」)에도 올린다 — 푸는 길 = 그 파일을 미완 스토리 하나의 File List 에 적는다.
-    humanGates.push({ key, type: 'question', cls: 1, text: why + ' · 푸는 길: 그 파일을 맡을 미완 스토리 하나의 File List 에 적기(없으면 새 스토리 등재)' })
+    if (!wait?.only || wait.held.some((f) => f.verdict.kind === 'ready')) return false
+    gateOut(key, 'question', '담당을 못 찾아 완료가 막힌 지적 ' + wait.held.length + '건(이관 확인 대기): ' + foreignWaitText(wait.held) + ' · 푸는 길: 그 파일을 맡을 미완 스토리 하나의 File List 에 적기(없으면 새 스토리 등재) — 담당이 확인되면 자동 편성', 3)
     return true
   }
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''
@@ -388,7 +384,9 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (/⏸|이연 확정/.test(section)) return exclude(r.key, 'epics 이연 확정 문언(⏸) — 편성 제외(규칙 1)'), null
     const fileWaitOn = waitKeys.filter((k) => !depMet(k, r.key))
     if (fileWaitOn.length) return exclude(r.key, '① 선행 대기(같은 파일): ' + fileWaitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn: fileWaitOn }), null
-    const text = readIf(join(ART, r.key + '.md'))
+    const raw = readIf(join(ART, r.key + '.md'))
+    // 원장에서 이 스토리 몫으로 넘어온 열린 지적·옛 「소유 미상」을 넣어 센다 — 엔진이 이 스토리를 시작할 때 파일에 적는 것과 같은 함수(여기서는 메모리에서만)
+    const text = raw === null ? null : refreshFindings(raw, { key: r.key, ledger: deferredText }).text
     if (AUTO) return judgeAuto(r, section, text)
     if (text === null) {
       const gate = mockupGateOk(section, r.key, verdicts, gateCfg)

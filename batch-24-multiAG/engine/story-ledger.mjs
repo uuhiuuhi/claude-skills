@@ -15,7 +15,7 @@
 // P1 예고(구조화 필드): 신규 기록은 자유문장 해석 대신 `status/type/severity/human_gate/
 // defer_allowed` 필드를 함께 적고, 이 파서가 「필드가 있으면 필드 우선 · 없으면 종전
 // 문장 해석 폴백」으로 읽는다 — 기존 963건 일괄 변환은 하지 않는다(래칫).
-import { FOREIGN_MARK_RE, foreignIsMine, isGuardedFinding, violatesOwnAc } from './runtime/review-scope.mjs'
+import { FOREIGN_MARK_RE, MARK_PATH_SRC, foreignIsMine, isGuardedFinding, violatesOwnAc } from './runtime/review-scope.mjs'
 
 /**
  * 열린 findings 를 센다 — ⚠️ **표기 흔들림을 흡수해야 한다**.
@@ -44,6 +44,7 @@ export function findingContinuation(lines, i, to = lines.length) {
   return cont
 }
 
+const FOREIGN_LINE_RE = new RegExp('^[ \\t]*- \\[ \\] [*_]{0,2}\\[Review\\]\\[(Patch|Decision)\\].*?\\[다른 스토리 소관:(?:[ \\t]*' + MARK_PATH_SRC + '\\])?')
 /** 아직 닫히지 않은 「다른 스토리 소관」 지적 중 완료를 막는 것들(펜스 밖) — {i, tag, path, line, full, guarded}. 경로가 없거나 표식이 덜 닫힌 줄도 센다(path '').
  *  high·5범주(guarded) + 심각도와 상관없이 합격 조건(AC) 위반이라고 적힌 것(2026-12-23 2차 — 누구의 AC 인지는 스토리 키를 아는 판정기가 가른다). */
 export function openGuardedForeign(text) {
@@ -54,7 +55,7 @@ export function openGuardedForeign(text) {
   lines.forEach((line, i) => {
     const f = fenceStep(fence, line); fence = f.state
     if (f.toggled || fence) return
-    const m = /^[ \t]*- \[ \] [*_]{0,2}\[Review\]\[(Patch|Decision)\].*?\[다른 스토리 소관:(?:[ \t]*([^\]]*)\])?/.exec(line)
+    const m = FOREIGN_LINE_RE.exec(line)
     if (!m) return
     const full = [line, ...findingContinuation(lines, i)].join('\n')
     const guarded = isGuardedFinding(line, full)

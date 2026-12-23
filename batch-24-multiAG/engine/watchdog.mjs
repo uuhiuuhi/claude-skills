@@ -29,8 +29,8 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, implementerFromRunLog, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, restoreDevProvenance, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
-import { dirtyPaths, parsePorcelainZ, preserveRunReport, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent, unmaskHeldStop } from './runner-rules.mjs'
+import { dirtyPaths, parsePorcelainZ, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
 const has = (k) => args.includes(k)
@@ -100,7 +100,7 @@ function pruneEvidence() {
 
 // ── 1. 진단 ───────────────────────────────────────────────────────────────────────────────
 const wd = readJson(WD_STATE, { repeats: {}, fixed: {}, gated: {}, lastRoundAt: null })
-const exitInfoRaw = readJson(join(LOGS, 'exit-info.json'))
+const exitInfoRaw = unmaskHeldStop(readJson(join(LOGS, 'exit-info.json')))
 // exit 8(리뷰 대기·회수 대기)은 정지가 아니라 다음 편성의 몫 — 반복으로 세면 정상 왕복(마감 재검수↔회수)에 진단 세션을 부른다(2026-09-10 회수 대기 도입과 함께).
 const exitInfoBase = exitInfoRaw && Number(exitInfoRaw.code) === 8 ? null : exitInfoRaw
 const LOCK_PATH = join(STATE_DIR, 'runner.lock')
@@ -174,7 +174,8 @@ log(`진단 — task=${taskState || '?'}(${taskInfo || '-'}) lock=${lock}${lockD
 // 한도(날씨) 서명 — 엔진 exit 5 의 라우팅 차단(no eligible model · shared cooldown)·429·한도는 대기가 답이다(러너도 차단기에서 뺀다).
 // 09-12 00:20 실사고: 주간 한도 중 9-4 create 「no eligible model; shared cooldown applies」 반복 2회를 「플레이북 밖」으로 판정해 헛 Claude 진단(exit 1) + 오경보.
 const WEATHER_RE = /rate limit|429|limit reached|한도|spend|usage|no eligible model|shared cooldown|cooldown applies/i
-const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || Number(exitInfo?.code) === 5 && /routing-blocked/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
+// 환경 정지(시험 일꾼이 못 뜸)도 고칠 것이 없다 — 되풀이의 상한은 러너 차단기(BREAKER_ENV_TOTAL)가 맡는다(차단기 서명 breaker| 는 여기 걸리지 않는다).
+const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || sig.split('|')[2] === ENV_STOP || Number(exitInfo?.code) === 5 && /routing-blocked/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
 const triedRecently = (sig) => { const t = wd.fixed[sig]; return Boolean(t && !t.done && t.at && (Date.now() - Date.parse(t.at)) < RETRY_AFTER_MIN * 60000) }
 // 하향 동기 충돌은 ✖ STOP 이 아니라 「이 라운드 휴면」 + 정상 종료로 보인다(2026-09-22 실사고) —
 // 러너가 일을 한 건도 못 받고 30분마다 잠만 자는 상태를 따로 잡는다.
@@ -212,26 +213,8 @@ const PLAYBOOK = [
   {
     name: '구현자 기록 부재(provenance-missing · missing implementation provenance)',
     match: (s) => /missing implementation provenance|구현자 모델 기록/.test(s),
-    fix: () => {
-      const story = exitInfo?.story; if (!story) return '스토리 미상'
-      const p = join(LOGS, 'state.json'); const st = readJson(p, { done: {}, workers: {} })
-      // 매니페스트는 workers 와 done 이 둘 다 있어야 구현자를 싣는다 — workers 만 복원하면 T6 에서 또 선다(2026-10-11 실사고).
-      // 구현자를 추측하지 않는다(2026-12-23) — 종전엔 스토리 본문 낱말로 고르고 없으면 opus 로 채웠다. 엔진 실행 일지에서 확실히 읽히는 것만 적는다.
-      let runLog = ''
-      try { runLog = readFileSync(join(LOGS, 'run-summary.log'), 'utf8') } catch { /* 일지 없음 = 근거 없음 */ }
-      const seen = implementerFromRunLog(runLog, story)
-      if (!seen) return '엔진 실행 일지에 확실한 구현자 근거 없음 — 채우지 않음(편성기가 다시 구현해 기록을 만들거나 그 스토리만 뺀다)'
-      const who = { provider: seen.provider, model: seen.model }
-      const { key: K, added, worker } = restoreDevProvenance(st, story, who, now().toISOString())
-      if (!added.length) return `이미 기록 있음(workers+done) ${JSON.stringify(worker).slice(0, 80)}`
-      if (DRY) return `(리허설) state.json workers+done[${K}] 복원 + 보존 커밋`
-      writeFileSync(p, JSON.stringify(st, null, 2))
-      // 고친 state.json 을 미커밋으로 두면 다음 슬롯의 worktree-refresh 가 「unfinished changes」로 시작을 거부한다(2026-11-01 00:50 실사고).
-      // state.json 한 파일만 러너 갈래(auto/*)에 커밋한다 — 푸시는 러너가 한다.
-      const kept = preserveRunReport({ cwd: RUNNER, logDir: p, message: `chore(batch): 감시자 복원분 보존 — ${story} 구현자 기록(${worker.provider}/${worker.model})` })
-      const keptText = kept.committed ? `보존 커밋 ${kept.committed.slice(0, 8)}` : `보존 커밋 안 됨(${kept.failed ?? kept.skipped})`
-      return `state.json workers+done[${K}] 확인 — 새로 적은 칸 ${added.join('+')} · 구현자 ${worker.provider}/${worker.model} · ${keptText}`
-    },
+    // 감시자는 구현자를 채우지 않는다(2026-12-23) — 종전엔 스토리 본문 낱말이나 기본값 opus 로, 그다음엔 실행 일지로 채웠는데 어느 쪽도 지금 코드의 구현자를 증명하지 못한다.
+    fix: () => '구현자 기록은 채우지 않음 — 다음 편성이 다시 구현해 새 기록을 만들거나(full) 그 스토리만 뺀다(guarded)',
   },
   {
     name: '런타임 핀 불일치(tracked tooling differs from reviewed runtime pin)',
@@ -462,7 +445,7 @@ function claudeDiagnose(signatureText) {
     `당신은 ${PROJECT} 24시간 러너의 **감시자 진단 세션**입니다(사람은 자리에 없습니다). 러너가 같은 이유로 반복 정지했는데 플레이북에 없는 원인입니다. 원인을 찾아 **상태·설정 파일 수준에서** 고치고, 고칠 수 없으면 왜인지와 사람이 할 일을 적으세요.`,
     `정지 부기: ${signatureText}`,
     `보세요: ${join(LOGS, 'exit-info.json')} · ${join(LOGS, 'night-last-run.md')} · ${join(STATE_DIR, 'slots.log')} 끝 300줄 · 최근 증거 폴더 ${join(STATE_DIR, 'archive')} 최신 · 메모리 ${MEMORY_MD}(있으면 · 러너 정지 실사례: 핀 불일치 · dirty 워크트리 · codex 판 · 429 · 구현자 기록).`,
-    `허용: ${STATE_DIR} 안의 상태 파일 · ${LOGS} 의 state.json · 러너 클론 auto.config.json 1줄 · runtime-pin 재기록 · codex 재설치 · git stash/branch 로 잔여물 보존. 금지: 앱 코드 수정 · main 머지 · 배포 · 운영 DB · 외부 발송 · 엔진(claude-skills) 수정.`,
+    `허용: ${STATE_DIR} 안의 상태 파일 · ${LOGS} 의 state.json · 러너 클론 auto.config.json 1줄 · runtime-pin 재기록 · codex 재설치 · git stash/branch 로 잔여물 보존. 금지: state.json 의 구현자 기록(workers) 채우기 · 앱 코드 수정 · main 머지 · 배포 · 운영 DB · 외부 발송 · 엔진(claude-skills) 수정.`,
     `끝나면 ${out} 에 「원인 / 조치 / 남은 사람 몫」 3절로 적고, 조치했으면 마지막 줄에 FIXED, 못 했으면 UNFIXED 라고 쓰세요.`,
   ].join('\n')
   const r = spawnSync('claude', ['-p', '--model', 'opus', '--permission-mode', 'acceptEdits', '--max-turns', '40', prompt], { cwd: PROJECT_DIR, encoding: 'utf8', shell: true, timeout: 25 * 60 * 1000 })

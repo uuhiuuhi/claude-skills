@@ -246,7 +246,7 @@ describe('[codex] 리뷰 결과 렌더 — 원장 형식 계약(story-ledger 파
   it('열린 patch/decision 은 `- [ ]` · defer/optional 은 `- [x]` + ⏭️(래칫 통과) · 한 줄로 접힘', () => {
     const lines = r.block.split('\n')
     assert.ok(lines[0].startsWith('### Review Findings — Codex 교차리뷰 (2026-09-02 · 7차 · codex exec · gpt-5.6-sol)'))
-    assert.ok(lines.some((l) => l === '- [ ] [Review][Decision] 정책 갈림 — 무엇을 택할지'))
+    assert.ok(lines.some((l) => l === '- [ ] [Review][Decision][medium] 정책 갈림 — 무엇을 택할지'))
     assert.ok(lines.some((l) => l === '- [ ] [Review][Patch][high] 경계 누락 [src/a.ts:10] — 첫 줄 둘째 줄 (근거: if (x))'))
     assert.ok(lines.some((l) => l.startsWith('- [x] [Review][Defer] 원래 있던 것 [src/b.ts] — ⏭️ deferred, pre-existing')))
     assert.ok(lines.some((l) => l.startsWith('- [x] [Review][Optional] 취향 — ⏭️ optional')))

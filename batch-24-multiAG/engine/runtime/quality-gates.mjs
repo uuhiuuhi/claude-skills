@@ -226,7 +226,10 @@ function tryFingerprint(fingerprintCode, root) {
   return { error: String(error?.message ?? error) };
 }
 
-export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 'worker', execute = executeGate, fingerprintCode = fingerprint } = {}) {
+// `unstarted` ([{gate, file}] · repo-relative) = test files whose Vitest worker could not start in an earlier run of this story. A result is `ready`
+// (and cacheable, and usable from cache) only when each of them has a passing line in this output — otherwise a green rerun that silently skipped the
+// file was cached as ready and a resumed story passed without ever running it (2026-12-23).
+export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 'worker', execute = executeGate, fingerprintCode = fingerprint, unstarted = [] } = {}) {
   const started = Date.now(), changes = collectChanges(root, base), fp = tryFingerprint(fingerprintCode, root);
   if (fp.error) return { schema: QUALITY_SCHEMA, generatedAt: new Date().toISOString(), phase, base: changes.base, codeFingerprint: null, gates: [], verdict: 'not-verified', why: fp.error, durationMs: Date.now() - started };
   const before = fp.value;
@@ -243,11 +246,15 @@ export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 
   const result = { schema: QUALITY_SCHEMA, generatedAt: new Date().toISOString(), phase, base: changes.base, codeFingerprint: before, risk, apiSurface: surface, integrity, testEvidence: { ...tests, result: testResult, why }, gates: [], verdict: 'not-verified' };
   const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', windowsHide: true }).stdout?.trim();
   result.commit = commit;
+  // The gate sources are part of the key, so every cache entry written before a change to them is a miss (old entries are never migrated).
   const version = ['./quality-gates.mjs', './quality-rules.mjs', './completion-rules.mjs', './api-surface.mjs', '../runner-rules.mjs'].map(p => readFileSync(new URL(p, import.meta.url), 'utf8')).join('\n');
   const cacheKey = createHash('sha256').update(JSON.stringify({ version, environment: { node: process.version, platform: process.platform, arch: process.arch }, commit, before, base: changes.base, diff: changes.diff, scripts: pkg.scripts, config, phase })).digest('hex');
   const cachePath = resolve(root, '_bmad-output/implementation-artifacts/auto-pipeline-logs/quality-cache', `${cacheKey}.json`);
+  const unproven = policy => unstarted.filter(u => !ranAndPassed(policy, u, root));
   const finish = () => {
     result.durationMs = Date.now() - started;
+    const left = result.verdict === 'ready' ? unproven(result) : [];
+    if (left.length) Object.assign(result, { verdict: 'not-verified', why: 'environment: no passing line for test files that could not start earlier', unproven: left });
     const clean = deepRedact(result);
     if (clean.verdict === 'ready') { mkdirSync(dirname(cachePath), { recursive: true }); writeFileSync(cachePath, JSON.stringify(clean) + '\n'); }
     return clean;
@@ -265,7 +272,7 @@ export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 
     if (hasCode && phase !== 'landing' && (cached.testEvidence?.result !== 'pass' || cached.executedTests?.result !== 'pass' || c.minimum !== MIN_COVERAGE)) return false;
     return phase === 'landing' || ((!risk.api || cached.api?.result === 'pass') && (!risk.authDb || cached.authorization?.result === 'pass'));
   };
-  try { const cached = JSON.parse(readFileSync(cachePath, 'utf8')); if (validCache(cached)) return { ...cached, cacheHit: true, durationMs: Date.now() - started }; } catch { /* missing/invalid cache is a miss */ }
+  try { const cached = JSON.parse(readFileSync(cachePath, 'utf8')); if (validCache(cached) && !unproven(cached).length) return { ...cached, cacheHit: true, durationMs: Date.now() - started }; } catch { /* missing/invalid cache is a miss */ }
   if (risk.category === 'docs') { result.verdict = 'ready'; result.coverage = { result: 'not-required', reason: 'documents/comments/static resources only' }; return finish(); }
   const plan = gatePlan(pkg.scripts ?? {}, risk, phase, { alwaysGates: config.alwaysGates });
   if (!hasCode || phase === 'landing') { const index = plan.findIndex(g => g.name === 'coverage'); if (index >= 0) plan.splice(index, 1); result.coverage = { result: 'pass', percent: null, reason: phase === 'landing' ? 'worker coverage verified before landing' : 'no changed implementation lines', mode: 'changed-lines-and-branches' }; }
@@ -369,7 +376,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const arg = (key, fallback) => { const i = process.argv.indexOf(key); return i < 0 ? fallback : process.argv[i + 1]; };
   const output = arg('--out', '_bmad-output/implementation-artifacts/auto-pipeline-logs/quality-gates.json');
   try {
-    const report = await runQuality({ base: arg('--base', 'HEAD'), phase: arg('--phase', 'worker') });
+    const unstartedFile = arg('--unstarted', '');
+    const report = await runQuality({ base: arg('--base', 'HEAD'), phase: arg('--phase', 'worker'), unstarted: unstartedFile ? JSON.parse(readFileSync(unstartedFile, 'utf8')) : [] });
     const p = contained(process.cwd(), output); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, JSON.stringify(report, null, 2) + '\n');
     console.log(`quality ${report.verdict} (${report.durationMs}ms) ${p}`); process.exitCode = report.verdict === 'ready' ? 0 : 1;
   } catch (e) { console.error(`quality not-verified: ${e.message}`); process.exitCode = 1; }

@@ -17,8 +17,43 @@ export const FOREIGN_MARK_RE = /\[다른 스토리 소관:/
 export const NO_DEFER_RE = /(보안|권한|인가|인증|RLS|policy|정책 우회|세션|토큰|비밀번호|개인정보|마스킹|연락처|주민|데이터 손실|유실|삭제 복구|복구 불가|백업|결제|청구|금액|과금|외부 발송|발송|배포|deploy|마이그레이션 롤백|security|privacy|PII|data loss|billing|payment)/i
 /** 리뷰어 표식: 지시문이 5범주 지적에 [5범주]([guard]·[no-defer] 동의어)를 붙이게 한다 — 표식이 있으면 심각도 무관 유지. */
 export const GUARD_TAG_RE = /\[(5범주|guard|no-defer)\]/i
-/** 이관으로 사라지면 안 되는 지적인가 — line = 지적 첫 줄 · full = 이어지는 줄까지 포함한 전문. */
-export const isGuardedFinding = (line, full = line) => /\[(?:high|critical)\]/i.test(line) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)
+/** 5범주 경로 — 문구와 무관하게 민감 영역 파일을 가리키면 지킨다(엔진 기본 + autonomy.noDeferPaths). 꼬리 이월(review-tail)과 이관 판정이 같은 것을 쓴다.
+ *  경로 토큰만 본다(본문 단어가 아니라) — "session" 같은 낱말이 산문에 있어도 경로가 아니면 안 잡힌다(과잉 유지로 꼬리 정책을 무력화하지 않게). */
+export const NO_DEFER_PATH_DEFAULT_RE = /(^|[/\\])(supabase|migrations?|auth|login|session|rls|polic(?:y|ies)|permissions?|roles?|billing|invoices?|payments?|charges?|청구|결제|vault|notify|notifications?|outbox|mail|sms|telegram|webhooks?|dispatch|deploy|wrangler|workflows|backup|restore|purge|secrets?|credentials?)(?=[/\\.\-_]|$)|(^|[/\\])\.env(?:\.|$)|\.(?:sql|pem|key)$/i
+// 경로 토큰 — 허용 문자(유니코드 글자·숫자·_ . - / \)의 연속을 **한 번의 선형 스캔**으로 자른 뒤(Codex 2차 M1: 구분자 없는 4만 자에서 1.9초 → 선형),
+// ① 구분자(/ 또는 \)가 든 것은 경로 ② 구분자 없는 점 토큰은 **위치 표기 안([…]·백틱)** 이거나 점파일(.env)이거나 알려진 파일 확장자일 때만 경로다 —
+// `notifications.length`·`session.duration` 같은 산문 멤버식은 경로가 아니다(Codex 2차 M2). 따옴표·괄호·백틱은 문자 클래스 밖이라 자동 제외(1차 M3).
+const RUN_RE = /[\p{L}\p{N}_.\-/\\]+/gu
+const FILE_EXT_RE = /^(?:[cm]?[jt]sx?|sql|toml|jsonc?|ya?ml|md|env|sh|ps1|bat|cmd|py|rb|go|rs|java|kt|cs|php|tsv|csv|txt|html?|css|scss|svg|pem|key|crt|cer|p12|pfx|lock|cfg|ini|conf|properties|xml|gradle|dockerfile)$/i
+export function pathTokens(text) {
+  const src = String(text); const out = []
+  for (const m of src.matchAll(RUN_RE)) {
+    const raw = m[0]; const s = raw.replace(/[.,;:]+$/, '')
+    if (s.length < 2 || /^\.{1,2}$/.test(s)) continue
+    if (/[/\\]/.test(s)) { out.push(s); continue }
+    const dot = s.lastIndexOf('.'); if (dot < 0) continue
+    const before = src[m.index - 1] ?? '', after = src[m.index + raw.length] ?? ''
+    const inRef = before === '[' || before === '`' || after === ']' || after === '`'
+    if (inRef || s.startsWith('.') || FILE_EXT_RE.test(s.slice(dot + 1))) out.push(s)
+  }
+  return out
+}
+export function buildNoDeferPathRes(extra = []) {
+  const res = [NO_DEFER_PATH_DEFAULT_RE]
+  for (const s of Array.isArray(extra) ? extra : []) { try { res.push(new RegExp(String(s), 'i')) } catch { /* 잘못된 정규식은 무시(설정 오류가 밤을 세우지 않게) */ } }
+  return res
+}
+let guardPathRes = buildNoDeferPathRes()
+/** 이 프로세스의 프로젝트 경로 설정(autonomy.noDeferPaths) — 엔진·편성기가 시작할 때 한 번 준다. 계수기(openFindings)를 부르는 곳이 여럿이라 인자로 나르지 않는다. */
+export const setNoDeferPaths = (extra) => { guardPathRes = buildNoDeferPathRes(extra) }
+export const pathGuarded = (full, res = guardPathRes) => pathTokens(full).some((p) => res.some((re) => re.test(p)))
+
+const MINOR_RE = /\[Review\]\[(?:Patch|Decision)\][*_]{0,2}[ \t]*\[(?:medium|low)\]/i
+/** 이관으로 사라지면 안 되는 지적인가 — line = 지적 첫 줄 · full = 이어지는 줄까지 포함한 전문.
+ *  심각도 자리에 medium·low 라고 적힌 것만 덜 중요하다 — 심각도를 알 수 없으면 중요한 쪽으로 본다(2026-12-23). */
+export const isGuardedFinding = (line, full = line) => !MINOR_RE.test(line) || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full) || pathGuarded(full)
+/** 표식 안 경로 — 대괄호가 든 동적 경로(`src/app/items/[id]/route.ts` · `[[...slug]]`)도 끝까지 읽는다. */
+export const MARK_PATH_SRC = '((?:[^\\[\\]]|\\[(?:[^\\[\\]]|\\[[^\\[\\]]*\\])*\\])*)'
 
 const INACTIVE = new Set(['done', 'backlog', 'deferred'])
 const normPath = (p) => String(p ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
@@ -109,7 +144,7 @@ export function activeOwners({ sprintText, story = '', ownKey = '', readStory, a
     if (!r || r.text == null) continue
     const entries = parseFileListLoose(r.text) ?? []
     if (r.file) entries.push(normPath(r.file)) // 그 스토리의 md 자체도 그 스토리 소유다
-    if (entries.length) owners.push({ key: r.key ?? key, entries, status })
+    if (entries.length) owners.push({ key: r.key ?? key, entries, status, text: r.text })
   }
   return owners
 }
@@ -151,10 +186,11 @@ const markPaths = (path) => String(path ?? '').split(/\s+·\s+|,\s*|\s+및\s+/)
 
 /**
  * 이관 판정기(순수) — 스토리 목록은 처음 쓸 때 한 번만 읽는다. ac = AC 위반이라 심각도와 상관없이 이관으로 닫지 않는다.
- * @param {{story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, readStory:(key:string)=>({key?:string,file?:string,text:string}|null)}} o
- * @returns {(f:{path:string, full:string})=>{kind:'own'|'ready'|'wait', owner:string, why:string, candidates:string[], ac?:boolean}}
+ * busy = 지금 다른 작업 폴더에서 함께 도는 스토리들 — 그 스토리는 이번에 적는 접수를 못 보고 완료될 수 있어 넘기지 않는다(다음 편성이 넘긴다).
+ * @param {{story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, busy?:string[], readStory:(key:string)=>({key?:string,file?:string,text:string}|null)}} o
+ * @returns {(f:{path:string, full:string})=>{kind:'own'|'ready'|'wait', owner:string, why:string, candidates:string[], ac?:boolean, ownerText?:string}}
  */
-export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintText = null, readStory }) {
+export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintText = null, busy = [], readStory }) {
   const own = parseFileListLoose(ownText) ?? []
   let owners = null
   const allOwners = () => (owners ??= activeOwners({ sprintText, story, ownKey, readStory, active: () => true }))
@@ -165,16 +201,18 @@ export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintTe
     if (!paths.length) return wait('표식에 경로가 없어 담당을 찾지 못함')
     if (paths.some((p) => own.some((e) => entryMatches(e, p)) || pathHasStoryKey(p, ownKey) || pathHasStoryKey(p, story))) return { kind: 'own', owner: '', why: '이 스토리 File List·키 경로의 파일', candidates: [] }
     if (sprintText == null) return wait('상태표(sprint-status)를 읽지 못해 담당을 확인하지 못함')
-    const found = new Set()
+    const found = new Map()
     for (const p of paths) {
       const hit = allOwners().filter((o) => o.entries.some((e) => entryMatches(e, p)))
       const live = hit.filter((o) => UNFINISHED.has(o.status))
       if (live.length > 1) return wait(`담당 후보가 여럿(${live.map((o) => o.key).join(', ')})`, live.map((o) => o.key))
       if (!live.length) return wait(hit.length ? `담당 스토리가 이미 끝남(${hit.map((o) => `${o.key}=${o.status}`).slice(0, 3).join(', ')})` : '담당 스토리를 찾지 못함(소유 미상)')
-      found.add(live[0].key)
+      if (busy.some((k) => sameStory(k, live[0].key))) return wait(`담당 스토리(${live[0].key})가 지금 같은 배치에서 함께 돌아 접수를 못 볼 수 있음 — 다음 편성에서 넘긴다`, [live[0].key])
+      found.set(live[0].key, live[0].text)
     }
-    if (found.size > 1) return wait(`파일마다 담당이 다름(${[...found].join(', ')})`, [...found])
-    return { kind: 'ready', owner: [...found][0], why: '담당 확인', candidates: [] }
+    if (found.size > 1) return wait(`파일마다 담당이 다름(${[...found.keys()].join(', ')})`, [...found.keys()])
+    const [[owner, ownerText]] = found
+    return { kind: 'ready', owner, ownerText, why: '담당 확인', candidates: [] }
   }
 }
 
