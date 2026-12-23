@@ -635,6 +635,15 @@ describe('[engine-e2e][이관 보호] high·5범주는 담당 확인 + 원장 �
       assert.notEqual(m.completion.verdict, 'ready')
       assert.doesNotMatch(r.out, /이관 확인 대기\(exit 8\)/, 'AC 위반은 담당을 기다릴 일이 아니라 이 스토리가 회수할 일이다')
     })
+    it(`${name} — medium 이어도 이 스토리 AC 위반이라고 적혔으면 열린 채 남아 완료를 막는다`, () => {
+      const fx = setup()
+      const r = runEngine(fx, call({ path: 'src/b.ts', severity: 'medium', detail: '목록이 비어 AC-1 을 충족하지 못한다' }))
+      assert.match(story(fx), /^- \[ \] \[Review\]\[Patch\]\[medium\] \[다른 스토리 소관: src\/b\.ts\]/m, r.out.slice(-2500))
+      assert.doesNotMatch(ledger(fx), /이웃 결함/)
+      assert.doesNotMatch(story(fx), /^Status:\s*done/m)
+      assert.deepEqual([r.manifest('2-1-a').review.counts.patch, r.manifest('2-1-a').review.counts.high], [1, 0])
+      assert.notEqual(r.manifest('2-1-a').completion.verdict, 'ready')
+    })
     it(`${name} — 담당 확인 + 원장 접수 확인이면 닫힌다 · medium 은 소유 미상이어도 종전대로 닫힌다`, () => {
       const fx = setup()
       const r = runEngine(fx, call({ path: 'src/b.ts' }))
@@ -726,6 +735,78 @@ describe('[engine-e2e][구현자 기록] 기록 누락은 한도가 아니다 �
     const r = runEngine(fx, { args })
     assert.equal(r.status, 5, r.out.slice(-3000))
     assert.equal(JSON.parse(r.log('exit-info.json')).kind, 'routing-blocked')
+  })
+})
+
+// ── 2026-12-23 Baroos 9-8 — PC 과부하로 시험 일꾼이 못 떠 종료 1 → 고칠 코드가 없는데 수리 예산을 썼다 ──────────────────────
+describe('[engine-e2e][환경 실패] 시험 일꾼이 못 뜬 것은 코드 실패가 아니다 — 수리 없이 다시 검사하고, 상한이면 그 스토리만 남긴다', { timeout: 600_000 }, () => {
+  // unit·coverage 관문 = E2E_POOL 의 횟수만큼 vitest 일꾼 오류를 낸 뒤 진짜 시험을 돈다
+  const POOL = String.raw`
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+const o = JSON.parse(process.env.E2E_POOL), counter = join(process.env.E2E_STATE, 'pool-count')
+const n = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0
+writeFileSync(counter, String(n + 1))
+if (n < o.fail) {
+  console.log(' RUN  v4.1.10 ' + process.cwd() + '\n ✓ tests/other.test.ts > 다른 시험 1ms\n\n Test Files  ' + (o.mixed ? '1 failed | 1 passed (2)' : '1 passed (1)') + '\n      Tests  ' + (o.mixed ? '1 failed | 1 passed (2)' : '1 passed (1)') + '\n     Errors  1 error\n')
+  console.error('Vitest caught 1 unhandled error during the test run.\n\nError: [vitest-pool]: Failed to start forks worker for test files ' + process.cwd().replace(/\\/g, '/') + '/tests/2-1-a.test.mjs.\n\nCaused by: Error: [vitest-pool-runner]: Timeout waiting for worker to respond\n')
+  process.exit(1)
+}
+const r = spawnSync(process.execPath, ['tools/fixture-coverage.mjs'], { stdio: 'inherit' })
+if (o.evidence !== false) console.log(' ✓ tests/2-1-a.test.mjs > 못 돌았던 시험 1ms')
+process.exit(r.status ?? 1)
+`
+  const run = (pool, { stories = '2-1-a', retries = null } = {}) => {
+    const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
+    writeFileSync(join(fx.proj, 'tools', 'pool-fixture.mjs'), POOL)
+    const pkg = JSON.parse(readFileSync(join(fx.proj, 'package.json'), 'utf8'))
+    pkg.scripts['test:affected'] = pkg.scripts.coverage = 'node tools/pool-fixture.mjs'
+    writeFileSync(join(fx.proj, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
+    ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'pool']), 'commit')
+    const cfg = join(fx.T, 'cfg.json')
+    writeFileSync(cfg, JSON.stringify({ quality: { environmentRetryWaitSec: 0, ...(retries === null ? {} : { environmentRetries: retries }) } }))
+    const r = runEngine(fx, { stories, args: ['--stages', 'dev', '--auto-repair', '3', '--routing-config', cfg], env: { E2E_POOL: JSON.stringify(pool) } })
+    return { fx, r, m: r.manifest('2-1-a'), runs: Number(readFileSync(join(fx.state, 'pool-count'), 'utf8')), info: () => JSON.parse(r.log('exit-info.json')), state: JSON.parse(r.log('state.json') || '{}') }
+  }
+  it('일꾼 오류만 — 같은 검사를 다시 해서 못 돌았던 파일까지 통과하면 완료 · 수리 0회 · 같은 원인 0회', () => {
+    const { r, m, runs, state } = run({ fail: 1 })
+    assert.equal(r.status, 0, r.out.slice(-3000))
+    assert.equal(runs, 2)
+    assert.match(r.out, /\[QUALITY\]\[ENV\] 시험 일꾼이 뜨지 못함.*\(1\/2\).*못 돈 파일: tests\/2-1-a\.test\.mjs/)
+    assert.doesNotMatch(r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['pass', 0, []])
+    assert.ok(state.done['2-1-a::qa'])
+  })
+  it('상한 소진(기본 2회) — 수리하지 않고 환경 사유로 그 스토리만 남긴다 · 다른 스토리는 계속 · 한도(exit 5)가 아니다', () => {
+    const { r, m, runs, info, state } = run({ fail: 3 }, { stories: '2-1-a,2-2-b' })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.equal(runs, 4, '첫 스토리 1+2회 · 둘째 스토리 1회')
+    const i = info()
+    assert.deepEqual([i.code, i.kind, i.story, i.stories], [1, 'environment', '2-1-a', ['2-1-a']])
+    assert.doesNotMatch(r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['fail', 0, []])
+    assert.notEqual(m.completion.verdict, 'ready')
+    assert.equal(state.done['2-1-a::qa'], undefined, '검사를 못 마쳤는데 qa 완료로 적었다')
+    assert.match(r.calls, /dev 2-2-b/)
+    assert.ok(state.done['2-2-b::qa'], '다른 스토리까지 멈췄다')
+  })
+  it('실패가 섞이면 종전대로 코드 실패 — 다시 검사하지 않고 수리로 간다', () => {
+    const { r, runs } = run({ fail: 99, mixed: true })
+    assert.notEqual(r.status, 0)
+    assert.match(r.out, /\[QUALITY\]\[FAIL\] kind=unit/)
+    assert.match(r.out, /\[REPAIR\] 수리 1\/3/)
+    assert.doesNotMatch(r.out, /\[QUALITY\]\[ENV\]/)
+    assert.equal(runs, 4, '첫 검사 + 수리마다 1회(수리 상한 3) — 환경 재시도가 끼지 않는다')
+  })
+  it('다시 한 검사가 초록이어도 못 돌았던 파일의 통과 줄이 없으면 통과로 치지 않는다 · 설정으로 재시도 횟수 조절', () => {
+    const { r, m, info, state } = run({ fail: 1, evidence: false }, { retries: 1 })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.match(r.out, /\(1\/1\)[\s\S]*통과 기록이 없음/)
+    assert.equal(info().kind, 'environment')
+    assert.notEqual(m.checks.qa, 'pass')
+    assert.notEqual(m.completion.verdict, 'ready')
+    assert.equal(state.done['2-1-a::qa'], undefined)
   })
 })
 

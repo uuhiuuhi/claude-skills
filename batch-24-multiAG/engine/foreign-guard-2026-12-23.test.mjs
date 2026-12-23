@@ -100,6 +100,24 @@ describe('[이관 접수] 원장에 쓴 뒤 다시 읽어 확인한 것만 닫�
     }
     assert.equal(appendForeignDeferred(line('21-1-mute'), { storyKey: '22-7-lock', date: '2026-12-23', items: [item] }), line('21-1-mute'))
   })
+  it('이 스토리 AC 위반은 medium·low 여도 이관으로 닫히지 않고 센다 · 다른 스토리의 AC 이거나 AC 위반이 아니면 종전대로 닫힌다', () => {
+    const med = (detail, sev = 'medium') => `- [ ] [Review][Patch][${sev}] [다른 스토리 소관: console/alerts.py] 결함 — ${detail}`
+    for (const sev of ['medium', 'low']) {
+      const line = med('AC-3 을 충족하지 못한다', sev), r = settle(line, { ownerOf: () => '21-1-mute' })
+      assert.equal(r.text, line)
+      assert.deepEqual(r.held.map((h) => [h.kind, h.high]), [['own', false]])
+      assert.doesNotMatch(r.ledger, /결함/)
+      assert.equal(countOpenFindings(r.text, 'Patch'), 1)
+      assert.equal(foreignWait(MD(['a'], { findings: line }), judgeWith()), null, '대기가 아니라 이 스토리의 회수 대상이다')
+    }
+    for (const t of ['정렬이 어긋난다', '21-1 의 AC-2 를 위반한다']) {
+      const r = settle(med(t), { ownerOf: () => '21-1-mute' })
+      assert.match(r.text, /^- \[x\] ~~/, t)
+      assert.equal(countOpenFindings(r.text, 'Patch'), 0)
+    }
+    // 이 스토리 파일이라는 까닭만으로는 medium 을 붙잡지 않는다(종전 그대로)
+    assert.equal(settle(med('정렬이 어긋난다'), { judge: judgeWith({ ownText: MD(['console/alerts.py']) }) }).closed.length, 1)
+  })
   it('CRLF 원장·스토리에서도 접수를 확인한다', () => {
     const r = settle(`${HIGH('console/alerts.py')}\r\n\r\n끝\r\n`, { ledger: '# 원장\r\n' })
     assert.equal(r.closed.length, 1)
@@ -152,18 +170,21 @@ function planWith({ sprint, stories, config = FULL, engineState = ledgerOf('22-7
 for (const [mode, config] of [['full', FULL], ['guarded', GUARDED]]) {
   describe(`[편성 · ${mode}] 이관 확인 대기뿐인 스토리는 까닭과 함께 빠지고, 담당이 확인되면 다시 이어진다`, () => {
     const waiting = { '22-7-lock': MD(['console/lock.py'], { findings: HIGH('console/alerts.py') }), '21-1-mute': MD(['console/alerts.py'], { tasks: '- [ ] T1' }) }
-    it('담당이 done → 제외(cls 1 · 사람 질문 아님) · 다른 스토리는 계속 편성', () => {
+    it('담당이 done → 제외(cls 1) + 사람 확인 자리에 1건 · 다른 스토리는 계속 편성', () => {
       const r = planWith({ config, sprint: { '22-7-lock': 'in-progress', '21-1-mute': 'done', '20-8-site': 'in-progress' }, stories: { ...waiting, '20-8-site': MD(['console/site.py'], { tasks: '- [ ] T1' }) } })
       const e = r.ex('22-7-lock')
-      assert.match(e.why, /이관 확인 대기 1건: console\/alerts\.py — 담당 스토리가 이미 끝남\(21-1-mute=done\)/)
+      assert.match(e.why, /담당을 못 찾아 완료가 막힌 지적 1건\(이관 확인 대기\): console\/alerts\.py — 담당 스토리가 이미 끝남\(21-1-mute=done\)/)
       assert.deepEqual([e.cls, e.waitOn], [1, []])
-      assert.ok(!r.queue._편성.humanGates.some((g) => g.key === '22-7-lock'))
+      const gate = r.queue._편성.humanGates.filter((g) => g.key === '22-7-lock')
+      assert.equal(gate.length, 1, '사람 확인 자리에 드러나지 않으면 조용히 오래 남는다')
+      assert.match(gate[0].text, /담당을 못 찾아 완료가 막힌 지적 1건.*File List 에 적기/)
       assert.ok(r.batch('20-8-site'))
     })
     it('담당이 확인되면(미완) 같은 파일 그대로 마감 재검수로 편성 — 개발 회수·재계획이 아니다', () => {
       for (const status of ['in-progress', 'review']) {
         const r = planWith({ config, sprint: { '22-7-lock': status, '21-1-mute': 'in-progress' }, stories: waiting })
         assert.deepEqual(r.batch('22-7-lock')?.stages, ['review'], JSON.stringify(r.ex('22-7-lock')))
+        assert.ok(!r.queue._편성.humanGates.some((g) => g.key === '22-7-lock'), '담당이 확인되면 사람 확인 항목도 사라진다')
       }
     })
     it('이 스토리 몫이 함께 열려 있으면 종전대로 회수(dev)', () => {

@@ -132,24 +132,27 @@ const VIOLATION_RE = /위반|미충족|미달|어긋|어긴|깨(?:진|지|뜨|�
 const NOT_VIOLATION_RE = /(?:위반|미충족|실패)(?:은|는|이|가|도)?\s*(?:아니|아님|아닌|없)|영향\s*없/g
 
 /** 지적 전문이 **이 스토리의** 합격 조건(AC) 위반이라고 적었는가 — 한 문장 안에 AC 와 위반 표현이 함께 있을 때만.
- *  다른 스토리 번호를 앞에 붙인 AC(「21-1 의 AC-2」)는 그 스토리 것이라 뺀다. */
+ *  다른 스토리 번호를 앞에 붙인 AC(「21-1 의 AC-2」)는 그 스토리 것이라 뺀다 — ownKey 를 모르면 가를 수 없으므로 빼지 않는다(막는 쪽). */
 export function violatesOwnAc(text, ownKey = '') {
   const own = storyNumber(ownKey)
   return String(text ?? '').split(/(?<=[가-힣])\.\s|\r?\n|[;。]/).some((raw) => {
     const s = raw.replace(NOT_VIOLATION_RE, ' ')
-      .replace(/(?<![\d.-])(\d+)[-.](\d+)(?:\s*(?:번|스토리))?(?:\s*의)?\s*AC(?:\s*-?\s*\d+)?/gi, (m, a, b) => (own && a === own[0] && b === own[1] ? m : ' '))
+      .replace(/(?<![\d.-])(\d+)[-.](\d+)(?:\s*(?:번|스토리))?(?:\s*의)?\s*AC(?:\s*-?\s*\d+)?/gi, (m, a, b) => (!own || (a === own[0] && b === own[1]) ? m : ' '))
     return AC_FAIL_RE.test(s) || (AC_RE.test(s) && VIOLATION_RE.test(s))
   })
 }
+
+/** 판정 결과로 이 스토리가 회수할 몫인가 — AC 위반은 심각도와 상관없이, 이 스토리 파일이라는 까닭(own)은 high·5범주만(그 밖 medium 이하는 종전대로 이관). */
+export const foreignIsMine = (f, v) => Boolean(v?.ac) || (Boolean(f.guarded) && v?.kind === 'own')
 
 /** 표식 안의 경로들 — 「a.py · b.js」「a.ts, b.ts」「a.ts:12」를 받는다. */
 const markPaths = (path) => String(path ?? '').split(/\s+·\s+|,\s*|\s+및\s+/)
   .map((p) => normPath(p.replace(/`/g, '')).replace(/:\d+(?:[-~:]\d+)?$/, '')).filter(Boolean)
 
 /**
- * guarded 이관 판정기(순수) — 스토리 목록은 처음 쓸 때 한 번만 읽는다.
+ * 이관 판정기(순수) — 스토리 목록은 처음 쓸 때 한 번만 읽는다. ac = AC 위반이라 심각도와 상관없이 이관으로 닫지 않는다.
  * @param {{story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, readStory:(key:string)=>({key?:string,file?:string,text:string}|null)}} o
- * @returns {(f:{path:string, full:string})=>{kind:'own'|'ready'|'wait', owner:string, why:string, candidates:string[]}}
+ * @returns {(f:{path:string, full:string})=>{kind:'own'|'ready'|'wait', owner:string, why:string, candidates:string[], ac?:boolean}}
  */
 export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintText = null, readStory }) {
   const own = parseFileListLoose(ownText) ?? []
@@ -157,7 +160,7 @@ export function foreignJudge({ story = '', ownKey = '', ownText = null, sprintTe
   const allOwners = () => (owners ??= activeOwners({ sprintText, story, ownKey, readStory, active: () => true }))
   const wait = (why, candidates = []) => ({ kind: 'wait', owner: '', why, candidates })
   return ({ path, full }) => {
-    if (violatesOwnAc(full, ownKey || story)) return { kind: 'own', owner: '', why: '이 스토리 합격 조건(AC) 위반으로 적힘', candidates: [] }
+    if (violatesOwnAc(full, ownKey || story)) return { kind: 'own', ac: true, owner: '', why: '이 스토리 합격 조건(AC) 위반으로 적힘', candidates: [] }
     const paths = markPaths(path)
     if (!paths.length) return wait('표식에 경로가 없어 담당을 찾지 못함')
     if (paths.some((p) => own.some((e) => entryMatches(e, p)) || pathHasStoryKey(p, ownKey) || pathHasStoryKey(p, story))) return { kind: 'own', owner: '', why: '이 스토리 File List·키 경로의 파일', candidates: [] }
@@ -269,6 +272,6 @@ export const summarizeExcluded = (excluded) => `리뷰 범위 밖 ${excluded.len
  */
 export function foreignScopeBrief(excluded = [], { codex = false } = {}) {
   const where = codex ? '그 finding 의 title 맨 앞에' : '그 줄에'
-  const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 그 줄은 이 스토리의 Patch 로 세지 않고 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다 · 이월 금지 5범주도 기록은 그대로 남는다).`
+  const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다). high·이월 금지 5범주는 담당 스토리의 접수가 확인될 때까지 이 스토리 완료를 막는다.`
   return excluded.length ? `${head} 다른 활성 스토리 소유로 제외된 파일 목록: ${listExcluded(excluded)}` : head
 }

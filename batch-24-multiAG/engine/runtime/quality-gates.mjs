@@ -4,7 +4,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { resolve, relative, dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript } from './quality-rules.mjs';
+import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, workerStartFailure } from './quality-rules.mjs';
 import { newTestsFromDiff, testKindsVerdict } from './completion-rules.mjs';
 import { integrationGateInvocation } from '../runner-rules.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -346,6 +346,23 @@ export function qualityFailureKind(policy, failedGate) {
   if (policy?.authorization?.result && policy.authorization.result !== 'pass') return 'authorization';
   if (policy?.api?.result && policy.api.result !== 'pass') return 'api';
   return failedGate?.name ?? 'quality';
+}
+
+/** 환경 실패인가 — 통과하지 못한 관문이 **전부** 「시험 일꾼이 못 뜬 것뿐」일 때만 관문별 못 돈 파일을 돌려준다(아니면 null = 종전대로 코드 실패).
+ *  무결성 차단·관문 자체 시간 초과·강제 종료·관문 부재가 섞이면 환경 실패가 아니다. */
+export function environmentFailure(policy) {
+  if (!policy || policy.verdict === 'ready' || policy.integrity?.some?.(f => f.level === 'block')) return null;
+  const failed = (policy.gates ?? []).filter(g => g.result !== 'pass');
+  if (!failed.length || failed.some(g => g.result !== 'fail' || g.timedOut || !Number.isInteger(g.exit))) return null;
+  const found = failed.map(g => ({ gate: g.name, files: workerStartFailure(g.output)?.files ?? [] }));
+  return found.every(f => f.files.length) ? found : null;
+}
+
+/** 못 돌았던 파일이 이번 실행의 **같은 관문**에서 실제로 돌아 통과한 줄(`✓ <파일> …`)을 남겼는가 — 종료 코드나 요약 건수로 대신하지 않는다. */
+export function ranAndPassed(policy, { gate, file }, root = process.cwd()) {
+  const rel = norm(isAbsolute(file) ? relative(root, file) : file);
+  const output = stripVTControlCharacters(String(policy?.gates?.find(g => g.name === gate && g.result === 'pass')?.output ?? ''));
+  return output.split(/\r?\n/).some(l => { const m = /^\s*[✔✓√]\s+(?:\|[^|]*\|\s*)?(.+)$/.exec(l); return Boolean(m) && norm(m[1]).startsWith(`${rel} `); });
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

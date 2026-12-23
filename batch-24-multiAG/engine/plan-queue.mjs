@@ -162,8 +162,10 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   const heldOut = (key, wait) => {
     const stuck = wait?.only ? wait.held.filter((f) => f.verdict.kind !== 'ready') : []
     if (!stuck.length) return false
-    exclude(key, '이관 확인 대기 ' + stuck.length + '건: ' + foreignWaitText(stuck) + ' (개발·재검토로 풀리지 않음 — 담당 스토리가 확인되면 자동 편성)', 1,
-      { waitOn: [...new Set(stuck.flatMap((f) => f.verdict.candidates).map(shortOf))] })
+    const why = '담당을 못 찾아 완료가 막힌 지적 ' + stuck.length + '건(이관 확인 대기): ' + foreignWaitText(stuck) + ' (개발·재검토로 풀리지 않음 — 담당 스토리가 확인되면 자동 편성)'
+    exclude(key, why, 1, { waitOn: [...new Set(stuck.flatMap((f) => f.verdict.candidates).map(shortOf))] })
+    // 조용히 오래 남지 않게 사람 확인 자리(human-gates.json · 「내가 할 일 뭐야」)에도 올린다 — 푸는 길 = 그 파일을 미완 스토리 하나의 File List 에 적는다.
+    humanGates.push({ key, type: 'question', cls: 1, text: why + ' · 푸는 길: 그 파일을 맡을 미완 스토리 하나의 File List 에 적기(없으면 새 스토리 등재)' })
     return true
   }
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''

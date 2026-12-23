@@ -76,6 +76,30 @@ export function classifyQaFailure(logText) {
   return { kind, signature, excerpt }
 }
 
+/** 시험 일꾼이 **못 뜬 것뿐**인 Vitest 실패인가(2026-12-23 Baroos 9-8 — PC 과부하로 일꾼 시작이 시간 초과, 실행된 시험은 전부 통과인데 종료 1).
+ *  코드 실패가 아니라는 증거가 전부 갖춰질 때만 못 돈 파일 목록을 돌려준다. 하나라도 어긋나면 null(= 종전대로 코드 실패):
+ *   ① 실행(RUN)마다 요약 두 줄(Test Files·Tests)이 있고 실패 0  ② 잡힌 오류 수 = 요약의 Errors 수 = 일꾼 시작 시간 초과 수
+ *   ③ 실패 시험·단언·다른 어댑터 오류·커버리지 미달 줄이 없다. 출력 앞이 잘려 짝이 안 맞아도 null.
+ *  @returns {{files:string[], errors:number}|null} */
+export function workerStartFailure(output) {
+  const text = norm(output ?? '')
+  const all = (re) => [...text.matchAll(re)]
+  const starts = all(/^[ \t]*Error: \[vitest-pool\]: Failed to start \S+ worker for test files (.+?)\.?[ \t]*$/gm)
+  if (!starts.length) return null
+  const sum = (re) => all(re).reduce((n, m) => n + Number(m[1]), 0)
+  const timeouts = all(/^[ \t]*Caused by: Error: \[vitest-pool-runner\]: Timeout waiting for worker to respond[ \t]*$/gm).length
+  if (timeouts !== starts.length || sum(/^[ \t]*Vitest caught (\d+) unhandled errors? during the test run/gm) !== starts.length || sum(/^[ \t]*Errors[ \t]+(\d+) errors?[ \t]*$/gm) !== starts.length) return null
+  const CLEAN = '(?:no tests|(?:\\d+ (?:passed|skipped|todo)(?: \\| )?)+[ \\t]*\\(\\d+\\))[ \\t]*$'
+  const runs = all(/^[ \t]*RUN[ \t]+v\d/gm).length
+  for (const label of ['Test Files', 'Tests']) {
+    const lines = all(new RegExp('^[ \\t]*' + label + '[ \\t]{2,}(.*)$', 'gm'))
+    if (!runs || lines.length !== runs || !lines.every((m) => new RegExp('^' + CLEAN).test(m[1]))) return null
+  }
+  if (/^[ \t]*(?:FAIL[ \t]|[×✗✖][ \t]|not ok\b|(?:Assertion|Snapshot)Error\b|(?:ℹ|#) fail [1-9]|⎯+[ \t]*Failed\b)|Coverage for .* does not meet/m.test(text)) return null
+  if (all(/^[ \t]*quality adapter not-verified: (.*)$/gm).some((m) => !/^Vitest failed or reported unhandled errors/.test(m[1]))) return null
+  return { files: [...new Set(starts.flatMap((m) => m[1].split(/,\s+/)).map((f) => f.trim().replace(/\\/g, '/')).filter(Boolean))], errors: starts.length }
+}
+
 // ── 수리 예산 ─────────────────────────────────────────────────────────────────────────
 export const REPAIR_DEFAULTS = Object.freeze({ totalRepairAttempts: 5, sameRootCauseMaxRetries: 3 })
 

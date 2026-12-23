@@ -96,11 +96,11 @@ import { implementerFromRunLog, parseFileList, restoreDevProvenance, REVIEW_PEND
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds, foreignWait, foreignWaitText, openGuardedForeign, recoveryReviewPromotion } from '../story-ledger.mjs';
 import { applyReviewTail, applyReviewTailBlock, confirmForeignReceipts, routeForeignFindings, settleForeignFindings } from './review-tail.mjs';
-import { safeReviewScope, dropFileSections, foreignJudge, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
+import { safeReviewScope, dropFileSections, foreignIsMine, foreignJudge, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
-import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind } from './quality-gates.mjs';
+import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind, environmentFailure, ranAndPassed } from './quality-gates.mjs';
 import { readRecord, writeFileAtomic } from './schema-migration.mjs';
 import { acquireQaMutex } from './qa-mutex.mjs';
 const SKILL_DIR = dirname(fileURLToPath(import.meta.url));
@@ -975,7 +975,7 @@ function foreignDevBrief(story) {
   const open = openGuardedForeign(text);
   if (!open.length) return "";
   const judge = foreignJudgeFor(story, sf, text);
-  const mine = open.filter((f) => judge(f).kind === "own");
+  const mine = open.filter((f) => foreignIsMine(f, judge(f)));
   return " [이관 확인 대기] `[다른 스토리 소관: …]` 표식이 든 열린 지적은 엔진이 담당 스토리의 접수를 확인하고 닫는다 — 고치거나 닫거나 Task 로 옮기지 마라."
     + (mine.length ? ` 단 다음은 이 스토리 몫으로 확인됐으니 보통의 열린 지적처럼 고쳐라: ${mine.map((f) => `「${f.line.trim().slice(0, 160)}」`).join(" ")}` : "");
 }
@@ -1859,8 +1859,15 @@ function workingTreeChanges() {
   }
   return { changes, diff, files: changes.map((c) => c.path) };
 }
+// 시험 일꾼이 못 뜬 환경 실패의 재시도(2026-12-23 Baroos 9-8) — 설정 `quality.environmentRetries`(기본 2회 · 0~5) · `quality.environmentRetryWaitSec`(기본 60초).
+const envSetting = (name, def, max) => { const n = Number(routingConfig.quality?.[name] ?? def); return Number.isFinite(n) ? Math.min(max, Math.max(0, n)) : def; };
+const ENV_RETRIES = Math.floor(envSetting('environmentRetries', 2, 5));
+const ENV_RETRY_WAIT_SEC = envSetting('environmentRetryWaitSec', 60, 1800);
+/** 품질 루프 — true = 통과 · false = 환경 실패로 재시도를 다 썼다(코드 실패가 아니다 · 호출부가 이 스토리만 남긴다) · 코드 실패는 안에서 STOP(exit 1). */
 function runQualityLoop(story) {
-  if (dryRun) { note(`[${story}][QUALITY] dry-run — no commands or manifests`); return; }
+  if (dryRun) { note(`[${story}][QUALITY] dry-run — no commands or manifests`); return true; }
+  let envTries = 0;
+  const unstarted = []; // 못 돈 시험 파일 {gate, file} — 실제로 돌아 통과한 줄이 나오기 전에는 이 검사를 통과로 치지 않는다(수리가 끼어도 유지)
   const q = (qualityLog[story] ??= { attempts: 0, signatures: [], integrity: [], qaExit: null, failureKind: "unknown", escalation: null, security: { required: false, reasons: [] }, performance: { required: false, reasons: [] } });
   for (;;) {
     const integ = [];
@@ -1915,12 +1922,34 @@ function runQualityLoop(story) {
       q.security = { required: q.policy.risk?.security ?? false, reasons: q.policy.risk?.reasons?.security ?? [], ...(q.policy.gates.find(g => g.name === 'security') ?? { result: 'not-required' }) };
       q.performance = { required: q.policy.risk?.performance ?? false, reasons: q.policy.risk?.reasons?.performance ?? [], ...(q.policy.gates.find(g => g.name === 'performance') ?? { result: 'not-required' }) };
       q.qaExit = q.policy?.gates?.filter(g => ['typecheck', 'lint', 'unit'].includes(g.name)).every(g => g.result === 'pass') && q.policy?.gates?.length ? 0 : qa.code;
+      // (2026-12-23 Baroos 9-8) 시험 일꾼이 못 뜬 것뿐인 실패는 고칠 코드가 없다 — 수리 횟수·같은 원인 횟수(q.attempts·q.signatures)에 넣지 않고 같은 검사를
+      // **통째로** 다시 한다. 못 돈 파일만 다시 돌리면 실행 증거(executedTests)·커버리지(LCOV)가 반쪽이 된다.
+      const env = qa.code === 0 ? null : environmentFailure(q.policy);
+      for (const e of env ?? []) for (const file of e.files) if (!unstarted.some((u) => u.gate === e.gate && u.file === file)) unstarted.push({ gate: e.gate, file });
+      const unproven = qa.code === 0 ? unstarted.filter((u) => !ranAndPassed(q.policy, u)) : [];
+      if (env || unproven.length) {
+        const missing = (env ? unstarted : unproven).map((u) => rel(u.file)).join(", ");
+        q.failureKind = "environment";
+        if (env && envTries < ENV_RETRIES) {
+          envTries++; q.envRetries = (q.envRetries ?? 0) + 1;
+          note(`⏳ [${story}][QUALITY][ENV] 시험 일꾼이 뜨지 못함(시작 시간 초과) — 실패한 시험 0 · 코드 실패로 세지 않는다 · ${ENV_RETRY_WAIT_SEC}초 뒤 같은 검사를 다시 한다(${envTries}/${ENV_RETRIES}) · 못 돈 파일: ${missing}`);
+          sleepSync(ENV_RETRY_WAIT_SEC * 1000);
+          continue;
+        }
+        const why = env ? `시험 일꾼 시작 시간 초과 — 재시도 ${envTries}회 소진` : `다시 한 검사는 통과했지만 못 돌았던 파일의 통과 기록이 없음`;
+        note(`⏸ [${story}][QUALITY][ENV] ${why} · 통과로 치지 않는다 · 수리하지 않는다(코드 실패 아님) · 못 돈 파일: ${missing}`);
+        q.qaExit = 1; // 요약이 초록이어도 매니페스트에 통과로 남기지 않는다
+        q.policy = { ...q.policy, verdict: "not-verified", why: `environment: ${why}` };
+        holdStory(story);
+        finalizeManifest(story, null);
+        return false;
+      }
       if (qa.code === 0) {
         // qa GREEN 이어도 트리거된 조건부 게이트가 남아 있다 — 실행하고, 실패면 품질 루프 RED 다.
         const cg = null; // conditional gates executed exactly once by quality-gates.mjs
         if (!cg) {
           note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
-          return;
+          return true;
         }
         failure = cg;
         q.failureKind = failure.kind;
@@ -2134,6 +2163,7 @@ const recoveryPendingStories = []; // (2026-09-10 · 동결 예외) 회수 대�
 const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 대기 — 남은 스토리까지 돌린 뒤 한 번에 exit 8(Codex 리뷰 P2-4: 뒤 스토리가 편성만 되고 안 돈 채 사라지지 않게)
 const foreignPendingStories = []; // (2026-12-23) 이관 확인 대기 — 열린 것이 담당 미확인 중요 지적뿐인 스토리. 고장이 아니라 exit 8
 const provenanceMissingStories = []; // (2026-12-23) 구현자 기록 누락 — 한도(5)가 아니라 스토리 단위 정지(1)
+const environmentStories = []; // (2026-12-23) 시험 일꾼이 끝내 못 떠 검사를 못 마침 — 코드 실패도 한도도 아니다 · 스토리 단위 정지(1)
 for (const story of stories) {
   note(`──────── STORY ${story} ────────`);
 
@@ -2193,7 +2223,7 @@ for (const story of stories) {
       note(`↷ [${story}] ${stage} skip — state.json 완료 기록 (재실행=--force).`);
       // dev가 skip이면 qa도 이미 통과한 기록이 있을 때만 skip (아래 qa 블록에서 판정)
       if (stage === "dev" && (!isDone(story, "qa") || (state.quality?.[story]?.fingerprint !== codeFingerprint()))) {
-        runQualityLoop(story); // RED 면 내부에서 STOP(exit 1) — 수리 예산이 있으면 그 안에서만 재시도
+        if (!runQualityLoop(story)) { environmentStories.push(story); break; } // RED 면 내부에서 STOP(exit 1) — 수리 예산이 있으면 그 안에서만 재시도
         markDone(story, "qa");
       }
       continue;
@@ -2224,7 +2254,7 @@ for (const story of stories) {
     markDone(story, stage);
     if (stage === 'review' && !dryRun && state.quality?.[story]?.fingerprint !== codeFingerprint()) {
       note(`[${story}] review 이후 코드 또는 QA 근거 변경 — QA 재검증`);
-      runQualityLoop(story);
+      if (!runQualityLoop(story)) { environmentStories.push(story); break; }
       markDone(story, 'qa');
     }
     // replan 이 「남은 일은 전부 사람 몫」(BLOCKED-ON-HUMAN)이라고 선언했으면 dev/review 를 돌리지 않는다 —
@@ -2236,11 +2266,11 @@ for (const story of stories) {
 
     // dev 직후 qa 게이트 (stages에 dev가 있을 때만)
     if (stage === "dev") {
-      runQualityLoop(story); // qa RED → (예산 안 수리) → 그래도 RED 면 STOP(exit 1)
+      if (!runQualityLoop(story)) { environmentStories.push(story); break; } // qa RED → (예산 안 수리) → 그래도 RED 면 STOP(exit 1)
       markDone(story, "qa");
     }
   }
-  if (provenanceMissingStories.includes(story)) continue; // 검토 전에 멈췄다 — 산출물·상태는 그대로 · 아래에서 한 번에 exit 1
+  if (provenanceMissingStories.includes(story) || environmentStories.includes(story)) continue; // 이 스토리만 남긴다 — 산출물·상태는 그대로 · 아래에서 한 번에 exit 1
   const final = finalizeManifest(story, null);
   if (!dryRun && (final?.completion?.verdict !== 'ready' || final?.quality?.codeFingerprint !== codeFingerprint())) {
     holdStory(story);
@@ -2281,6 +2311,12 @@ for (const story of stories) {
 if (provenanceMissingStories.length) {
   note(`✖ PROVENANCE STOP — 구현자 기록 누락 ${provenanceMissingStories.length}건(${provenanceMissingStories.join(", ")}) · exit 1 · 사용량 한도가 아니다`);
   writeExitInfo({ code: 1, kind: 'provenance-missing', story: provenanceMissingStories[0], stage: 'review', why: 'missing implementation provenance', stories: provenanceMissingStories });
+  if (environmentStories.length) note(`   (함께 남긴 스토리 — 시험 일꾼 시작 실패: ${environmentStories.join(", ")})`);
+  process.exit(1);
+}
+if (environmentStories.length) {
+  note(`✖ ENVIRONMENT STOP — 시험 일꾼 시작 실패로 검사를 못 마친 스토리 ${environmentStories.length}건(${environmentStories.join(", ")}) · exit 1 · 코드 실패도 사용량 한도도 아니다`);
+  writeExitInfo({ code: 1, kind: 'environment', story: environmentStories[0], stage: 'qa', why: 'test worker start timeout', stories: environmentStories });
   process.exit(1);
 }
 if (reviewPendingStories.length || recoveryPendingStories.length || foreignPendingStories.length) {

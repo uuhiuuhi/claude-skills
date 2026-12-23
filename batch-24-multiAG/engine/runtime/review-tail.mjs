@@ -11,7 +11,7 @@
 //       없으면 마지막 리뷰 헤딩)부터 같거나 얕은 깊이의 다음 ATX 헤딩(앞 공백 0~3 · 탭 구분 허용 · 2차 M5) 전 ·
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth, findingContinuation as collectContinuation } from '../story-ledger.mjs'
-import { FOREIGN_MARK_RE, GUARD_TAG_RE, NO_DEFER_RE, isGuardedFinding } from './review-scope.mjs'
+import { FOREIGN_MARK_RE, GUARD_TAG_RE, NO_DEFER_RE, isGuardedFinding, violatesOwnAc } from './review-scope.mjs'
 import { appendForeignDeferred, hasForeignReceipt } from './story-writes.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
@@ -170,9 +170,11 @@ export function routeForeignFindings(md, { date = '', ownerOf = () => '', judge 
     const body = m[2].replace(/\s+$/, '')
     const itemText = oneLine(body + (cont.length ? ' ' + cont.map(oneLine).join(' ') : ''))
     let owner
-    if (guarded) {
-      let v
-      try { v = judge?.({ path, full, text: itemText }) } catch (e) { v = { kind: 'wait', why: '담당 판정 오류(' + (e?.message ?? e) + ')' } }
+    // AC 위반은 심각도와 상관없이 이관으로 닫지 않는다(2026-12-23 2차) — 그 밖의 medium 이하는 종전 길(ownerOf)이다.
+    const judged = guarded || violatesOwnAc(full)
+    let v = null
+    if (judged) try { v = judge ? judge({ path, full, text: itemText }) : { kind: 'wait', ac: !guarded, why: '담당을 확인하지 못함' } } catch (e) { v = { kind: 'wait', ac: !guarded, why: '담당 판정 오류(' + (e?.message ?? e) + ')' } }
+    if (guarded || v?.ac) {
       if (v?.kind !== 'ready' || !v.owner) {
         held.push({ path, tag: m[3], high: /\[(?:high|critical)\]/i.test(lines[i]), kind: v?.kind === 'own' ? 'own' : 'wait', why: v?.why ?? '담당을 확인하지 못함', text: itemText })
         continue

@@ -52,6 +52,10 @@ A missing security script blocks completion even if every other gate passes.
 Run cheap diff/integrity/test-presence checks first. Typecheck, lint and independent unit commands run concurrently.
 Stateful security/API/performance commands run sequentially. Identical script bodies share a single promise and result.
 Prefer an affected-unit command that emits both verbose results and LCOV; alias coverage to that same command to avoid rerunning tests.
+A failed gate whose only problem is Vitest workers timing out at start (no failed test, assertion or other unhandled error, readable summaries) is an
+environment failure: the engine spends no repair attempt, waits (`quality.environmentRetryWaitSec`, default 60) and reruns the whole gate up to
+`quality.environmentRetries` times (default 2). It passes only when every file that could not start shows a `✓ <file>` line; otherwise the story stops alone
+with exit 1 / `kind: environment`.
 The cache key includes HEAD, baseline, content SHA-256, full diff, scripts, config, phase, policy implementation, Node version, platform and architecture.
 Only ready results are cached. Old or malformed cache is a miss. Cache storage is project-local pipeline logs.
 Do not treat editable local cache as a security boundary against an administrator who can modify the engine itself.

@@ -15,7 +15,7 @@
 // P1 예고(구조화 필드): 신규 기록은 자유문장 해석 대신 `status/type/severity/human_gate/
 // defer_allowed` 필드를 함께 적고, 이 파서가 「필드가 있으면 필드 우선 · 없으면 종전
 // 문장 해석 폴백」으로 읽는다 — 기존 963건 일괄 변환은 하지 않는다(래칫).
-import { FOREIGN_MARK_RE, isGuardedFinding } from './runtime/review-scope.mjs'
+import { FOREIGN_MARK_RE, foreignIsMine, isGuardedFinding, violatesOwnAc } from './runtime/review-scope.mjs'
 
 /**
  * 열린 findings 를 센다 — ⚠️ **표기 흔들림을 흡수해야 한다**.
@@ -26,7 +26,7 @@ import { FOREIGN_MARK_RE, isGuardedFinding } from './runtime/review-scope.mjs'
  */
 // (2026-10-02 5-18·4-18 오귀속 실사고) `[다른 스토리 소관: <경로>]` 표식 줄은 그 스토리의 열린 지적이 아니다 — 세지 않는다
 // (줄은 원장에 남고 엔진이 소유 스토리로 이관한다 · runtime/story-writes.countOpenFindings 는 이 함수 그대로다).
-// (2026-12-23 22-7 5차 high 4건 오이관) 단 high·5범주 표식 줄은 담당 접수가 확인돼 닫힐 때까지 **센다** — 이관 기록이 실패해 열린 채 남아도 done 이 되던 구멍.
+// (2026-12-23 22-7 5차 high 4건 오이관) 단 high·5범주·AC 위반 표식 줄은 담당 접수가 확인돼 닫힐 때까지 **센다** — 이관 기록이 실패해 열린 채 남아도 done 이 되던 구멍.
 export const openFindings = (text, tag) =>
   (text.match(new RegExp('^[ \\t]*- \\[ \\] [*_]{0,2}\\[Review\\]\\[' + tag + '\\](?![^\\n]*\\[다른 스토리 소관:)', 'gm')) ?? []).length +
   openGuardedForeign(text).filter((f) => f.tag === tag).length
@@ -44,7 +44,8 @@ export function findingContinuation(lines, i, to = lines.length) {
   return cont
 }
 
-/** 아직 닫히지 않은 high·5범주 「다른 스토리 소관」 지적들(펜스 밖) — {i, tag, path, line, full}. 경로가 없거나 표식이 덜 닫힌 줄도 센다(path ''). */
+/** 아직 닫히지 않은 「다른 스토리 소관」 지적 중 완료를 막는 것들(펜스 밖) — {i, tag, path, line, full, guarded}. 경로가 없거나 표식이 덜 닫힌 줄도 센다(path '').
+ *  high·5범주(guarded) + 심각도와 상관없이 합격 조건(AC) 위반이라고 적힌 것(2026-12-23 2차 — 누구의 AC 인지는 스토리 키를 아는 판정기가 가른다). */
 export function openGuardedForeign(text) {
   const src = String(text ?? '')
   if (!FOREIGN_MARK_RE.test(src)) return []
@@ -56,18 +57,20 @@ export function openGuardedForeign(text) {
     const m = /^[ \t]*- \[ \] [*_]{0,2}\[Review\]\[(Patch|Decision)\].*?\[다른 스토리 소관:(?:[ \t]*([^\]]*)\])?/.exec(line)
     if (!m) return
     const full = [line, ...findingContinuation(lines, i)].join('\n')
-    if (isGuardedFinding(line, full)) out.push({ i, tag: m[1], path: (m[2] ?? '').trim(), line, full })
+    const guarded = isGuardedFinding(line, full)
+    if (guarded || violatesOwnAc(full)) out.push({ i, tag: m[1], path: (m[2] ?? '').trim(), line, full, guarded })
   })
   return out
 }
 
 /** 이관 확인을 기다리는 지적과, 그것을 뺀 나머지 신호(편성기·엔진 공용 · 2026-12-23).
- *  judge = runtime/review-scope.foreignJudge — 'own'(이 스토리 몫)으로 판정된 줄은 대기가 아니라 보통의 열린 지적이다.
+ *  judge = runtime/review-scope.foreignJudge — 이 스토리 몫(foreignIsMine)으로 판정된 줄은 대기가 아니라 보통의 열린 지적이다.
  *  @returns {null | {held: object[], signals: object, only: boolean}} 대기가 없으면 null · only = 대기 말고는 기계가 할 일이 없다(개발·재검토를 되풀이해도 안 풀린다) */
 export function foreignWait(text, judge) {
-  const held = openGuardedForeign(text).map((f) => ({ ...f, verdict: judge(f) })).filter((f) => f.verdict.kind !== 'own')
+  const others = openGuardedForeign(text).map((f) => ({ ...f, verdict: judge(f) })).filter((f) => !foreignIsMine(f, f.verdict))
+  const held = others.filter((f) => f.guarded)
   if (!held.length) return null
-  const drop = new Set(held.map((f) => f.i))
+  const drop = new Set(others.map((f) => f.i))
   const signals = readStorySignals(String(text).split(/\r?\n/).filter((_, i) => !drop.has(i)).join('\n'))
   return { held, signals, only: signals.unfinishedTasks === 0 && signals.openPatches === 0 && !signals.openDecision }
 }
