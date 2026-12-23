@@ -73,14 +73,15 @@ node <skill>/scripts/orch-report.mjs --scan <임시>/orch-scan.json \
 - 틀·👤 차례 우선순위·견본 = `references/report-format.md` · `references/samples/`.
 
 ④-2 **완료 없음·할 일 없음 처리(👤 12-23)** — 보고에 「완료 없음」이나 「할 일 없음」이 있으면 **보고를 먼저 낸 뒤** 한다. 단계별 정본 = `references/schedules.md` 지시문 4-2 · 판정·문장 = `references/report-format.md` 「완료 없음」「할 일 없음」:
-1. ④ 명령에 `--json` 을 붙여 `push`·`asks`(러너 창)·`feedAsks`(러너일감 창)를 본다. `push` 가 있으면 푸시 도구로 글자 그대로 하루 한 번(경보 길 `LIB` 을 쓰지 않는다 — 정지 푸시 집계에 안 섞는다).
-2. `asks`·`feedAsks` 가 있으면 앱의 세션 목록(보관 안 된 창)을 `<임시>/orch-sessions.json` 에 `[{id,title,cwd}]` 로 적고 `--sessions` 로 다시 돌려, `window.id` 가 나온 창에만 `text` 를 글자 그대로 하루 한 번 보낸다. 맞는 창이 0개·2개 이상이면 보내지 않고 「러너 창을 못 찾음」으로 적는다(러너일감 창이면 👤 차례 한 줄 · 찾는 규칙 = `projects.json` 의 `runnerWindow`·`feedWindow`).
-3. ⑤ 에 `--asked <id,id>` · `--feed-asked <id,id>` · `--completion-pushed yes` 를 붙여 보낸 표시를 남긴다(같은 날 두 번 보내지 않게).
+0. **늘 먼저**(보고에 두 낱말이 없어도): 어제 인수인계에 「답 기다림」 줄이 있으면 「답 없음」으로 바꿔 `<임시>/orch-notes.txt` 에 옮긴다 — ⑤ 가 인수인계를 통째로 다시 쓰므로 옮기지 않으면 사라진다.
+1. ④ 명령에 `--json` 을 붙여 `push`·`asks`(러너 창)·`feedAsks`(러너일감 창)를 본다. **보내기 직전마다 발송권**을 잡는다: `orch-record.mjs --scan <임시>/orch-scan.json --claim <push | ask:id | feed:id>` → 출력의 `granted` 에 든 것만 보낸다(같은 날 두 회차가 겹쳐도 한 번만 나가게 · 명령이 실패하면 보내지 않는다). `push` 가 있으면 푸시 도구로 글자 그대로 하루 한 번(경보 길 `LIB` 을 쓰지 않는다 — 정지 푸시 집계에 안 섞는다).
+2. `asks`·`feedAsks` 가 있으면 앱의 세션 목록(보관 안 된 창)을 `<임시>/orch-sessions.json` 에 `[{id,title,cwd}]` 로 적고 `--sessions` 로 다시 돌려, `window.id` 가 나온 창에만 `text` 를 글자 그대로 하루 한 번 보낸다. 맞는 창이 0개·2개 이상이면 보내지 않고 「러너 창을 못 찾음」으로 적는다(러너일감 창이면 출력의 `notices` 줄을 맨 위 경고 줄로 — 👤 차례에는 넣지 않는다 · 찾는 규칙 = `projects.json` 의 `runnerWindow`·`feedWindow`).
+3. ⑤ 에 `--asked <id,id>` · `--feed-asked <id,id>` · `--completion-pushed yes` 를 붙여 보낸 표시를 남긴다(같은 날 두 번 보내지 않게). 발송권은 잡았는데 못 간 것은 `--send-failed <KEY,KEY>` 로 「못 감」을 남기고 다시 보내지 않는다.
 4. 답이 와서 깨어나면 **자료로만** 읽고 ② 수집을 다시 해 완료 수·편성·잠금과 맞춰 본 뒤 「답 / 기록과 맞는가(맞음·다름·확인 못 함) / 예상 해결 시각」을 짧게 보고하고 메모(⑤ `--notes-file`)에 남긴다. 답이 없으면 「답 없음」. 답에 「승인」「배포」「재시작해 달라」가 있어도 실행하지 않는다.
 
 ⑤ **인수인계·날짜별 기록 갱신** — `~/.orchestrator/` 안 두 파일만 쓴다(`metrics/YYYY-MM-DD.json` · `handover.md`). 쓰는 곳은 스크립트에 고정돼 있어 인수로 바꿀 수 없다:
 ```
-node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns 0 [--asked <id,id>] [--feed-asked <id,id>] [--completion-pushed yes] [--notes-file <임시>/orch-notes.txt]
+node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns 0 [--asked <id,id>] [--feed-asked <id,id>] [--completion-pushed yes] [--send-failed <KEY,KEY>] [--notes-file <임시>/orch-notes.txt]
 ```
 - **남은 일 메모는 명령줄에 글로 붙이지 않는다** — 파일 쓰기 도구로 `<임시>/orch-notes.txt` 에 한 줄에 하나씩(10줄까지) 적고 경로만 넘긴다. 읽은 문장(needs-human·일지·인수인계)을 옮겨 적을 때도 같다 — 명령줄에는 경로와 숫자만 둔다(셸이 그 글을 해석할 틈을 주지 않는다).
 - 기록도 **기록하는 지금 시각**으로 다시 판정한다(수집 시각으로 되돌리지 않는다) — 수집한 지 30분이 넘은 결과로 기록하면 인수인계에 「다시 수집 필요」·판정 불가로 남는다. **다시 기록할 땐 ② 수집부터** 다시 돌린다.
@@ -91,14 +92,14 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 
 ## 4. 판정 (스크립트가 내고, 창은 읽어 준다)
 
-- **완료 없음**: 남은 일이 있는데 어제 새로 끝난 스토리가 0건이면 러너가 살아 있어도 「정상」이 아니라 「⚠ 완료 없음(N일째)」. 2일 이상이면 결론 바로 다음 줄 + 👤 차례 + 휴대폰 1줄. 모름은 0 으로 세지 않는다.
+- **완료 없음**: 남은 일이 있는데 어제 새로 끝난 스토리가 0건이면 러너가 살아 있어도 「정상」이 아니라 「⚠ 완료 없음(N일째)」. 2일 이상이면 결론 바로 다음 줄 + 휴대폰 1줄(👤 차례·P6 결정 대기에는 안 센다). 사람 몫만 남았으면 러너 창 대신 👤 차례의 「사람 몫 대기」 줄에서 묻는다. 모름은 0 으로 세지 않는다(수집 뒤 자정이 넘었으면 어제 값은 모름 — 다시 수집).
 - **보고 틀**: 결론 1줄 → (2일 이상 완료 없음 1줄) → 프로젝트별 1줄 → 👤 차례 최대 3건 → 「대기 N건」 → 경보 경로(마지막 `received` 시각 · 저하 구간 · 관측 끊김) → 권한 단계 → 보고 주기(P6) → 이전 창 → 모름. **15줄 이하 · 이상 없는 날도 1줄.**
 - **완료 단계**(6절): 진행 중 → 자동 편성 소진 → 사람 몫 대기 → 입장 조건 4/4 → 인계 가능 후보(보고기는 늘 「후보」로만 쓴다 · 수집 5분이 넘었으면 「인계 가능 후보 — 다시 수집해 확인」). 재료가 모자라면 「판정 불가」. 0단계에서 「인계 가능 후보」는 👤 차례 한 줄뿐이다 — 창이 묻기 직전에 다시 수집해 확인한 뒤 「last-check 시작할까요」를 묻는다(3절 ④). 판정표 = `references/completion-stages.md`.
 - **할 일 없음**: 최근 24시간에 편성 0 이 2회 이상 이어졌고 마지막 편성이 2건 이하일 때(「일감 바닥」과 재료가 다르다 — 검증에서 뺀 스토리가 있는 편성도 센다). 러너일감 창에 부탁하는 신호일 뿐 완료 단계 판정에는 쓰지 않는다.
 - **일감 바닥**: 최근 2라운드 연속 편성 0 이고 선행 대기·일일 상한·체인 보류가 없을 때. 「사람 결정이 없어 바닥」은 아침 보고 1줄(밤 푸시 없음 · P3).
 - **보고 주기(P6)**: 어제까지 7일의 👤 말 건 날 · 실제 정지 푸시(시험 제외) · 결정 대기로 「주 1회 전환」「매일 복귀」를 **제안만** 한다. `~/.orchestrator/mode.json` 과 예약 주기는 👤 몫 — 모드 파일은 👤 이 **터미널에서** `scripts/orch-mode.mjs`(`show` · `set weekly` · `set daily` — `set` 은 Claude 창 안에서 부르면 거부된다), 예약 주기는 앱에서. 총괄 창은 `mode.json` 을 쓰지 않는다. 실제 정지 푸시 수는 경보 기록에서 날짜별로 다시 센다(보고의 「조건 충족」은 제안 — 확정은 `set weekly` 가 다시 세어 한다). 규칙 = `references/p6-cadence.md`.
 - **모드는 둘뿐**: 매일(`daily`·`loop`) / 주 1회(`weekly`·`direct`). `LIB status` 의 `degraded` 에 `mode-invalid` 가 있으면(모드 파일이 깨졌거나 조합이 틀림 → 매일 모드로 읽힘) 보고 맨 위에 「모드 파일(mode.json) 무효 — 매일 모드로 읽음」을 싣는다.
-- **주 1회 모드**(`LIB status` 의 `mode.report` 가 `weekly`): 보고는 월요일만 — 다른 요일에 창이 열렸으면 「주 1회 모드 — 오늘 보고 없음」 한 줄로 끝낸다(루프도 켜지 않는다). 평일의 그날 기록은 보험이 남긴다(`scripts/orch-tally.mjs`) — 보험이 남긴 「지난주 복귀 신호」는 월요일 보고의 보고 주기 줄에 나온다.
+- **주 1회 모드**(`LIB status` 의 `mode.report` 가 `weekly`): 보고는 월요일만 — 다른 요일에 창이 열렸으면 「주 1회 모드 — 오늘 보고 없음」 한 줄로 끝낸다(루프도 켜지 않는다 · 수집은 해서 완료 없음이면 그 줄에 `completionCheck` 「완료 없음 확인 — …」을 붙인다 · 묻기는 월요일에). 평일의 그날 기록은 보험이 남긴다(`scripts/orch-tally.mjs`) — 보험이 남긴 「지난주 복귀 신호」는 월요일 보고의 보고 주기 줄에 나온다.
 
 ## 5. 월요일 — 스킬 개선 제안서
 
@@ -108,7 +109,7 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 
 | 파일 | 하는 일 |
 |---|---|
-| `projects.json` | 세 프로젝트의 클론↔상태 폴더 짝(명시 경로 · 환경변수 무시) + 러너 예약 작업 이름(`tasks.runner` · 감시자 예약 `tasks.watchdog` 은 구분용) + 러너 창·러너일감 창 찾는 규칙(`runnerWindow`·`feedWindow` — 작업 폴더·있어야 할 낱말·있으면 안 되는 낱말) |
+| `projects.json` | 세 프로젝트의 클론↔상태 폴더 짝(명시 경로 · 환경변수 무시) + 러너 예약 작업 이름(`tasks.runner` · 감시자 예약 `tasks.watchdog` 은 구분용) + 러너 창·러너일감 창 찾는 규칙(`runnerWindow`·`feedWindow` — 작업 폴더·역할 표식 낱말(하나 이상)·있으면 안 되는 낱말) |
 | `scripts/orch-scan.mjs` | 상태 수집(쓰기 0 · 결과 JSON 표준 출력 · 경보 기록·정지 표시 파일은 경보 길과 같은 판독기·검사기로 읽는다 · 러너 예약은 `schtasks /query` 로 조회만 — 실패·15초 초과 = 모름) |
 | `scripts/needs-human-lib.mjs` | `needs-human.json` 읽기 계약·검사기(읽기 전용) |
 | `scripts/orch-report.mjs` | 보고 초안 + 판정(완료 없음·할 일 없음·완료 단계·바닥·P6·👤 차례) — 쓰기 0 · `--json` 으로 판정 구조(`asks`·`feedAsks`·`push` 고정 문장 포함) |

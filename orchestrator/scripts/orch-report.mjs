@@ -382,14 +382,15 @@ function unknownPaths(v, path = [], acc = []) {
 // ── 완료 없음(👤 12-23) — 러너가 살아 있는지가 아니라 작업이 끝나고 있는지 ─────────────────
 /** 상태표에서 done·취소를 뺀 남은 스토리 수 — 못 읽으면 null. */
 const remainingOf = (p) => (obj(p.stories) && !isUnknown(p.stories) ? Object.entries(p.stories).filter(([k]) => !DONE_STATUS.has(k)).reduce((s, [, n]) => s + (num(n) ? n : 0), 0) : null)
+/** 수집이 어제가 끝난 뒤(오늘)의 것인가 — 아니면 그 수집의 「어제 값」은 진행 중이던 수라 모름이다. */
+const yesterdayClosed = (scan, today) => { const at = isoMs(scan.now); return at !== null && localDay(at) >= today }
 /**
  * 어제 완료 0 ∧ 남은 일 > 0 → { days, label, remaining, humanOnly } · 아니면 null.
  * days = 어제부터 거슬러 완료 0 이 이어진 완결 일수(모름·완료 있음에서 멈춘다). 어제 값이 모름이거나 수집이 어제가 끝나기 전 것이면 판정하지 않는다(0 으로 세지 않음).
  */
 function noCompletionOf(p, stage, today, scan) {
   const diff = p.doneByDay?.diff; const remaining = remainingOf(p)
-  const at = isoMs(scan.now)
-  if (!obj(diff) || !(remaining > 0) || at === null || localDay(at) < today) return null
+  if (!obj(diff) || !(remaining > 0) || !yesterdayClosed(scan, today)) return null
   let days = 0
   while (diff[addDays(today, -1 - days)] === 0) days++
   if (!days) return null
@@ -401,26 +402,30 @@ const askText = (v, today, prevAsk) => `[총괄 확인 질문 · ${v.name}] 어�
 /**
  * 할 일 없음(👤 12-23) → { run, last, remaining } · 아니면 null. 재료 = orch-scan planner.idle(floorState·완료 단계와 따로 — 그 판정들은 바꾸지 않는다).
  * 남은 일이 0 이어도 완료 단계가 인계 쪽(handover-* · entry-ok)이 아니면 할 일 없음이다. 남은 수를 모르면 판정하지 않는다.
+ * 24시간 창은 **보고 시각** 기준이다 — 수집 뒤 창 밖으로 나간 편성은 빼고 다시 센다(편성 시각 목록 runs·lastAt · 그 칸이 없는 옛 수집 결과는 적힌 수 그대로).
  */
-function idleOf(p, stage) {
+function idleOf(p, stage, nowMs) {
   const x = obj(p.planner) ? p.planner.idle : null; const remaining = remainingOf(p)
-  if (!obj(x) || !num(x.zeroRun) || !num(x.lastPicked) || x.zeroRun < IDLE.minRun || x.lastPicked > IDLE.lastPickedMax || remaining === null) return null
+  if (!obj(x) || !num(x.zeroRun) || !num(x.lastPicked) || remaining === null) return null
+  const recent = (at) => { const ms = Date.parse(at); return ms >= nowMs - IDLE.windowH * 3600000 && ms <= nowMs + 10 * 60000 }
+  const run = Array.isArray(x.runs) ? Math.max(0, ...x.runs.map((r) => (Array.isArray(r) ? r.filter(recent).length : 0))) : x.zeroRun
+  if (run < IDLE.minRun || x.lastPicked > IDLE.lastPickedMax || (x.lastAt !== undefined && !recent(x.lastAt))) return null
   if (remaining === 0 && /^(handover-|entry-ok$)/.test(stage.stage)) return null
-  return { run: x.zeroRun, last: x.lastPicked, remaining }
+  return { run, last: x.lastPicked, remaining }
 }
 /** 러너일감 창에 보낼 고정 문장 — 프로젝트 이름·숫자만 들어간다. */
 const feedText = (v) => `[총괄 일감 부탁 · ${v.name}] 최근 ${IDLE.windowH}시간에 편성 0 이 ${v.idle.run}회 이어졌고(마지막 편성 ${v.idle.last}건) 남은 일은 ${v.idle.remaining}건이다. 러너일감 스킬 절차대로 근거 있는 일감(미룬 작업 원장 · 검수 이월 · 회고 조치 · 기획서 미구현)을 찾아 요청서로 넣어 달라. 넣는 주체와 상한은 이 프로젝트의 지금 규칙대로 한다. 새 기능을 지어내지 말 것. 찾을 것이 없으면 없다고, 사람 결정에 막힌 것은 무엇이 막혔는지 이 글을 보낸 총괄 창으로 알려 달라. 이 글은 승인이 아니다.`
 /**
- * 창 찾기(순수 함수) — sessions = [{ id, title, cwd, archived? }] · rule = projects.json 의 runnerWindow(러너 창)·feedWindow(러너일감 창) { cwd, titleHas, titleNot }.
- * 작업 폴더가 같고 titleHas 를 모두 담고 titleNot 이 하나도 없는 창이 **정확히 1개**일 때만 id 를 준다. 제목은 고르는 데만 쓴다(자료).
+ * 창 찾기(순수 함수) — sessions = [{ id, title, cwd, archived? }] · rule = projects.json 의 runnerWindow(러너 창)·feedWindow(러너일감 창) { cwd, titleAny, titleNot }.
+ * 작업 폴더가 같고 titleAny(역할 표식 낱말) 중 **하나 이상**을 담고 titleNot 이 하나도 없는 창이 **정확히 1개**일 때만 id 를 준다. 표식 낱말이 없는 규칙은 아무 창도 고르지 않는다. 제목은 고르는 데만 쓴다(자료).
  */
 export function findWindow(sessions, rule) {
   const flat = (v) => (typeof v === 'string' ? v.normalize('NFKC').replace(/\s+/g, '').toLowerCase() : '')
   const dir = (v) => (typeof v === 'string' ? v.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : '')
   const words = (v) => (Array.isArray(v) ? v.map(flat) : [''])
-  const has = words(rule?.titleHas); const not = words(rule?.titleNot)
-  if (!Array.isArray(sessions) || !dir(rule?.cwd) || !has.length || [...has, ...not].includes('')) return { id: null, count: 0 }
-  const hit = sessions.filter((s) => obj(s) && s.archived !== true && dir(s.cwd) === dir(rule.cwd) && has.every((w) => flat(s.title).includes(w)) && !not.some((w) => flat(s.title).includes(w)))
+  const any = words(rule?.titleAny); const not = words(rule?.titleNot)
+  if (!Array.isArray(sessions) || !dir(rule?.cwd) || !any.length || [...any, ...not].includes('')) return { id: null, count: 0 }
+  const hit = sessions.filter((s) => obj(s) && s.archived !== true && dir(s.cwd) === dir(rule.cwd) && any.some((w) => flat(s.title).includes(w)) && !not.some((w) => flat(s.title).includes(w)))
   return { id: hit.length === 1 ? token(hit[0].id, /^[\w.:-]{1,100}$/) : null, count: hit.length }
 }
 
@@ -428,7 +433,7 @@ export function findWindow(sessions, rule) {
 function projectView(p, i, nowMs, fresh, scan, sentToday, sessions) {
   const id = token(p?.id) ?? `p${i + 1}`
   const name = token(p?.name, /^[\w가-힣 .-]{1,24}$/u) ?? id
-  const v = { id, name, state: 'ok', line: '', turns: [], stage: completionStage(p), floor: { floor: U('모름'), humanFloor: U('모름') }, numbers: {}, unknownCount: 0, activeItems: 0, noCompletion: null, idle: null, feedAsk: null, trouble: false }
+  const v = { id, name, state: 'ok', line: '', turns: [], stage: completionStage(p), floor: { floor: U('모름'), humanFloor: U('모름') }, numbers: {}, unknownCount: 0, activeItems: 0, noCompletion: null, idle: null, feedAsk: null, notice: null, trouble: false }
   const turn = (pri, kind, text, sev = 0, since = 0) => v.turns.push({ pri, sev, since, project: id, kind, text: cut(`[${name}] ${text}`) })
   if (!obj(p) || p.pairOk !== true) {
     v.state = 'broken'; v.trouble = true
@@ -447,7 +452,7 @@ function projectView(p, i, nowMs, fresh, scan, sentToday, sessions) {
   }
   v.unknownCount = unknownPaths(p).length
   const nc = noCompletionOf(p, v.stage, localDay(nowMs), scan); v.noCompletion = nc
-  if (fresh.ok) v.idle = idleOf(p, v.stage)
+  if (fresh.ok) v.idle = idleOf(p, v.stage, nowMs)
   const parts = []
   // 상태 낱말
   const nh = obj(p.needsHuman) ? p.needsHuman : {}
@@ -469,7 +474,7 @@ function projectView(p, i, nowMs, fresh, scan, sentToday, sessions) {
   if (p.liveness?.lock?.dead === true) parts.push('죽은 잠금 남음')
   // 숫자
   const yday = localDay(nowMs - 86400000)
-  const d = p.doneByDay?.diff?.[yday]; const avg = p.doneByDay?.avgFullDays
+  const d = yesterdayClosed(scan, localDay(nowMs)) ? p.doneByDay?.diff?.[yday] : undefined; const avg = p.doneByDay?.avgFullDays
   v.numbers.doneYesterday = num(d) ? d : null; v.numbers.doneAvg = num(avg) ? avg : null
   parts.push(`어제 done ${num(d) ? (d > 0 ? `+${d}` : d) : '모름'}${num(avg) ? `(평균 ${avg}/일)` : ''}`)
   const left = remainingOf(p)
@@ -504,18 +509,18 @@ function projectView(p, i, nowMs, fresh, scan, sentToday, sessions) {
     else if (nh.status === 'not-installed') turn(25, 'needs-human-missing', '정지 표시 파일(needs-human) 이 없음 — 정지를 놓칠 수 있음 · 감시자 설치 확인')
     else if (nh.stale === true) turn(25, 'needs-human-stale', `감시자 심박이 ${dur(nh.ageMin)}째 멈춤 — 정지를 놓칠 수 있음 · 감시자 점검`)
   }
-  if (nc && nc.days >= 2 && !nc.humanOnly) turn(15, 'no-completion', `이틀 이상 완료 없음(${nc.label} · 남음 ${nc.remaining}) — 러너 창에 묻고 답을 기록과 맞춰 본다(답·예상 해결 시각 확인)`) // 사람 몫만 남았으면 아래 human-wait 줄에 함께 적는다
+  // 완료 없음·할 일 없음 안내는 👤 차례에 넣지 않는다 — 맨 위 경고 줄에만(기존 결정 대기를 밀어내거나 P6 복귀 신호를 켜지 않게)
   if (num(held) && held > 0) turn(30, 'gitrunner-held', `깃러너 멈춘 요청 ${held}건 — 깃러너 창에서 확인`)
   const rej = p.feedQueues?.rejected?.count; const fro = p.feedQueues?.frozen?.count
   if ((num(rej) && rej > 0) || (num(fro) && fro > 0)) turn(32, 'feed-rejected', `일감 요청 거부 ${num(rej) ? rej : '모름'}건 · 동결 ${num(fro) ? fro : '모름'}건 — 러너일감 창에서 확인`)
   if (v.idle && !(num(pend) && pend > 0) && !sentToday.feedAsked.includes(id)) { // 이미 기다리는 일감 요청이 있거나 오늘 부탁했으면 또 부탁하지 않는다
     v.feedAsk = { project: id, name, text: feedText(v), window: sessions === null ? null : findWindow(sessions, p.feedWindow) }
-    if (v.feedAsk.window && !v.feedAsk.window.id) turn(36, 'feed-window', `할 일이 없는데(편성 0 ${v.idle.run}회 연속) 러너일감 창을 못 찾음(맞는 창 ${v.feedAsk.window.count}개) — 창을 열지는 👤 결정`)
+    if (v.feedAsk.window && !v.feedAsk.window.id) v.notice = { project: id, kind: 'feed-window', text: cut(`⚠ [${name}] 할 일이 없는데(편성 0 ${v.idle.run}회 연속) 러너일감 창을 못 찾음(맞는 창 ${v.feedAsk.window.count}개) — 창을 열지는 👤 결정`) }
   }
   if (num(fails) && fails >= MERGE_FAIL_TURN) turn(35, 'main-merge', `main 반영 ${fails}회 연속 실패 — 러너 창에서 확인`)
   if (st.stage === 'handover-ready') turn(40, 'last-check', '인계 가능 후보(입장 조건 4/4 · 반영 증거 확인) — 묻기 직전에 다시 수집해 러너 정지(잠금·예약)가 그대로일 때만 「last-check 시작할까요」')
   else if (st.stage === 'handover-candidate') turn(40, 'handover-recheck', `인계 가능 후보(입장 조건 4/4 · 반영 증거) — 수집한 지 ${dur(fresh.ageMin)} 지남 · 다시 수집해 확인한 뒤 판정`)
-  else if (st.stage === 'human-wait') turn(45, 'human-wait', `자동으로 할 일은 끝남 — 사람 몫 ${st.humanItems}건이 남음(결정 창구 확인)${nc && nc.days >= 2 ? ` · 완료 없음 ${nc.label}` : ''}`)
+  else if (st.stage === 'human-wait') turn(45, 'human-wait', `자동으로 할 일은 끝남 — 사람 몫 ${st.humanItems}건이 남음(결정 창구 확인)${nc ? ` · 완료 없음 — 사람 몫 대기 ${nc.label}, 언제 정할 수 있나요?` : ''}`) // 러너 창에는 묻지 않고 👤 에게 묻는다 — 0건이 이어지는 동안 보고마다
   else if (v.floor.humanFloor === true) turn(46, 'human-floor', '사람 결정이 없어 일감 바닥 — 결정 창구 확인')
   const cap = Array.isArray(p.retro?.capped) ? p.retro.capped.length : 0; const miss = Array.isArray(p.retro?.missingRow) ? p.retro.missingRow.length : 0
   if (cap + miss > 0) turn(50, 'retro', `회고 막힘 — 시도 상한 도달 ${cap} · 회고 행 누락 ${miss}(러너 창에서 확인)`)
@@ -600,7 +605,12 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   }
   const fresh = scanFreshness(scan, nowMs)
   const projects = scan.projects.map((p) => reageProject(p, nowMs)) // 유효기간은 수집 시각이 아니라 보고 시각으로 다시 본다
-  const sent = (day) => { const c = (Array.isArray(metrics?.records) ? metrics.records : []).find((r) => obj(r) && r.day === day)?.completion; const ids = (x) => (Array.isArray(x) ? x : []); return { asked: ids(c?.asked), feedAsked: ids(c?.feedAsked), pushed: c?.pushed === true } } // 그날 이미 보낸 것(날짜별 기록의 completion 칸)
+  // 그날 이미 보낸 것(날짜별 기록의 completion 칸) — asked = 실제로 물은 것(재질문의 근거) · askHeld·feedAsked·pushed = 보냈거나 다른 회차가 발송권을 잡은 것(오늘 다시 내지 않는다)
+  const sent = (day) => {
+    const c = (Array.isArray(metrics?.records) ? metrics.records : []).find((r) => obj(r) && r.day === day)?.completion; const ids = (x) => (Array.isArray(x) ? x : [])
+    const claims = obj(c?.claims) ? Object.keys(c.claims) : []; const held = (kind) => claims.filter((k) => k.startsWith(`${kind}:`)).map((k) => k.slice(kind.length + 1))
+    return { asked: ids(c?.asked), askHeld: [...ids(c?.asked), ...held('ask')], feedAsked: [...ids(c?.feedAsked), ...held('feed')], pushed: c?.pushed === true || claims.includes('push') }
+  }
   const views = projects.map((p, i) => projectView(p, i, nowMs, fresh, scan, sent(today), sessions))
   // 급한 순서 → (정지 항목은 프로젝트를 가리지 않고) 심각도 높은 것 → 오래된 것 → 프로젝트 순
   const stopCodes = alertStopCodes(scan); const stopText = alertStopText(stopCodes)
@@ -611,13 +621,14 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const stops = views.filter((v) => v.state === 'stop'); const warns = views.filter((v) => v.trouble)
   const quiet = views.filter((v) => v.noCompletion); const quiet2 = quiet.filter((v) => v.noCompletion.days >= 2)
   const quietText = quiet.length ? `⚠ 완료 없음 ${quiet.length}곳(${few(quiet.map((v) => `${v.name} ${v.noCompletion.label}`))})` : null
+  const notices = views.map((v) => v.notice).filter(Boolean)
   const names = (list) => list.map((v) => v.name).join('·')
   const stopCount = stops.reduce((s, v) => s + v.activeItems, 0)
   let code; let concl
   if (stops.length) { code = 'stop'; concl = `⛔ 러너 정지 ${stopCount}건(${names(stops)}) — 👤 확인 필요` }
   else if (warns.length) { code = 'warn'; concl = `⚠ 이상 ${warns.length}곳(${names(warns)}) — 👤 확인 필요` }
   else if (quiet.length) { code = 'warn'; concl = `${quietText} · 👤 차례 ${turns.length}건` }
-  else if (turns.length) { code = 'turns'; concl = `러너 이상 없음 · 👤 차례 ${turns.length}건` }
+  else if (turns.length || notices.length) { code = 'turns'; concl = `러너 이상 없음 · 👤 차례 ${turns.length}건` }
   else { code = 'ok'; concl = `이상 없음 — ${views.length}개 프로젝트 정상 · 👤 차례 0건` }
   if (quiet.length && (stops.length || warns.length)) concl += ` · ${quietText}`
   if (!fresh.ok) concl += ` · ⚠ ${fresh.why}`
@@ -625,13 +636,14 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   // 완료 없음 — 창이 글자 그대로 보낼 고정 문장(러너 창 질문 · 휴대폰 1줄). 낡은 수집이면 내지 않고, 오늘 이미 보낸 것(날짜별 기록의 completion 칸)은 다시 내지 않는다
   const quietItem = (v) => `${v.name} ${v.noCompletion.label}(남음 ${v.noCompletion.remaining}${v.noCompletion.humanOnly ? ' · 사람 몫만 남음' : ''})`
   const asks = !fresh.ok ? [] : views.flatMap((v, i) => {
-    if (!v.noCompletion || v.noCompletion.humanOnly || sent(today).asked.includes(v.id)) return []
+    if (!v.noCompletion || v.noCompletion.humanOnly || sent(today).askHeld.includes(v.id)) return []
     let prevAsk = null
     for (let n = 1; n < v.noCompletion.days && !prevAsk; n++) if (sent(addDays(today, -n)).asked.includes(v.id)) prevAsk = addDays(today, -n) // 이번 연속 안에서 물은 날만
     return [{ project: v.id, name: v.name, days: v.noCompletion.days, kind: prevAsk ? 'repeat' : 'first', text: askText(v, today, prevAsk), window: sessions === null ? null : findWindow(sessions, projects[i].runnerWindow) }]
   })
   const feedAsks = views.map((v) => v.feedAsk).filter(Boolean)
   const push = fresh.ok && quiet2.length && !sent(today).pushed ? `[총괄] 완료 없음 — ${few(quiet2.map(quietItem))}. 총괄 보고를 확인해 주세요.` : null
+  const completionCheck = quiet.length ? cut(`완료 없음 확인 — ${few(quiet.map(quietItem))}`) : null // 주 1회 모드의 월요일 아닌 날에 창이 싣는 한 줄
   const alert = alertView(scan, views, nowMs, metrics, today)
   // P6 — 재료는 검증한 날짜별 기록(metrics)뿐(인수인계 글의 숫자로 빈 날을 채우지 않는다)
   const prev = handover && typeof handover === 'object' ? handover : null
@@ -661,6 +673,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
   const rows = [
     { kind: 'head', text: cut(`${head} — 결론: ${concl}`) },
     quiet2.length ? { kind: 'no-completion', text: cut(`⚠ 이틀 이상 완료 없음: ${few(quiet2.map(quietItem))}`) } : null,
+    ...notices.slice(0, MAX_TURNS).map((n) => ({ kind: n.kind, text: n.text })),
     ...views.map((v) => ({ kind: 'project', ok: v.state === 'ok', name: v.name, text: `· ${v.line}` })),
     turns.length ? { kind: 'turns', text: `👤 차례 ${turns.length}건${waiting ? ` 중 ${shown.length}건` : ''}` } : { kind: 'turns', text: '👤 차례 없음 · 대기 0건' },
     ...shown.map((t, i) => ({ kind: 'turn', text: `  ${i + 1}) ${t.text}` })),
@@ -684,7 +697,7 @@ export function buildReport(scan, { nowMs = Date.now(), levels = [], handover = 
     schema: SCHEMA, ok: true, now: new Date(nowMs).toISOString(), day: today, level, actions, scanFresh: fresh,
     conclusion: { code, text: concl },
     projects: views.map((v) => ({ id: v.id, name: v.name, state: v.state, stage: v.stage, floor: v.floor, numbers: v.numbers, noCompletion: v.noCompletion, idle: v.idle, unknownCount: v.unknownCount, line: v.line })),
-    asks, push, feedAsks,
+    asks, push, feedAsks, notices, completionCheck,
     humanTurns: { total: turns.length, shown, waiting, all: turns },
     alertPath: alert, p6, previous: prev ? { date: prev.date, userTurns: prev.userTurns, decisionsWaiting: prev.decisionsWaiting, remaining: prev.remaining.length } : null,
     weekly: { due: dowOf(today) === 1 }, unknownCount, unknownGroups: groups, lines: lines.length, text,

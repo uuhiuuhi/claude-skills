@@ -26,6 +26,10 @@
  *   --pushes-at 을 안 주면 그 푸시 수의 관측 시각은 「모름」이다 — 그날 기록에 관측 시각을 아는 푸시 수가 이미 있으면 덮지 못한다(기록 시각을 관측 시각으로 쓰지 않는다 · O5 3차).
  *   [--asked <오늘 「완료 없음」을 물은 프로젝트 id · 쉼표로>] [--completion-pushed yes(오늘 「완료 없음」 휴대폰 알림이 나감)] [--feed-asked <오늘 러너일감 창에 일감을 부탁한 프로젝트 id · 쉼표로>] — 그날 기록의 completion 칸에 남아 같은 날 두 번 보내지 않게 한다
  *     (실제 정지 푸시 수 --real-pushes 와 섞지 않는다 · P6 집계에 안 들어간다).
+ *   [--send-failed <발송권은 잡았는데 못 간 것 · 아래 KEY 를 쉼표로>] — 「못 감」으로 남긴다(다시 보내지 않는다).
+ * 발송권: node orch-record.mjs --scan <…> --claim <KEY,KEY>     KEY = push(휴대폰 1줄) | ask:<프로젝트 id>(러너 창 질문) | feed:<프로젝트 id>(러너일감 창 부탁)
+ *   **보내기 전에** 부른다 — 기록 잠금 아래에서 그날 기록에 발송권을 적고 { granted, denied } 를 낸다. granted 에 든 것만 보낸다(denied = 오늘 이미 보냈거나 다른 회차가 잡음).
+ *   같은 날 두 회차가 겹쳐도 한쪽만 잡는다 · 잡은 뒤 실패해도 되돌리지 않는다 · 인수인계는 안 쓴다 · 다른 기록 옵션과 함께 쓰지 않는다 · 종료 코드 2 = 못 잡음(보내지 않는다).
  *   남은 일 메모는 **파일로만** 받는다(읽은 문장을 명령줄 인수에 붙이지 않게) · 옵션은 「이름 값」 쌍으로만 읽는다(값이 `--` 로 시작해도 값).
  *   시험 전용: 환경변수 ORCH_TEST_DIR(임시 폴더 아래) · 그때만 `--config <projects.json>`.
  *   종료 코드: 0 = 씀(쓴 파일 목록 JSON 출력) · 2 = 입력·경로 문제로 멈춤(사유 JSON 출력 · wrote = 그 전에 실제로 바뀐 파일)
@@ -43,7 +47,7 @@ export const HANDOVER_SCHEMA = 'orch-handover/1'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_CONFIG = join(HERE, '..', 'projects.json')
 const DIR_NAME = '.orchestrator'
-const CLI_OPTIONS = ['--scan', '--now', '--user-turns', '--real-pushes', '--test-pushes', '--pushes-at', '--asked', '--completion-pushed', '--feed-asked', '--notes-file', '--config']
+const CLI_OPTIONS = ['--scan', '--now', '--user-turns', '--real-pushes', '--test-pushes', '--pushes-at', '--asked', '--completion-pushed', '--feed-asked', '--claim', '--send-failed', '--notes-file', '--config']
 const MAX_NOTES_BYTES = 64 * 1024
 const BAD_SEGMENT = /^(runner-feed|queue.*|gitrunner|.*-auto)$/i
 const BAD_FILE = /^orch-level\.json$/i
@@ -244,7 +248,10 @@ export function mergeMetrics(prev, next) {
   const pc = obj(prev?.completion) ? prev.completion : {}; const nc = obj(next.completion) ? next.completion : {}
   const both = (k) => [...new Set([pc[k], nc[k]].flatMap((x) => (Array.isArray(x) ? x : [])))]
   const asked = both('asked'); const feedAsked = both('feedAsked'); const pushed = pc.pushed === true || nc.pushed === true
-  if (asked.length || feedAsked.length || pushed) out.completion = { asked, pushed, feedAsked }; else delete out.completion
+  // humanWait = 「완료 없음 — 사람 몫 대기」를 👤 에게 물은 프로젝트 · claims = 발송권 { KEY: { at, result: 'claimed'|'failed' } } — 앞서 잡은 시각은 지키고 「못 감」만 덧쓴다
+  const humanWait = both('humanWait'); const claims = { ...(obj(nc.claims) ? nc.claims : {}), ...(obj(pc.claims) ? pc.claims : {}) }
+  for (const k of Array.isArray(nc.failed) ? nc.failed : []) claims[k] = { at: claims[k]?.at ?? null, result: 'failed' }
+  if (asked.length || feedAsked.length || pushed || humanWait.length || Object.keys(claims).length) out.completion = { asked, pushed, feedAsked, ...(humanWait.length ? { humanWait } : {}), ...(Object.keys(claims).length ? { claims } : {}) }; else delete out.completion
   out.firstRecordedAt = typeof prev?.firstRecordedAt === 'string' ? prev.firstRecordedAt : next.firstRecordedAt
   // 수집값(프로젝트 요약·결론·모름 수)은 **수집 시각(scanAt)이 더 늦은 쪽**이 남는다 — 늦게 기록한 옛 수집(또는 수집 시각을 모르는 수집)이 새 수집을 덮지 못한다(O5 3차).
   const before = obj(prev?.projects) ? prev.projects : {}
@@ -285,10 +292,11 @@ export function renderHandover({ day, nowMs, conclusion, p6, stages, remaining }
 
 /** 한 번 실행: scan(객체) + 옵션 → 두 파일 쓰기. 거부·오류는 예외 — 검사에서 걸리면 아무것도 안 쓴 상태 · 쓰는 도중 실패면 예외의 wrote 에 이미 바뀐 파일.
  *  testDir = 시험 전용 총괄 폴더(임시 폴더 아래만) — 안 주면 `~/.orchestrator` · hook = writeAtomic 시험 자리. */
-export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, pushesAt = null, asked = [], completionPushed = false, feedAsked = [], notes = [], configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
+export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, pushesAt = null, asked = [], completionPushed = false, feedAsked = [], sendFailed = [], notes = [], configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
   const { realDir, roots, day, metricsPath, handoverPath, json, next } = prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, pushesAt, configPath })
   for (const [k, ids] of [['asked', asked], ['feed-asked', feedAsked]]) if (!Array.isArray(ids) || ids.some((id) => !Object.hasOwn(next.projects, id))) throw fail('EINPUT', `--${k} 는 이 수집 결과에 있는 프로젝트 id 만(쉼표로)`)
-  next.completion = { asked, pushed: completionPushed === true, feedAsked }
+  checkSendKeys('send-failed', sendFailed, next.projects)
+  next.completion = { asked, pushed: completionPushed === true, feedAsked, humanWait: json.projects.filter((p) => p.noCompletion?.humanOnly).map((p) => p.id), failed: sendFailed }
   return withMetricsLock(realDir, roots, () => { // 읽기 → 합치기 → 바꿔 쓰기를 보험 집계(recordTally)와 한 줄로
     const merged = mergeMetrics(readDayFile(metricsPath, day), next)
     // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
@@ -297,6 +305,33 @@ export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = n
     const wrote = []
     try { for (const [path, text] of [[metricsPath, `${JSON.stringify(merged, null, 2)}\n`], [handoverPath, handover]]) wrote.push(writeAtomic(realDir, path, text, roots, hook)) } catch (e) { throw Object.assign(e, { code: e?.code ?? 'EWRITE', wrote }) } // 한쪽만 바뀌었으면 그대로 알린다
     return { ok: true, dir: realDir, test: testDir !== null, wrote, day, p6: merged.p6 }
+  }, lock)
+}
+
+/** 발송 KEY 검사 — push · ask:<id> · feed:<id> 만(id 는 이 수집 결과에 있는 프로젝트). */
+function checkSendKeys(name, keys, projects) {
+  const ok = (k) => { const m = typeof k === 'string' ? /^(?:ask|feed):(.+)$/.exec(k) : null; return k === 'push' || (m !== null && Object.hasOwn(projects, m[1])) }
+  if (!Array.isArray(keys) || !keys.every(ok)) throw fail('EINPUT', `--${name} 는 push · ask:<프로젝트 id> · feed:<프로젝트 id> 만(쉼표로 · 이 수집 결과에 있는 id)`)
+}
+/**
+ * 발송권 잡기 — 보내기 **전에** 부른다. 그날 기록(completion.claims)에 없고 이미 보낸 표시(asked·feedAsked·pushed)도 없는 KEY 만 적고 granted 로 돌려준다.
+ * 「읽기 → 확인 → 적기」가 기록 잠금 하나 아래라 같은 날 두 회차가 같은 KEY 를 함께 잡지 못한다. 푸시는 여러 프로젝트를 한 줄로 묶어 하루 한 번이라 KEY 도 하나(push)다.
+ * 그날 기록이 깨졌으면 이미 보냈는지 알 수 없다 → 예외(EMETRICS) = 보내지 않는다.
+ */
+export function claimSend(scan, keys, { testDir = null, nowMs = Date.now(), configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
+  const { realDir, roots, day, metricsPath, next } = prepareDay(scan, { testDir, nowMs, userTurns: null, realPushes: null, testPushes: null, configPath, handover: false })
+  checkSendKeys('claim', keys, next.projects)
+  return withMetricsLock(realDir, roots, () => {
+    const prev = readDayFile(metricsPath, day, true)
+    const c = obj(prev?.completion) ? prev.completion : {}; const claims = obj(c.claims) ? c.claims : {}
+    const sent = [...(c.pushed === true ? ['push'] : []), ...[['ask', c.asked], ['feed', c.feedAsked]].flatMap(([kind, ids]) => (Array.isArray(ids) ? ids.map((id) => `${kind}:${id}`) : []))]
+    const want = [...new Set(keys)]; const granted = want.filter((k) => !Object.hasOwn(claims, k) && !sent.includes(k))
+    const wrote = []
+    if (granted.length) {
+      next.completion = { claims: Object.fromEntries(granted.map((k) => [k, { at: new Date(nowMs).toISOString(), result: 'claimed' }])) }
+      wrote.push(writeAtomic(realDir, metricsPath, `${JSON.stringify(mergeMetrics(prev, next), null, 2)}\n`, roots, hook))
+    }
+    return { ok: true, dir: realDir, test: testDir !== null, wrote, day, granted, denied: want.filter((k) => !granted.includes(k)) }
   }, lock)
 }
 
@@ -415,16 +450,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const o = parseArgs(process.argv.slice(2))
     const int = (k) => (o[k] === undefined ? null : /^\d{1,4}$/.test(o[k]) ? Number(o[k]) : NaN)
     if (o['--completion-pushed'] !== undefined && o['--completion-pushed'] !== 'yes') throw fail('EINPUT', '--completion-pushed 는 yes 만(안 나갔으면 옵션을 빼다)')
+    if (o['--claim'] !== undefined && Object.keys(o).some((k) => !['--claim', '--scan', '--now', '--config'].includes(k))) throw fail('EINPUT', '--claim 은 다른 기록 옵션과 함께 쓰지 않는다')
     let scan
     try { const src = o['--scan']; scan = JSON.parse(readFileSync(src && src !== '-' ? src : 0, 'utf8').replace(/^\uFEFF/, '')) } catch { throw fail('EINPUT', 'orch-scan 결과를 못 읽음(--scan 파일 또는 표준 입력)') }
-    out = record(scan, {
+    const base = {
       testDir: process.env.ORCH_TEST_DIR || null, // 시험 전용 — 임시 폴더 아래만 통과한다(orchRoot)
       nowMs: o['--now'] !== undefined ? Date.parse(o['--now']) : Date.now(),
+      configPath: o['--config'] !== undefined ? resolve(o['--config']) : DEFAULT_CONFIG,
+    }
+    out = o['--claim'] !== undefined ? claimSend(scan, o['--claim'].split(','), base) : record(scan, {
+      ...base,
       userTurns: int('--user-turns'), realPushes: int('--real-pushes'), testPushes: int('--test-pushes'),
       pushesAt: o['--pushes-at'] !== undefined ? Date.parse(o['--pushes-at']) : null, // 그 푸시 수를 센(LIB status 를 읽은) 시각 — status 출력의 at
       asked: o['--asked'] !== undefined ? o['--asked'].split(',') : [], completionPushed: o['--completion-pushed'] === 'yes', feedAsked: o['--feed-asked'] !== undefined ? o['--feed-asked'].split(',') : [],
+      sendFailed: o['--send-failed'] !== undefined ? o['--send-failed'].split(',') : [],
       notes: o['--notes-file'] !== undefined ? readNotes(o['--notes-file']) : [],
-      configPath: o['--config'] !== undefined ? resolve(o['--config']) : DEFAULT_CONFIG,
     })
   } catch (e) { out = { ok: false, code: e?.code ?? 'EFAIL', why: String(e?.message ?? e).split('\n')[0].slice(0, 200), wrote: Array.isArray(e?.wrote) ? e.wrote : [] } }
   process.stdout.write(`${JSON.stringify(out)}\n`)

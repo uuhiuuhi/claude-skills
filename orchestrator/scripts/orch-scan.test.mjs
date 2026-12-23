@@ -132,8 +132,23 @@ test('① 정상 — 감시자 판정·편성 관측·needs-human·대기열·�
   assert.equal(d[localDay(NOW - 2 * 24 * H)], 1); assert.equal(d[localDay(NOW - 24 * H)], 1); assert.equal(d[localDay(NOW)], 0)
   assert.ok(isUnknown(d[localDay(NOW - 3 * 24 * H)]), '첫 커밋 앞날은 기준이 없어 「모름」(0 아님)')
   assert.equal(p.handoffs.gapApply.total, 3); assert.equal(p.handoffs.gapApply.byKind.feed, 3)
-  assert.equal(p.handoffs.feedRequests.count, 1)
+  assert.equal(p.handoffs.feedRequests.count, 1); assert.equal(p.handoffs.feedRequestsToday, 1)
   assert.ok(isUnknown(p.release.remoteMain), '--no-network 이면 원격 main 은 「모름」')
+})
+
+test('오늘 넣은 요청서 수(sol 8) — 오늘 날짜 파일만(어제·지난주 것은 기간 합계에만) · 날짜를 못 읽는 파일이 있거나 폴더를 못 읽으면 모름', () => {
+  const state = join(ROOT, '..', `${ROOT.split(/[\\/]/).at(-1)}-feed`); const q = join(state, 'runner-feed', 'queue'); const done = join(state, 'runner-feed', 'done')
+  try {
+    mkdirSync(q, { recursive: true }); mkdirSync(done, { recursive: true })
+    const n = (ago) => localDay(NOW - ago * 24 * H).replace(/-/g, '')
+    const read = () => SC.readHandoffs({ state, clone: state, gapLogs: [] }, NOW, 7)
+    writeFileSync(join(q, `${n(1)}-0900-feed.json`), '{}'); writeFileSync(join(done, `${n(3)}-feed.json`), '{}')
+    assert.deepEqual([read().feedRequests.count, read().feedRequestsToday], [2, 0], '어제 요청서는 오늘 것이 아니다')
+    writeFileSync(join(done, `${n(0)}-1000-feed.json`), '{}'); writeFileSync(join(q, `${n(0)}-answers-feed.json`), '{}')
+    assert.deepEqual([read().feedRequests.count, read().feedRequestsToday], [4, 2])
+    for (const bad of ['feed-new.json', '20269999-feed.json']) { writeFileSync(join(q, bad), '{}'); assert.ok(isUnknown(read().feedRequestsToday), bad); assert.equal(read().feedRequests.count, 4); rmSync(join(q, bad)) }
+    assert.ok(isUnknown(SC.readHandoffs({ state: join(state, 'none'), clone: state, gapLogs: [] }, NOW, 7).feedRequestsToday), '폴더 없음 = 모름')
+  } finally { rmSync(state, { recursive: true, force: true }) }
 })
 
 test('② lock 죽음 — pid 사망 + 심박 30분 초과', () => {

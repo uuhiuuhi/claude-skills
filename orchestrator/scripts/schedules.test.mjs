@@ -149,6 +149,25 @@ test('완료 없음 지시문(👤 12-23) — 보고 먼저 → 고정 문장 �
   assert.match(row('승인해도 되는 것'), /`\[총괄 일감 부탁 · …` 로 시작할 때만/); assert.match(report, /`\[총괄 일감 부탁 · /); assert.match(SKILL, /\*\*1단계 승격 뒤에만\*\*/)
 })
 
+test('sol 1차 지시문 계약 — 보내기 전 발송권 · 자정 넘은 수집은 다시 · 경고 줄은 👤 차례 밖 · 주 1회 모드의 완료 없음 확인 · 오늘 요청서 수 · 어제 「답 기다림」은 늘 옮긴다', () => {
+  const lines = DAILY.split('\n'); const line = (s) => lines.find((l) => l.includes(s)) ?? ''; const at = (s) => { const i = DAILY.indexOf(s); assert.ok(i >= 0, s); return i }
+  const report = readFileSync(join(HERE, 'orch-report.mjs'), 'utf8'); const record = readFileSync(join(HERE, 'orch-record.mjs'), 'utf8'); const scan = readFileSync(join(HERE, 'orch-scan.mjs'), 'utf8')
+  // 1: 발송권을 먼저 · granted 일 때만 · 실패하면 보내지 않음 · 못 간 것은 다시 안 보냄 — 옵션·칸 이름은 스크립트의 실제 이름
+  assert.match(DAILY, /node "K\/scripts\/orch-record\.mjs" --scan "T\/orch-scan\.json" --claim KEY/); assert.match(DAILY, /granted 에 그 KEY 가 있을 \*\*때만\*\* 보낸다/); assert.match(DAILY, /명령이 실패하면\(종료 코드 2\) 보내지 않고/)
+  assert.match(line('   b. push 가 글이면'), /발송권\(push\)을 잡고 → 푸시 알림 도구로/); assert.match(line('window.id 가 있는 것만'), /먼저 발송권\(asks 면 ask:프로젝트 · feedAsks 면 feed:프로젝트\)을 잡는다\. 발송권을 잡았고 window\.id 가 있는 것만 → 그 창에/); assert.match(DAILY, /--send-failed <KEY,KEY>/)
+  assert.ok(record.includes("'--claim', '--send-failed'") && /granted, denied:/.test(record)); assert.match(SKILL, /--claim <push \| ask:id \| feed:id>/)
+  // 4 · 7
+  assert.ok(at('2번 수집을 한 뒤 자정이 넘었으면 2번을 다시 수집한다') < at('\n4. 보고'))
+  const weekly = line('mode.report 가 "weekly"'); assert.match(weekly, /「주 1회 모드 — 오늘 보고 없음」 한 줄만 쓰고 끝내되, completionCheck 가 글이면/); assert.match(weekly, /이 날은 묻거나 알리지 않는다/); assert.match(report, /asks, push, feedAsks, notices, completionCheck,/)
+  // 6
+  assert.match(DAILY, /notices 에 있는 kind "feed-window" 줄을 보고의 맨 위 경고 줄로/); assert.doesNotMatch(DAILY, /humanTurns\.all 에 있는 kind "feed-window"/)
+  // 8
+  assert.match(DAILY, /handoffs\.feedRequestsToday 와 맞춰 본다/); assert.match(DAILY, /feedRequestsToday 가 모름\(unknown\)이면 「확인 못 함」/); assert.match(scan, /out\.feedRequestsToday = /)
+  // 9: 맨 앞(a 전) · 보낼 것이 없어도 · 옮긴 줄을 d 가 지우지 않는다
+  assert.ok(at('\n4-2. ') < at('답 기다림 옮기기(늘)') && at('답 기다림 옮기기(늘)') < at('\n   a. 4번 명령에 --json')); assert.match(line('4-2. 완료 없음'), /맨 앞의 「답 기다림 옮기기」는 \*\*늘\*\* 한다/)
+  assert.match(line('답 기다림 옮기기(늘)'), /오늘 보낼 것이 있든 없든 .*T\/orch-notes\.txt 에 옮겨 적는다.*「답 없음」으로 바꿔 적고/); assert.match(line('   d. 결과를'), /위에서 옮긴 줄은 지우지 않고 그 뒤에/)
+})
+
 test('두 지시문 공통 —모드 변경·설치는 어느 예약도 부르지 않는다 · 보험은 하위 명령 다섯 가지 + 집계 하나 · 보고 맨 위에 실을 낱말(mode-invalid)이 지시문에 있다', () => {
   assert.match(DAILY, /orch-mode\.mjs · install-orch\.mjs · orch-tally\.mjs 는 부르지 않는다/); assert.match(DAILY, /너는 그 명령을 부르지 않는다\. 불러도 Claude 창 안에서는 거부된다/)
   assert.match(DAILY, /출력의 degraded 에 mode-invalid 가 있으면 → 보고 맨 위에 「모드 파일\(mode\.json\) 무효 — 매일 모드로 읽음/)

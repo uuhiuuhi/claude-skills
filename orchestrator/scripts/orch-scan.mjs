@@ -166,47 +166,51 @@ export function statusCounts(text) {
 }
 
 /**
- * 날짜별 완료 수(diff) = **그날 새로 done 이 된 스토리 키 수**(전날 끝에 done 이 아니었고 그날 끝에 done) — 총수의 차가 아니라서 되돌아간 스토리가 완료를 깎지 않는다.
- * 하루의 끝 값 = HEAD 의 **첫 부모 줄기**(--first-parent)에서 그 시각 이전 마지막 커밋의 상태표. 합쳐진 옆 갈래의 옛 상태표는 보지 않는다(👤 12-23 — Baroos 12-21 이 637 로 읽혀 -298·+298 이 나온 결함).
+ * 날짜별 완료 수(diff) = **그날 안에 done 으로 바뀐 스토리 키 수** — 이웃한 두 상태표 커밋을 차례로 견줘 센다(하루 끝 값끼리만 견주면 done→review→done 이 0 으로 사라진다). 같은 키는 하루에 한 번만 · 되돌아간 스토리는 완료를 깎지 않는다.
+ * 커밋 = HEAD 의 **첫 부모 줄기**(--first-parent)뿐. 합쳐진 옆 갈래의 옛 상태표는 보지 않는다(👤 12-23 — Baroos 12-21 이 637 로 읽혀 -298·+298 이 나온 결함).
+ * 그날 앞의 상태표가 없거나, 앞 상태표·그날 상태표 중 하나라도 못 읽으면 그날은 「모름」.
  */
 export function doneByDay(clone, nowMs, days) {
   const list = daysBack(nowMs, days + 1) // 첫날 = 기준값 · 그다음 완결 days 일 + 오늘
-  const doneKeys = {} // 날짜 → 그날 끝에 done 인 스토리 키(Set) 또는 「모름」
   const sinceMs = endOfLocalDay(list[0]).getTime() - 30 * 86400000
   let hist = []
   try {
-    hist = git(clone, ['log', '--first-parent', '--format=%H %ct', `--since=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).split('\n').filter(Boolean).map((l) => { const [sha, ct] = l.split(' '); return { sha, ct: Number(ct) } })
+    hist = git(clone, ['log', '--first-parent', '--format=%H %ct', `--since=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).split('\n').filter(Boolean).map((l) => { const [sha, ct] = l.split(' '); return { sha, at: Number(ct) * 1000 } }).filter((h) => h.at <= nowMs)
   } catch (e) {
     // 목록을 못 읽었는데 창 밖 옛 커밋으로 채우면 차이가 0 으로 보인다 — 전부 「모름」
     const why = U(`git log 실패: ${String(e.message).split('\n')[0].slice(0, 100)}`)
     return { diff: Object.fromEntries(list.slice(1).map((d) => [d, why])), avgFullDays: why, daysKnown: 0 }
   }
-  let older
-  const olderThanWindow = () => {
-    if (older === undefined) { try { older = git(clone, ['rev-list', '--first-parent', '-1', `--before=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).trim() } catch { older = '' } }
-    return older
+  const base = hist.findIndex((h) => h.at <= endOfLocalDay(list[0]).getTime()) // 기준값 = 첫날 끝 이전 마지막 커밋
+  const chain = (base < 0 ? hist : hist.slice(0, base + 1)).reverse() // 옛 것 → 새 것
+  if (base < 0) { // 창(30일) 안에 기준값이 없으면 그보다 앞의 마지막 커밋
+    let older = ''
+    try { older = git(clone, ['rev-list', '--first-parent', '-1', `--before=${new Date(sinceMs).toISOString()}`, 'HEAD', '--', SPRINT_REL]).trim() } catch { older = '' }
+    if (older) chain.unshift({ sha: older, at: sinceMs })
   }
-  const shas = {}
-  for (const day of list) {
-    const before = Math.min(endOfLocalDay(day).getTime(), nowMs)
-    // rev-list -1 --before 와 같은 뜻(걷는 순서에서 처음 만나는 「그 시각 이전」 커밋) — 한 번 읽은 목록에서 고른다
-    let sha = hist.find((h) => h.ct * 1000 <= before)?.sha ?? ''
-    if (!sha) sha = olderThanWindow() // 창(30일) 안에 없으면 그보다 앞의 마지막 커밋 — git 한 번만
-    if (!sha) doneKeys[day] = U('그날 이전 상태표 커밋 없음'); else shas[day] = sha
+  const doneOf = (blob) => {
+    if (blob === null) return U('그 커밋에 상태표 없음')
+    const { stories } = parseSprint(blob)
+    return stories.size ? new Set([...stories].filter(([, s]) => s.status === 'done').map(([k]) => k)) : U('그 커밋의 상태표에 스토리 줄 0(구조 이상)') // 빈·깨진 상태표를 done 0 으로 읽지 않는다
   }
-  const days2 = Object.keys(shas)
-  let blobs = []
-  try { blobs = gitBlobs(clone, days2.map((d) => `${shas[d]}:${SPRINT_REL}`)) } catch (e) { blobs = days2.map(() => undefined); for (const d of days2) doneKeys[d] = U(`cat-file 실패: ${e.message.split('\n')[0]}`) }
-  days2.forEach((d, i) => {
-    if (blobs[i] === undefined) return
-    if (blobs[i] === null) { doneKeys[d] = U('그 커밋에 상태표 없음'); return }
-    const { stories } = parseSprint(blobs[i])
-    doneKeys[d] = stories.size ? new Set([...stories].filter(([, s]) => s.status === 'done').map(([k]) => k)) : U('그 커밋의 상태표에 스토리 줄 0(구조 이상)') // 빈·깨진 상태표를 done 0 으로 읽지 않는다
-  })
+  const finished = {}; const unread = {} // 날짜 → 그날 done 으로 바뀐 키(Set) · 그날 견줄 상태표를 못 읽음
+  let prev = null
+  for (let i = 0; i < chain.length; i += 50) { // 상태표가 커서 50개씩 읽는다
+    const part = chain.slice(i, i + 50)
+    let sets
+    try { sets = gitBlobs(clone, part.map((h) => `${h.sha}:${SPRINT_REL}`)).map(doneOf) } catch (e) { sets = part.map(() => U(`cat-file 실패: ${e.message.split('\n')[0]}`)) }
+    part.forEach((h, j) => {
+      const cur = sets[j]; const day = localDay(h.at)
+      h.bad = isUnknown(cur)
+      if (h.bad || prev === null || isUnknown(prev)) unread[day] = true
+      else { finished[day] ??= new Set(); for (const k of cur) if (!prev.has(k)) finished[day].add(k) }
+      prev = cur
+    })
+  }
   const diff = {}
   for (let i = 1; i < list.length; i++) {
-    const a = doneKeys[list[i - 1]]; const b = doneKeys[list[i]]
-    diff[list[i]] = isUnknown(a) || isUnknown(b) ? U('앞뒤 날 중 하나 모름') : [...b].filter((k) => !a.has(k)).length
+    const day = list[i]; const before = chain.findLast((h) => h.at <= endOfLocalDay(list[i - 1]).getTime())
+    diff[day] = !before ? U('그날 이전 상태표 커밋 없음') : before.bad || unread[day] ? U('그날이나 그 앞 상태표 중 못 읽은 것 있음') : finished[day]?.size ?? 0
   }
   const nums = Object.values(diff).filter((v) => typeof v === 'number')
   const full = list.slice(1, -1).map((d) => diff[d]).filter((v) => typeof v === 'number') // 오늘(진행 중) 뺀 완결 일
@@ -402,10 +406,10 @@ export function validObservation(o) {
  * 「할 일 없음」 재료(👤 12-23) — 최근 IDLE.windowH 시간에 뽑은 수·배치 수가 모두 0 인 편성이 이어진 최대 횟수. 유효 관측(N7 · 바닥·완료 단계 재료)과 **따로** 센다:
  *   검증에서 뺀 스토리가 있는 편성(validation 'fail')도 뽑은 수는 사실이라 쓴다. 리허설 · 'missing' · 키 없는 오류 > 0 은 건너뛴다(연속을 끊지도 잇지도 않는다) · 똑같이 겹쳐 적힌 줄은 한 번만.
  *   읽지 못하는 줄(깨진 JSON·칸 이상·미래 시각·같은 runId 인데 다른 내용)은 연속을 끊는다 — 그 뒤에 읽히는 편성이 없으면 마지막 편성도 모름(lastPicked null).
- * → { zeroRun, from, to, lastPicked, lastAt } 또는 「모름」(24시간 안에 쓸 줄이 없음).
+ * → { zeroRun, from, to, lastPicked, lastAt, runs } 또는 「모름」(24시간 안에 쓸 줄이 없음). runs = 편성 0 이 이어진 묶음별 시각 — 보고기가 **보고 시각**의 24시간 창으로 다시 센다(수집 뒤 창 밖으로 나간 편성은 빠진다).
  */
 export function idleRun(text, nowMs) {
-  const seen = new Map(); let run = null; let best = null; let last = null
+  const seen = new Map(); let run = null; let best = null; let last = null; const runs = []
   const broken = () => { run = null; if (last) last = { ...last, picked: null } }
   for (const raw of String(text).split('\n')) {
     const line = raw.trim(); if (!line) continue
@@ -420,10 +424,12 @@ export function idleRun(text, nowMs) {
     if (!count(o.picked) || !count(o.batches)) { broken(); continue }
     last = { at: o.at, picked: o.picked }
     if (o.picked || o.batches) { run = null; continue }
+    if (!run) runs.push([])
+    runs.at(-1).push(new Date(at).toISOString())
     run = run ? { ...run, zeroRun: run.zeroRun + 1, to: o.at } : { zeroRun: 1, from: o.at, to: o.at }
     if (!best || run.zeroRun >= best.zeroRun) best = run
   }
-  return last ? { ...(best ?? { zeroRun: 0, from: null, to: null }), lastPicked: last.picked, lastAt: last.at } : U(`최근 ${IDLE.windowH}시간 쓸 수 있는 편성 기록 없음`)
+  return last ? { ...(best ?? { zeroRun: 0, from: null, to: null }), lastPicked: last.picked, lastAt: last.at, runs } : U(`최근 ${IDLE.windowH}시간 쓸 수 있는 편성 기록 없음`)
 }
 const clsCounts = (excluded) => { const c = {}; for (const e of Array.isArray(excluded) ? excluded : []) { const k = e?.cls === undefined ? '(생략)' : String(e.cls); c[k] = (c[k] ?? 0) + 1 } return c }
 export function readPlannerObs(state, nowMs, days) {
@@ -583,7 +589,7 @@ export function classifyGapSubject(s) {
 const GAP_COMMIT = /^(\d{4}-\d{2}-\d{2}) [\d:]+ \[gap-apply[^\]]*\] 커밋 ([0-9a-f]{7,})/
 export function readHandoffs(p, nowMs, days) {
   const from = daysBack(nowMs, days)[0] // 완결 days 일 + 오늘(research-inside D 의 7일과 같은 창)
-  const out = { windowFrom: from, gapApply: null, feedRequests: null, gitrunnerManual: null }
+  const out = { windowFrom: from, gapApply: null, feedRequests: null, feedRequestsToday: null, gitrunnerManual: null }
   // 틈 적용 커밋(엔진 장부 자동 커밋 제외) — 종류는 커밋 제목으로
   const today = localDay(nowMs)
   const shas = []; const missing = []; let uncovered = false
@@ -615,14 +621,16 @@ export function readHandoffs(p, nowMs, days) {
     }
     out.gapApply = { total: shas.length, byKind, byDay }
   }
-  // 러너일감 요청서(파일 이름 앞 YYYYMMDD)
+  // 러너일감 요청서(파일 이름 앞 YYYYMMDD) — feedRequests = 기간 전체 합계 · feedRequestsToday = 오늘 날짜 파일만(「오늘 넣었다」는 답과 맞춰 볼 값 · 날짜를 못 읽는 파일이 있으면 모름)
   const f = readFeedQueues(p.state)
-  if (isUnknown(f)) out.feedRequests = f
-  else if (Object.values(f.all).some(isUnknown)) out.feedRequests = U('대기열 폴더 중 못 읽은 곳 있음')
+  if (isUnknown(f)) out.feedRequests = out.feedRequestsToday = f
+  else if (Object.values(f.all).some(isUnknown)) out.feedRequests = out.feedRequestsToday = U('대기열 폴더 중 못 읽은 곳 있음')
   else {
     const names = Object.values(f.all).flatMap((x) => x.files)
     const fromN = from.replace(/-/g, ''); const toN = today.replace(/-/g, '')
     out.feedRequests = { count: names.filter((n) => /^(\d{8})/.test(n) && n.slice(0, 8) >= fromN && n.slice(0, 8) <= toN).length }
+    const undated = names.filter((n) => !/^\d{4}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)/.test(n)).length
+    out.feedRequestsToday = undated ? U(`파일 이름에서 날짜를 못 읽는 요청서 ${undated}개`) : names.filter((n) => n.startsWith(toN)).length
   }
   // 깃러너 STATUS.log 의 손 기록(재투입·창 기록 — 자동 done 줄 제외)
   const gd = p.release?.gitrunnerDir
