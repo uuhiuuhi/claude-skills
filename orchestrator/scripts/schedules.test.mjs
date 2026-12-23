@@ -139,5 +139,5 @@ test('두 지시문 공통 — 모드 변경·설치는 어느 예약도 부르�
   assert.deepEqual(called, ['ack', 'insurance', 'send-begin', 'send-check', 'send-finish'])
   assert.match(row('**있으면 안 되는 것**'), /`alert-lib\.mjs takeover`·`loop-start`·`test-alert`/)
   // 예약 이름·모델·주기 표는 그대로(Duet 이 이름을 본다)
-  assert.match(SCH, /\| \*\*총괄 매일 보고\*\* \| opus 5\.5 \(`claude-opus-5-5`\) \| 매일 08:30 \(`30 8 \* \* \*`\)/); assert.match(SCH, /\| \*\*총괄 경보 보험\*\* \| haiku 5\.5 \(`claude-haiku-5-5`\) \| 2시간마다 \(`0 \*\/2 \* \* \*`\)/)
+  assert.match(SCH, /\| \*\*총괄 매일 보고\*\* \| opus 5\.6 \(`claude-opus-5-6`\) \| 매일 08:30 \(`30 8 \* \* \*`\)/); assert.match(SCH, /\| \*\*총괄 경보 보험\*\* \| haiku 5\.5 \(`claude-haiku-5-5`\) \| 2시간마다 \(`0 \*\/2 \* \* \*`\)/)
 })
