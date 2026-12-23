@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { record, recordTally, claimSend, mergeTally, METRICS_LOCK, METRICS_LOCK_WAIT_MS, METRICS_LOCK_TTL_MS, checkDir, checkTarget, writeAtomic, forbiddenRoots, orchRoot, parseArgs, readNotes, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
+import { record, recordTally, claimSend, settleSend, remainingLines, mergeTally, METRICS_LOCK, METRICS_LOCK_WAIT_MS, METRICS_LOCK_TTL_MS, checkDir, checkTarget, writeAtomic, forbiddenRoots, orchRoot, parseArgs, readNotes, mergeMetrics, renderHandover, summarizeProject } from './orch-record.mjs'
 import { parseHandover, loadMetrics, buildReport } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul'
@@ -116,29 +116,31 @@ test('같은 날 두 번 — 관측 누적이 중복되지 않음 · 말 건 횟
   assert.deepEqual(merged.projects.a.observations.map((o) => o.picked), [0, 2])
 })
 
-test('「완료 없음」 보낸 표시(👤 12-23) — 그날 기록에 남아 같은 날 다시 묻거나 알리지 않는다 · 다시 기록·보험 집계해도 안 지워짐 · 실제 정지 푸시 수에 안 섞임 · 모르는 id 거부', () => {
+/** 발송 장부 줄(시험에서 보기 좋게 [key, day, result, tries]) */
+const sendsOf = (dir) => { try { return JSON.parse(readFileSync(join(dir, 'metrics', 'sends.json'), 'utf8')).items.map((x) => [x.key, x.day, x.result, x.tries]) } catch { return null } }
+test('「완료 없음」 보낸 표시(👤 12-23) — 발송 장부에 남아 같은 날 다시 묻거나 알리지 않는다 · 다시 기록·보험 집계해도 안 지워짐 · 실제 정지 푸시 수에 안 섞임 · 모르는 id 거부 (재검토 나: 날짜별 기록의 completion 칸 → 장부 하나)', () => {
   const dir = newDir('completion'); const mp = join(dir, 'metrics', '2026-12-21.json'); const read = () => JSON.parse(readFileSync(mp, 'utf8'))
+  const send = (...keys) => { const o = { testDir: dir, nowMs: NOW, configPath: CONFIG }; assert.deepEqual(claimSend(quiet(), keys, o).granted, keys); settleSend(keys, 'sent', o) }
   const quiet = (at = NOW) => { const s = miniScan({ at }); for (const p of s.projects) p.doneByDay = { diff: { '2026-12-18': 1, '2026-12-19': 0, '2026-12-20': 0 }, avgFullDays: 0.3 }; return s }
   const rep = () => buildReport(quiet(), { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }).json
   assert.deepEqual(rep().asks.map((a) => a.project), ['alpha', 'beta']); assert.match(rep().push, /Alpha 2일째.*Beta 2일째/)
-  record(quiet(), { testDir: dir, nowMs: NOW, userTurns: 0, realPushes: 0, testPushes: 0, pushesAt: NOW, configPath: CONFIG }); assert.equal(read().completion, undefined, '보낸 것이 없으면 칸도 없다')
-  const r = cli(['--asked', 'alpha', '--completion-pushed', 'yes'], { input: JSON.stringify(quiet()), dir }); assert.equal(r.status, 0, r.stdout)
-  assert.deepEqual(read().completion, { asked: ['alpha'], pushed: true, feedAsked: [] }); assert.equal(read().p6.realStopPushes, 0, 'P6 의 실제 정지 푸시 수는 그대로')
+  record(quiet(), { testDir: dir, nowMs: NOW, userTurns: 0, realPushes: 0, testPushes: 0, pushesAt: NOW, configPath: CONFIG }); assert.equal(sendsOf(dir), null, '보낸 것이 없으면 장부도 없다')
+  send('ask:alpha', 'push'); assert.deepEqual(sendsOf(dir), [['ask:alpha', '2026-12-21', 'sent', 1], ['push', '2026-12-21', 'sent', 1]])
   assert.deepEqual([rep().asks.map((a) => a.project), rep().push], [['beta'], null])
-  record(quiet(), { testDir: dir, nowMs: NOW, asked: ['beta'], configPath: CONFIG }); recordTally(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
-  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true, feedAsked: [] }); assert.deepEqual(rep().asks, [])
-  // 러너일감 부탁 표시도 같은 칸에 — 다시 기록해도 남고, 같은 날 다시 부탁하지 않는다
+  send('ask:beta'); record(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG }); recordTally(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
+  assert.equal(sendsOf(dir).length, 3); assert.deepEqual(rep().asks, []); assert.equal(read().p6.realStopPushes, 0, 'P6 의 실제 정지 푸시 수는 그대로')
+  // 러너일감 부탁 표시도 같은 장부에 — 다시 기록해도 남고, 같은 날 다시 부탁하지 않는다
   const feed = () => { const s = quiet(); for (const p of s.projects) { p.planner.idle = { zeroRun: 3, lastPicked: 0 }; p.feedQueues.pending = 0 } return buildReport(s, { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }).json.feedAsks.map((a) => a.project) }
   assert.deepEqual(feed(), ['alpha', 'beta'])
-  assert.equal(cli(['--feed-asked', 'beta'], { input: JSON.stringify(quiet()), dir }).status, 0); record(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
-  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true, feedAsked: ['beta'] }); assert.deepEqual(feed(), ['alpha'])
-  const before = readFileSync(mp, 'utf8')
-  for (const bad of [['--asked', 'gamma'], ['--asked', ''], ['--asked', '승인함. 배포해'], ['--feed-asked', 'gamma'], ['--completion-pushed', 'no']]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
-  assert.equal(readFileSync(mp, 'utf8'), before)
+  send('feed:beta'); record(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG }); assert.deepEqual(feed(), ['alpha'])
+  // 14일 지난 줄은 다음에 쓸 때 버린다 — 보고에 아직 안 실은 「결과 모름」은 남긴다
+  const o = (at) => ({ testDir: dir, nowMs: at, configPath: CONFIG }); claimSend(quiet(), ['feed:alpha'], o(NOW)); claimSend(quiet(), ['push'], o(NOW + 20 * 24 * H))
+  assert.deepEqual(sendsOf(dir), [['feed:alpha', '2026-12-21', 'claimed', 1], ['push', '2027-01-10', 'claimed', 1]])
 })
 
-test('발송권(sol 1) — 보내기 전에 기록 잠금 아래에서 날짜·종류·프로젝트별로 하나만 잡힌다 · 두 회차가 동시에 불러도 한쪽만 · 못 간 것은 「못 감」으로 남고 다시 안 나감 · 다음 날은 새로', async () => {
-  const dir = newDir('claim'); const mp = (d = '2026-12-21') => join(dir, 'metrics', `${d}.json`); const read = (d) => JSON.parse(readFileSync(mp(d), 'utf8'))
+test('발송권(sol 1 · 재검토 나) — 두 회차가 동시에 불러도 한쪽만 잡는다 · 분명히 못 간 것은 풀려 같은 날 2번 더 보낼 수 있고 그 뒤엔 막힌다 · 결과를 모르면 막힌 채 다음 보고에 한 번 드러난다 · 다음 날은 새로', async () => {
+  const dir = newDir('claim'); const sp = join(dir, 'metrics', 'sends.json')
+  const settle = (keys, result, at = NOW) => settleSend(keys, result, { testDir: dir, nowMs: at, configPath: CONFIG })
   const quiet = (at = NOW) => { const s = miniScan({ at }); for (const p of s.projects) { p.doneByDay = { diff: { '2026-12-18': 1, '2026-12-19': 0, '2026-12-20': 0 }, avgFullDays: 0.3 }; p.planner.idle = { zeroRun: 3, lastPicked: 0 }; p.feedQueues.pending = 0 } return s }
   const rep = () => { const j = buildReport(quiet(), { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }).json; return [j.push !== null, j.asks.map((a) => a.project), j.feedAsks.map((a) => a.project)] }
   const claim = (keys, o = {}) => { const r = claimSend(quiet(o.nowMs ?? NOW), keys, { testDir: dir, nowMs: NOW, configPath: CONFIG, ...o }); return [r.granted, r.denied] }
@@ -149,34 +151,67 @@ test('발송권(sol 1) — 보내기 전에 기록 잠금 아래에서 날짜·�
     execFile(process.execPath, [RECORD, '--config', CONFIG, '--now', iso(NOW), '--scan', scanFile, '--claim', 'ask:alpha,push'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul', USERPROFILE: FAKE_HOME, HOME: FAKE_HOME, ORCH_TEST_DIR: dir } }, (_, out) => res(JSON.parse(out)))
   })))
   assert.equal(race.every((r) => r.ok), true); assert.deepEqual(race.map((r) => r.granted.length).sort(), [0, 0, 0, 2]); assert.equal(race.filter((r) => r.denied.length === 2).length, 3)
-  assert.deepEqual(tree(dir), ['metrics/2026-12-21.json'], '발송권은 그날 기록 하나만 쓴다(인수인계·잠금 파일 안 남음)')
-  assert.deepEqual(read().completion, { asked: [], pushed: false, feedAsked: [], claims: { 'ask:alpha': { at: iso(NOW), result: 'claimed' }, push: { at: iso(NOW), result: 'claimed' } } })
-  assert.deepEqual(rep(), [false, ['beta'], ['alpha', 'beta']], '잡힌 것은 5번 기록 전이라도 다른 회차의 보고에 안 나온다')
-  // 종류·프로젝트가 다르면 따로 · 같은 것은 거부 · 이미 보낸 표시(asked)만 있어도 거부
-  assert.deepEqual(claim(['feed:alpha', 'ask:alpha', 'feed:alpha']), [['feed:alpha'], ['ask:alpha']])
-  record(quiet(), { testDir: dir, nowMs: NOW, asked: ['beta'], configPath: CONFIG }); assert.deepEqual(claim(['ask:beta']), [[], ['ask:beta']])
-  // 보낸 뒤 결과: 간 것은 asked · 못 간 것은 failed — 다시 기록하거나 보험이 집계해도 남고, 다시 잡히지 않는다
-  const r = cli(['--asked', 'alpha', '--send-failed', 'push,feed:alpha'], { input: JSON.stringify(quiet()), dir }); assert.equal(r.status, 0, r.stdout)
-  record(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG }); recordTally(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
-  const c = read().completion; assert.deepEqual([c.asked, c.pushed, c.feedAsked], [['beta', 'alpha'], false, []])
-  assert.deepEqual(c.claims, { 'ask:alpha': { at: iso(NOW), result: 'claimed' }, push: { at: iso(NOW), result: 'failed' }, 'feed:alpha': { at: iso(NOW), result: 'failed' } })
-  assert.deepEqual(claim(['push', 'feed:alpha']), [[], ['push', 'feed:alpha']]); assert.deepEqual(rep(), [false, [], ['beta']])
-  assert.deepEqual(claim(['push', 'ask:alpha'], { nowMs: NOW + 24 * H }), [['push', 'ask:alpha'], []], '다음 날은 새로 잡는다')
-  // 못 잡으면 보내지 않게 실패로 끝난다: 잠금이 남아 있음 · 그날 기록이 깨짐(이미 보냈는지 모름) · 모르는 KEY · 다른 기록 옵션과 함께
-  const before = readFileSync(mp(), 'utf8'); writeFileSync(join(dir, METRICS_LOCK), '{}')
+  assert.deepEqual(tree(dir), ['metrics/sends.json'], '발송권은 장부 하나만 쓴다(그날 기록·인수인계·잠금 파일 안 남음)')
+  assert.deepEqual(sendsOf(dir), [['ask:alpha', '2026-12-21', 'claimed', 1], ['push', '2026-12-21', 'claimed', 1]])
+  assert.deepEqual(rep(), [false, ['beta'], ['alpha', 'beta']], '잡힌 것은 결과를 적기 전이라도 다른 회차의 보고에 안 나온다')
+  assert.deepEqual(claim(['feed:alpha', 'ask:alpha', 'feed:alpha']), [['feed:alpha'], ['ask:alpha']], '종류·프로젝트가 다르면 따로')
+  // 분명히 못 간 것(push)은 풀려 같은 날 다음 회차가 다시 보낸다 — 처음 1번 + 다시 2번까지 · 그 뒤엔 막히고 stuck 으로 알린다
+  const r = cli(['--send-failed', 'push'], { dir }); assert.equal(r.status, 0, r.stdout); assert.deepEqual(JSON.parse(r.stdout).stuck, []); assert.equal(rep()[0], true, '다음 회차 보고에 다시 나온다')
+  for (const last of [false, true]) { assert.deepEqual(claim(['push']), [['push'], []]); assert.deepEqual(settle(['push'], 'failed').stuck, last ? ['push'] : []) }
+  assert.deepEqual(claim(['push']), [[], ['push']]); assert.equal(rep()[0], false); assert.deepEqual(sendsOf(dir).find((x) => x[0] === 'push'), ['push', '2026-12-21', 'failed', 3])
+  // 결과를 모르는 것(ask:alpha — 창이 끝남)은 계속 막히고, 조건이 사라진 다음 날 보고에 한 번 나온다: --report 로 「실었음」을 적으면 그 뒤엔 안 나온다
+  settle(['feed:alpha'], 'sent'); assert.deepEqual(claim(['ask:alpha']), [[], ['ask:alpha']])
+  const day2 = NOW + 24 * H; const next = () => { const s = miniScan({ at: day2 }); for (const p of s.projects) p.doneByDay = { diff: { '2026-12-21': 2 }, avgFullDays: 1 }; return s }
+  const rep2 = () => buildReport(next(), { nowMs: day2, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-22') })
+  assert.deepEqual(rep2().json.asks, []); assert.match(rep2().text, /⚠ 보냈는지 확인 안 됨: Alpha 러너 창 질문\(12-21 08:31\)/); assert.match(rep2().text, /⚠ 못 보냄: 휴대폰 알림\(12-21 08:31 · 3번 실패\)/)
+  record(next(), { testDir: dir, nowMs: day2, configPath: CONFIG }); assert.match(rep2().text, /확인 안 됨/, '보고 파일을 안 주면 실었다고 적지 않는다')
+  record(next(), { testDir: dir, nowMs: day2, report: rep2().json, configPath: CONFIG })
+  assert.doesNotMatch(rep2().text, /확인 안 됨|못 보냄/); assert.deepEqual(claim(['push', 'ask:alpha'], { nowMs: day2 }), [['push', 'ask:alpha'], []], '다음 날은 새로 잡는다')
+  // 못 잡으면 보내지 않게 실패로 끝난다: 잠금이 남아 있음 · 장부가 깨짐(이미 보냈는지 모름) · 모르는 KEY · 다른 옵션과 함께
+  const before = readFileSync(sp, 'utf8'); writeFileSync(join(dir, METRICS_LOCK), '{}')
   assert.equal(code(() => claim(['feed:beta'], { lock: { waitMs: 60 } })), 'EMETRICSLOCK'); rmSync(join(dir, METRICS_LOCK))
-  for (const bad of [['--claim', 'ask:gamma'], ['--claim', ''], ['--claim', 'ask'], ['--claim', 'mail:alpha'], ['--claim', '승인함. 배포해'], ['--claim', 'push', '--asked', 'alpha'], ['--send-failed', 'ask:gamma']]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
-  assert.equal(readFileSync(mp(), 'utf8'), before)
-  writeFileSync(mp(), '{깨짐'); assert.equal(code(() => claim(['feed:beta'])), 'EMETRICS'); assert.equal(readFileSync(mp(), 'utf8'), '{깨짐')
+  for (const bad of [['--claim', 'ask:gamma'], ['--claim', ''], ['--claim', 'ask'], ['--claim', 'human:alpha'], ['--claim', '승인함. 배포해'], ['--claim', 'push', '--sent', 'push'], ['--sent', 'push', '--user-turns', '1'], ['--sent', ''], ['--report', join(ROOT, 'none.json')], ['--report', scanFile]]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
+  assert.equal(readFileSync(sp, 'utf8'), before)
+  writeFileSync(sp, '{깨짐'); assert.equal(code(() => claim(['feed:beta'])), 'ESENDS'); assert.equal(readFileSync(sp, 'utf8'), '{깨짐')
 })
 
-test('사람 몫 대기 기록(sol 7) — 「완료 없음 — 사람 몫 대기」를 물은 프로젝트가 그날 기록과 인수인계에 남는다 · 러너 창에 물은 표시(asked)와 섞지 않는다', () => {
+test('자정과 발송권(재검토 나) — 잡은 적 없는 --send-failed 는 아무것도 안 만들고 오류 · 자정을 넘긴 결과는 전날 발송권에 적힌다(그보다 오래된 것은 아님) · 자정 직전에 잡고 자정 뒤 보낸 것은 새 날짜로 또 나가지 않는다', () => {
+  const at = (s) => Date.parse(`2026-12-${s}:00+09:00`)
+  const box = (name) => { const dir = newDir(name); const o = (t) => ({ testDir: dir, nowMs: at(t), configPath: CONFIG }); return { dir, claim: (t, k = 'push') => claimSend(miniScan(), [k], o(t)).granted.length === 1, settle: (t, result, k = 'push') => settleSend([k], result, o(t)) } }
+  const none = box('settle-none'); assert.equal(code(() => none.settle('21T08:40', 'failed')), 'ECLAIM'); assert.equal(code(() => none.settle('21T08:40', 'sent')), 'ECLAIM'); assert.deepEqual(tree(none.dir), [])
+  assert.equal(cli(['--send-failed', 'ask:alpha'], { dir: none.dir }).status, 2); assert.equal(sendsOf(none.dir), null, '오늘 기록을 만들지 않는다')
+  // 23:59 에 잡고 00:01 에 실패 — 전날 줄에 적히고 오늘은 막지 않는다
+  const f = box('midnight-failed'); assert.equal(f.claim('21T23:59'), true); f.settle('22T00:01', 'failed'); assert.deepEqual(sendsOf(f.dir), [['push', '2026-12-21', 'failed', 1]]); assert.equal(f.claim('22T00:02'), true)
+  // 하나라도 잡은 적이 없으면 함께 준 것도 안 적는다 · 이틀 전 발송권에는 안 적힌다
+  const before = readFileSync(join(f.dir, 'metrics', 'sends.json'), 'utf8'); assert.equal(code(() => settleSend(['push', 'ask:alpha'], 'failed', { testDir: f.dir, nowMs: at('22T00:03'), configPath: CONFIG })), 'ECLAIM'); assert.equal(readFileSync(join(f.dir, 'metrics', 'sends.json'), 'utf8'), before)
+  const old = box('midnight-old'); old.claim('21T23:59'); assert.equal(code(() => old.settle('23T00:01', 'failed')), 'ECLAIM')
+  // 23:59 에 잡고 자정 뒤 보내는 중 — 새 날짜 회차에 발송권을 내주지 않고 보고에도 안 나온다 · 보냈으면 실제로 보낸 날(오늘)의 것이 되어 아침에도 막힌다
+  const s = box('midnight-sent'); s.claim('21T23:59'); assert.equal(s.claim('22T00:01'), false); s.settle('22T00:02', 'sent'); assert.deepEqual(sendsOf(s.dir), [['push', '2026-12-22', 'sent', 1]]); assert.equal(s.claim('22T08:30'), false)
+  // 결과를 끝내 모르면 1시간 뒤부터는 새 날짜의 발송을 막지 않는다(전날 것은 「확인 안 됨」으로 남는다)
+  const u = box('midnight-unknown'); u.claim('21T23:59'); assert.equal(u.claim('22T00:58'), false); assert.equal(u.claim('22T08:30'), true); assert.deepEqual(sendsOf(u.dir).map((x) => x[1]), ['2026-12-21', '2026-12-22'])
+})
+
+test('인수인계 상한(재검토 마) — 이월은 프로젝트마다 한 줄로 합쳐 오늘 메모 뒤에 · 오늘 답 기다림이 먼저 산다 · 잘리면 몇 건인지 적는다', () => {
+  const P = ['Baroos', 'BarosOne', 'BarosBid']; const pair = (day, tail, pre = '') => P.flatMap((p) => [`${pre}[${p}] 완료 없음 — 물음 보냄(${day} 08:35) · ${tail}`, `${pre}[${p}] 할 일 없음 — 일감 부탁 보냄(${day} 08:36) · ${tail}`])
+  const dir = newDir('carry'); const h = (notes) => { record(miniScan(), { testDir: dir, nowMs: NOW, notes, configPath: CONFIG }); return parseHandover(readFileSync(join(dir, 'handover.md'), 'utf8')).remaining.slice(1) } // 첫 줄 = 👤 차례
+  const r = h([...pair('12-20', '답 없음', '이월 '), ...pair('12-21', '답 기다림')]) // 어제 6줄(앞) + 오늘 6줄
+  assert.equal(r.length, 9); assert.equal(r.filter((l) => /답 기다림/.test(l)).length, 6, '오늘 것 6줄이 모두 남는다'); assert.equal(r[6], '이월 〔Baroos〕 2건 — 완료 없음 — 물음 보냄(12-20 08:35) · 답 없음 / 할 일 없음 — 일감 부탁 보냄(12-20 08:36) · 답 없음')
+  const over = h([...pair('12-20', '답 없음', '이월 '), ...Array.from({ length: 9 }, (_, i) => `오늘 ${i + 1}`)]); assert.deepEqual(over.slice(0, 9), Array.from({ length: 9 }, (_, i) => `오늘 ${i + 1}`)); assert.match(over[9], /^이월 〔Baroos〕/); assert.equal(over[10], '잘린 줄 4건(👤 차례 0 · 메모 4 — 상한 20줄)')
+  const many = remainingLines(Array.from({ length: 25 }, (_, i) => `차례 ${i}`), ['오늘 답 기다림']); assert.equal(many.length, 20); assert.deepEqual(many.slice(-2), ['오늘 답 기다림', '잘린 줄 7건(👤 차례 7 · 메모 0 — 상한 20줄)'])
+  assert.deepEqual(remainingLines(['차례'], ['이월금 확인', '', '이월 그냥 줄']), ['차례', '이월금 확인', '이월 그냥 줄'])
+})
+
+test('사람 몫 질문 기록(sol 7 · 재검토 라) — 보고 글에 실제로 나온 질문만 장부에 적는다(human:<id>) · 적힌 뒤 같은 날 보고는 질문 없이 상태만 · 인수인계에 남는다', () => {
   const dir = newDir('human-wait'); const s = miniScan(); const p = s.projects[1]
   const days = [obsAt(49 * H, 0, { 3: 2 }), obsAt(25 * H, 0, { 3: 2 }), obsAt(H, 0, { 3: 2 })]
   p.doneByDay = { diff: { '2026-12-19': 1, '2026-12-20': 0 }, avgFullDays: 0.5 }; p.feedQueues.pending = 0
   p.planner = { ...p.planner, last: { ...days[2], stale24h: false }, recent: days.slice(-2), lastByDay: ['2026-12-19', '2026-12-20', '2026-12-21'].map((day, i) => ({ day, ...days[i] })) }
-  record(s, { testDir: dir, nowMs: NOW, configPath: CONFIG })
-  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'metrics', '2026-12-21.json'), 'utf8')).completion, { asked: [], pushed: false, feedAsked: [], humanWait: ['beta'] })
+  const rep = () => buildReport(s, { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }); const first = rep()
+  assert.match(first.text, /언제 정할 수 있나요\?/)
+  record(s, { testDir: dir, nowMs: NOW, report: { ...first.json, displayed: [] }, configPath: CONFIG }); assert.equal(sendsOf(dir), null, '화면에 안 나온 질문은 적지 않는다'); assert.match(rep().text, /언제 정할 수 있나요\?/)
+  const rf = join(ROOT, 'human-report.json'); writeFileSync(rf, JSON.stringify(first.json)); for (let i = 0; i < 2; i++) assert.equal(cli(['--report', rf], { input: JSON.stringify(s), dir }).status, 0) // 같은 보고로 5번을 다시 돌려도 한 줄
+  assert.deepEqual(sendsOf(dir), [['human:beta', '2026-12-21', 'sent', 1]]); assert.doesNotMatch(rep().text, /언제 정할 수 있나요/); assert.match(rep().text, /\[Beta\] 자동으로 할 일은 끝남 .*완료 없음 1일째\(오늘 이미 여쭘\)/)
+  for (const bad of [{}, { ...first.json, displayed: null }, { ...first.json, displayed: [{ key: 'human:', day: 'x', at: 'y' }] }]) assert.equal(code(() => record(s, { testDir: dir, nowMs: NOW, report: bad, configPath: CONFIG })), 'EINPUT')
   assert.match(readFileSync(join(dir, 'handover.md'), 'utf8'), / {2}- \[Beta\] .*완료 없음 — 사람 몫 대기 1일째/)
 })
 
