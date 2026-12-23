@@ -29,6 +29,7 @@ if (process.env.E2E_STOP) {
   const info = JSON.parse(process.env.E2E_STOP), dir = join('_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'exit-info.json'), JSON.stringify({ ...info, at: new Date().toISOString() }))
+  appendFileSync(join(dir, 'run-summary.log'), '[' + new Date().toISOString() + '] ──────── STORY ' + info.story + ' ────────\\n')
   process.exit(info.code)
 }
 `
@@ -92,8 +93,15 @@ function killedWhileHolding(fx, cwd = fx.proj) {
 
 describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 가른다(2026-12-23)', { timeout: 300_000 }, () => {
   const K = '2-1-a'
-  const after = (t, info) => {
+  const after = (t, info, { pair = false } = {}) => {
     const fx = fixture(t)
+    if (pair) { // 파일이 안 겹치는 두 스토리 = 한 배치 · 병렬 끔(순차)
+      const art = join(fx.proj, '_bmad-output', 'implementation-artifacts'), cfg = join(fx.auto, 'auto.config.json')
+      writeFileSync(cfg, JSON.stringify({ ...JSON.parse(read(cfg)), parallel: 1 }))
+      writeFileSync(join(art, 'sprint-status.yaml'), 'development_status:\n  2-1-a: ready-for-dev\n  2-2-b: ready-for-dev\n')
+      for (const k of ['2-1-a', '2-2-b']) writeFileSync(join(art, `${k}.md`), `# Story ${k}\n\nStatus: ready-for-dev\n\n## Tasks / Subtasks\n\n- [ ] T1\n\n### File List\n\n- \`src/${k}.ts\`\n\n## Dev Notes\n`)
+      git(fx.proj, 'add', '-A'); git(fx.proj, 'commit', '-qm', 'pair')
+    }
     git(fx.proj, 'rm', '-q', 'tools/auto/night-queue.json'); git(fx.proj, 'commit', '-qm', 'no manual queue') // 수동 큐가 없어야 편성기가 하루 기록(planned)을 남긴다
     const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(info) } })
     assert.equal(r.engineRuns, 1, r.out.slice(-2000))
@@ -111,6 +119,10 @@ describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 
     assert.deepEqual([limit.win.total, limit.planned], [0, []])
     const qa = after(t, { code: 1, kind: 'qa', story: K })
     assert.deepEqual([qa.win.total, qa.planned], [1, [K]])
+  })
+  it('순차 배치가 앞 스토리에서 끊기면 시작도 못 한 뒤 스토리는 하루 기록에서 빠진다(무진전 횟수를 쓰지 않는다)', (t) => {
+    const { win, planned } = after(t, { code: 1, kind: 'qa', story: K }, { pair: true })
+    assert.deepEqual([win.total, planned], [1, [K]])
   })
 })
 

@@ -29,10 +29,9 @@ import * as RULES from './runner-rules.mjs'
 // 해석 규칙을 고칠 일이 있으면 story-ledger.mjs 한 곳만 고친다. 종전 소비자 호환을 위해 재수출한다.
 import {
   MOCKUP_GATE_DEFAULT, openFindings, isHumanGateLine,
-  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction, foreignWait, foreignWaitText,
+  readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction,
 } from './story-ledger.mjs'
-import { foreignJudge, setNoDeferPaths } from './runtime/review-scope.mjs'
-import { refreshFindings } from './runtime/story-writes.mjs'
+import { keepImportantFindings } from './runtime/review-tail.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
 import { buildDag, parseDependsOn, shortKey as shortOf, validatePlan } from './plan-dag.mjs'
@@ -146,24 +145,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // 원장 파일 자체가 없으면(엔진을 한 번도 안 돌린 저장소) 판단하지 않고 엔진에 맡긴다.
   const hasLedger = existsSync(join(ART, 'auto-pipeline-logs', 'state.json'))
   const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && !RULES.implementerRecord(engineLedger, key)
-  setNoDeferPaths(cfg.autonomy?.noDeferPaths)
   const deferredText = readIf(join(ART, 'deferred-work.md')) ?? ''
   const sprintText = readIf(join(ART, 'sprint-status.yaml'))
-  // (2026-12-23 BarosOne 22-7) 다른 스토리로 넘긴 high·5범주 지적은 담당이 확인될 때까지 원 스토리에 열린 채 남는다 — 엔진과 같은 판정기로 본다.
-  const storyText = new Map()
-  const readStoryFor = (key) => {
-    if (!storyText.has(key)) storyText.set(key, readIf(join(ART, key + '.md')))
-    const text = storyText.get(key)
-    return text === null ? null : { key, file: `_bmad-output/implementation-artifacts/${key}.md`, text }
-  }
-  const foreignWaitFor = (key, text) => foreignWait(text, foreignJudge({ story: key, ownKey: key, ownText: text, sprintText, readStory: readStoryFor }))
-  /** 열린 것이 **담당을 못 찾은** 지적뿐이면 제외하고 사람 확인 자리에 올린다(true · ③ 사람 몫) — 개발도 재검토도 이것을 못 푼다. 담당이 확인되면 다음 편성이 마감 재검수로 다시 연다.
-   *  담당이 있는 것이 하나라도 섞였으면 먼저 편성한다 — 엔진이 그것부터 담당에게 넘기고(검토 워커 없이) 나머지만 남긴다. */
-  const heldOut = (key, wait) => {
-    if (!wait?.only || wait.held.some((f) => f.verdict.kind === 'ready')) return false
-    gateOut(key, 'question', '담당을 못 찾아 완료가 막힌 지적 ' + wait.held.length + '건(이관 확인 대기): ' + foreignWaitText(wait.held) + ' · 푸는 길: 그 파일을 맡을 미완 스토리 하나의 File List 에 적기(없으면 새 스토리 등재) — 담당이 확인되면 자동 편성', 3)
-    return true
-  }
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''
   const inboxText = readIf(join(ART, 'DECISIONS-INBOX.md')) ?? ''
   const verdictsPath = String(gateCfg.verdictsPath ?? MOCKUP_GATE_DEFAULT.verdictsPath).split(/[/\\]+/).filter(Boolean)
@@ -283,21 +266,16 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       const stages = mp.stage ? ['create', 'mockup', 'dev', 'review'] : ['create', 'dev', 'review']
       return { ...r, kind: 'new', files: [], stages, force: false, notes: [mp.note].filter(Boolean) }
     }
-    const wait = foreignWaitFor(r.key, text)
-    const s = wait ? wait.signals : readStorySignals(text) // 이관 대기 줄은 이 스토리가 회수할 일감이 아니다 — 나머지로 판정한다
+    const s = readStorySignals(text)
     depsOf.set(r.key, depsFrom(r.key, text))
     if (s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman)
-    if (heldOut(r.key, wait)) return null
     if (s.unfinishedTasks === 0 && s.humanGateTasks > 0 && s.openPatches === 0 && r.status !== 'review') {
       return gateOut(r.key, 'gate', '사람 게이트만 남음: ' + String(s.humanGateLines[0] ?? '').slice(0, 120))
     }
     const recovery = r.status === 'review' || r.status === 'in-progress'
     const notes = []
     let kind, stages
-    if (((r.status === 'review' && s.unfinishedTasks === 0) || (recovery && (awaitingReview(r.key) || wait?.only))) && s.openPatches === 0 && !s.openDecision) {
-      kind = 'closeout'; stages = ['review']
-      if (wait) notes.push('이관 담당 확인 — 접수 확인 뒤 닫고 재검수')
-    }
+    if (((r.status === 'review' && s.unfinishedTasks === 0) || (recovery && awaitingReview(r.key))) && s.openPatches === 0 && !s.openDecision) { kind = 'closeout'; stages = ['review'] }
     else {
       kind = recovery ? 'recovery' : 'new'
       stages = kind === 'recovery' ? ['dev'] : ['create', 'dev', 'review']
@@ -385,8 +363,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     const fileWaitOn = waitKeys.filter((k) => !depMet(k, r.key))
     if (fileWaitOn.length) return exclude(r.key, '① 선행 대기(같은 파일): ' + fileWaitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn: fileWaitOn }), null
     const raw = readIf(join(ART, r.key + '.md'))
-    // 원장에서 이 스토리 몫으로 넘어온 열린 지적·옛 「소유 미상」을 넣어 센다 — 엔진이 이 스토리를 시작할 때 파일에 적는 것과 같은 함수(여기서는 메모리에서만)
-    const text = raw === null ? null : refreshFindings(raw, { key: r.key, ledger: deferredText }).text
+    // 표식이 붙은 채 남은 중요 지적·옛 「소유 미상」을 이 스토리 몫으로 센다 — 엔진이 이 스토리를 시작할 때 파일에 적는 것과 같은 함수(여기서는 메모리에서만)
+    const text = raw === null ? null : keepImportantFindings(raw, { story: r.key, noDeferPaths: cfg.autonomy?.noDeferPaths, ledger: deferredText }).text
     if (AUTO) return judgeAuto(r, section, text)
     if (text === null) {
       const gate = mockupGateOk(section, r.key, verdicts, gateCfg)
@@ -397,10 +375,8 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       if (chainBlocksNew) return exclude(r.key, CHAIN_WHY()), null
       return { ...r, kind: 'new', files: [], stages: ['create', 'dev', 'review'], force: false }
     }
-    const wait = foreignWaitFor(r.key, text)
-    const s = wait ? wait.signals : readStorySignals(text)
+    const s = readStorySignals(text)
     depsOf.set(r.key, depsFrom(r.key, text))
-    if (heldOut(r.key, wait)) return null
     // 선택 기능을 켜면 guarded 도 full 처럼 「사람 질문 대기」 표식 스토리 자신은 편성하지 않는다 — 단계 B 대기 선행이 표식으로 뒤 스토리를 풀어 주면서
     // 자기는 마감 재검수로 다시 도는 일을 막는다(sol 6.2 H · 꺼지면 종전 그대로).
     if (STAGE_A_OPT && r.stageADone && (r.status === 'in-progress' || r.status === 'review') && s.blockedOnHuman) return gateOut(r.key, 'question', '사람 질문 대기: ' + s.blockedOnHuman) // 표식 붙은 스토리만(표식 없는 스토리는 종전 그대로)
@@ -423,7 +399,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
       // 규칙 10: review 상태 + 고칠 것 0 = **마감 재검수 후보** — 재검수 1회가 통과하면 done,
       // 새 findings 가 나오면 회수 재고가 된다. 종전에는 제외만 해서 미마무리가 영구 적체됐다.
       // in-progress 인데 0/0 인 기형 상태만 종전대로 제외(사람 확인 대상).
-      if (r.status !== 'review' && !wait) return exclude(r.key, '회수분 0 — force 재실행은 헛돈다(규칙 8)'), null
+      if (r.status !== 'review') return exclude(r.key, '회수분 0 — force 재실행은 헛돈다(규칙 8)'), null
       kind = 'closeout'
     } else if (recovery && s.unfinishedTasks === 0 && s.openPatches > 0) {
       return exclude(r.key, '열린 Patch ' + s.openPatches + '건인데 미완 Task 0 — dev 재투입 전제 미충족(규칙 4 · 라운드 절은 사람이 연다)'), null

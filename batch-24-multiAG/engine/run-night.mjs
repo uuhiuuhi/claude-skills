@@ -55,7 +55,7 @@ import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
 import { countHeldFiles, findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
 import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
-import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, ENV_STOP, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, recordRound, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
+import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, ENV_STOP, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, notStartedStories, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, recordRound, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
 const ENGINE = fileURLToPath(resolveAsf('auto-story-pipeline.mjs'))
 // mockup 단계가 든 배치는 목업 폴더(config mockupGate.mockupsDir · 기본 mockups)를 스토리 커밋에 함께 싣는다 —
@@ -1622,8 +1622,7 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
       done({ story: wt.story, code: c })
     }
     assertOperationalRuntime()
-    // 함께 도는 스토리 이름 — 서로의 워크트리는 안 보이므로 그 스토리에게는 이관하지 않는다(엔진 foreignJudge busy · 2026-12-23)
-    const child = spawn(process.execPath, engineArgsFor(wt), { cwd: wt.dir, stdio: 'inherit', env: { ...WORKTREE_ENV, AUTO_PARALLEL_STORIES: storyList.join(',') } })
+    const child = spawn(process.execPath, engineArgsFor(wt), { cwd: wt.dir, stdio: 'inherit', env: WORKTREE_ENV })
     wt.spawned = true
     child.on('close', (c) => finishOne(c ?? 1))
     child.on('error', () => finishOne(1))
@@ -2047,7 +2046,9 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     }
     // 엔진 부기는 그 배치가 적은 것이고 통합 게이트가 다른 실패로 덮지 않았을 때만 믿는다
     const mine = stopInfo && Number(stopInfo.code) === engineCode && code === engineCode && Date.parse(stopInfo.at ?? '') >= Date.parse(started)
-    results.push({ label, code, ...(mine ? { kind: stopInfo.kind, held: stopInfo.held ?? [] } : {}), started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
+    let notStarted = []
+    if (code !== 0 && !dryRun) try { notStarted = notStartedStories(readFileSync(join(LOG_DIR, 'run-summary.log'), 'utf8'), batch.stories, started) } catch { /* 일지 없음 = 모른다 → 종전대로 센다 */ }
+    results.push({ label, code, notStarted, ...(mine ? { kind: stopInfo.kind, held: stopInfo.held ?? [] } : {}), started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
     record(`- ${code === 0 ? '완주' : isReviewPendingExit(code) ? `⏳ 리뷰 대기(exit ${code} · 다음 편성이 마감 재검수)` : `**중단(exit ${code})**`}: ${label}`)
     if (code !== 0) {
       // 순차 워커는 **본 트리**에서 돌았다 — STOP 이 남긴 미완 변경을 그대로 두면 다음 슬롯의 refresh 가

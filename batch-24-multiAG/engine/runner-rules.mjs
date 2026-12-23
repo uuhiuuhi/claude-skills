@@ -266,6 +266,8 @@ export function mergeStateJson(oursText, theirsText, { preferKeys = [] } = {}) {
   if (!ours || typeof ours !== 'object' || Array.isArray(ours) || !theirs || typeof theirs !== 'object' || Array.isArray(theirs)) return null
   const mine = (k) => (preferKeys ?? []).some((p) => k === p || k.startsWith(`${p}::`) || k.startsWith(`${p}-`))
   const out = { ...ours }
+  // 못 돈 시험 목록(unstarted)은 그 스토리 자신의 작업 폴더 값만 정본이다 — 남의 옛 사본이 이미 통과해 지운 목록을 되살리지 않게 착지 스토리 것만 본다(2026-12-23)
+  if (theirs.unstarted) theirs.unstarted = Object.fromEntries(Object.entries(theirs.unstarted).filter(([k]) => mine(k)))
   for (const [section, tv] of Object.entries(theirs)) {
     const ov = out[section]
     if (!tv || typeof tv !== 'object' || Array.isArray(tv)) { if (!(section in out)) out[section] = tv; continue }
@@ -451,22 +453,23 @@ export function stopRecord(win, worstCode, label) {
 export const ENV_STOP = 'environment'
 export const BREAKER_ENV_TOTAL = 4
 
-/** 배치 하나가 차단기에 무엇으로 세어지나 — {code, label}(code 0 = 완주) 또는 code ENV_STOP.
- *  r.kind = 엔진 부기(exit-info)의 종류 · r.held = 그 배치에서 **앞서 보류된** 스토리 [{story, kind}] — 뒤 스토리가 한도(5)로 끝나도 앞의 정지는 센다. */
+/** 배치 하나에 환경 정지가 있었나(env) · 환경 정지 말고 무엇으로 멈췄나(code · 0 = 없음). 한 배치에 둘이 섞이면 둘 다 나온다.
+ *  r.kind = 엔진 부기(exit-info)의 종류 · r.held = 그 배치에서 보류된 스토리 [{story, kind}] — 뒤 스토리가 한도(5)로 끝나도 앞의 정지는 센다. */
 export function breakerStop(r) {
-  const code = Number(r?.code), held = r?.held ?? []
-  if (code === 1 && r.kind === ENV_STOP) return { code: ENV_STOP, label: r.label }
-  if (code === 5 && held.length) return { code: held.every((h) => h.kind === ENV_STOP) ? ENV_STOP : 1, label: r.label }
-  return { code, label: r?.label }
+  const code = Number(r?.code), held = r?.held ?? [], envOnly = code === 1 && r.kind === ENV_STOP
+  return {
+    env: envOnly || held.some((h) => h.kind === ENV_STOP),
+    code: envOnly ? 0 : code === 5 && held.some((h) => h.kind !== ENV_STOP) ? 1 : code,
+    label: r?.label,
+  }
 }
 /** 라운드 결과 전체 → 창 기록 — 종전처럼 라운드당 고장 1건을 세되, 환경 정지는 다른 고장을 가리지 않게 따로 한 번 센다. */
 export function recordRound(win, results) {
-  const stops = (results ?? []).map(breakerStop).filter((s) => s.code !== 0)
-  if (!stops.length) return stopRecord(win, null)
-  const rest = stops.filter((s) => s.code !== ENV_STOP)
-  const main = rest.find((s) => !isReviewPendingExit(s.code)) ?? rest[0]
+  const all = (results ?? []).map(breakerStop), stops = all.filter((s) => s.code !== 0), env = all.some((s) => s.env)
+  if (!stops.length && !env) return stopRecord(win, null)
+  const main = stops.find((s) => !isReviewPendingExit(s.code)) ?? stops[0]
   const w = main ? stopRecord(win, main.code, main.label) : win
-  return rest.length < stops.length ? stopRecord(w, ENV_STOP) : w
+  return env ? stopRecord(w, ENV_STOP) : w
 }
 /** 엔진 부기 중 「앞서 보류된 스토리」 — 감시자가 뒤 스토리의 한도(5)만 보고 앞의 구현자 기록 누락을 놓치지 않게 그 정지로 바꿔 읽는다. */
 export function unmaskHeldStop(info) {
@@ -601,15 +604,24 @@ export function limitRefundKeys(batchStories, commitFileLists) {
  *  replan 단계가 든 배치는 헛돈 것도 회차 +1 로 세어 두 라운드 만에 7-4·7-6·8-4 가 「자율 한계」 사람 질문으로 빠졌다(한도는 날씨다).
  *  fileListsOf(result) 는 그 배치 베이스 이후 라운드 커밋의 파일 목록 — md 를 한 번이라도 만졌으면 환불하지 않는다.
  *  (2026-12-23) 환경 정지도 고장이 아니라 PC 사정이라 같은 규칙으로 환불한다(무진전으로 쌓이면 고칠 코드가 없는데 재계획이 열린다).
- *  같은 배치에서 앞서 **다른 까닭으로** 보류된 스토리(held)는 뒤 스토리의 한도에 묻어 환불하지 않는다. */
+ *  같은 배치에서 앞서 **다른 까닭으로** 보류된 스토리(held)는 뒤 스토리의 한도에 묻어 환불하지 않는다.
+ *  순차 배치가 앞 스토리에서 끊겨 **시작도 못 한** 뒤 스토리(notStarted)는 어떤 정지든 환불한다. */
 export function limitNoWorkKeys(results, fileListsOf) {
   const keys = []
   for (const r of results ?? []) {
-    if (Number(r?.code) !== 5 && breakerStop(r).code !== ENV_STOP) continue
-    const stopped = new Set((r.held ?? []).filter((h) => h.kind !== ENV_STOP).map((h) => h.story))
-    keys.push(...limitRefundKeys((r.stories ?? []).filter((k) => !stopped.has(k)), r.batchBase ? fileListsOf(r) : []))
+    const kindOf = (k) => (r.held ?? []).find((h) => h.story === k)?.kind
+    const stop = breakerStop(r), whole = Number(r?.code) === 5 || (stop.env && stop.code === 0)
+    const cand = (r?.stories ?? []).filter((k) => r.notStarted?.includes(k) || kindOf(k) === ENV_STOP || (whole && !kindOf(k)))
+    if (cand.length) keys.push(...limitRefundKeys(cand, r.batchBase ? fileListsOf(r) : []))
   }
   return keys
+}
+/** 순차 배치에서 시작도 못 한 스토리 — 엔진 일지(run-summary.log)에 이번 배치(since 이후)의 스토리 시작 줄이 없는 것. 하나도 시작하지 못했으면 빈 배열
+ *  (엔진이 들어가기 전에 멈춘 것은 종전대로 세어 반복을 막는다). */
+export function notStartedStories(logText, stories, since) {
+  const from = Date.parse(since)
+  const begun = new Set([...String(logText ?? '').matchAll(/^\[([^\]]+)\] ─+ STORY (\S+) ─+/gm)].filter((m) => Date.parse(m[1]) >= from).map((m) => m[2]))
+  return (stories ?? []).some((k) => begun.has(k)) ? stories.filter((k) => !begun.has(k)) : []
 }
 
 /** 증거 보관 여부 — 한도(exit 5) 배치가 **실작업 없이** 섰으면 증거를 만들지 않는다. 09-12 실사고: 주간 한도 대기 중
