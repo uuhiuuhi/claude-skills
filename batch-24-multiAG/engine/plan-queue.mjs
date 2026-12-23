@@ -31,7 +31,6 @@ import {
   MOCKUP_GATE_DEFAULT, openFindings, isHumanGateLine,
   readStorySignals, parseSprint, epicSection, mockupGateOk, mockupEntries, depSatisfaction,
 } from './story-ledger.mjs'
-import { keepImportantFindings } from './runtime/review-tail.mjs'
 // 계획 DAG·검증기(9점대 하네스 · 2026-09-02): 편성기가 만든 큐도 **자기 검증**을 통과해야 한다.
 // LLM 계획(orchestrate.mjs)과 같은 잣대로 본다 — 검증기가 규칙 계획만 봐주면 잣대가 아니다.
 import { buildDag, parseDependsOn, shortKey as shortOf, validatePlan } from './plan-dag.mjs'
@@ -145,7 +144,6 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
   // 원장 파일 자체가 없으면(엔진을 한 번도 안 돌린 저장소) 판단하지 않고 엔진에 맡긴다.
   const hasLedger = existsSync(join(ART, 'auto-pipeline-logs', 'state.json'))
   const noImplementer = (key) => cfg.modelPolicy?.enabled === true && hasLedger && !RULES.implementerRecord(engineLedger, key)
-  const deferredText = readIf(join(ART, 'deferred-work.md')) ?? ''
   const sprintText = readIf(join(ART, 'sprint-status.yaml'))
   const epicsText = readIf(join(root, '_bmad-output', 'planning-artifacts', 'epics.md')) ?? ''
   const inboxText = readIf(join(ART, 'DECISIONS-INBOX.md')) ?? ''
@@ -362,9 +360,7 @@ export function plan({ root, stateDir, max, today = todayStr(), config }) {
     if (/⏸|이연 확정/.test(section)) return exclude(r.key, 'epics 이연 확정 문언(⏸) — 편성 제외(규칙 1)'), null
     const fileWaitOn = waitKeys.filter((k) => !depMet(k, r.key))
     if (fileWaitOn.length) return exclude(r.key, '① 선행 대기(같은 파일): ' + fileWaitOn.join('·') + ' (사람 불필요 — 선행이 끝나면 자동 편성)', 1, { waitOn: fileWaitOn }), null
-    const raw = readIf(join(ART, r.key + '.md'))
-    // 표식이 붙은 채 남은 중요 지적·옛 「소유 미상」을 이 스토리 몫으로 센다 — 엔진이 이 스토리를 시작할 때 파일에 적는 것과 같은 함수(여기서는 메모리에서만)
-    const text = raw === null ? null : keepImportantFindings(raw, { story: r.key, noDeferPaths: cfg.autonomy?.noDeferPaths, ledger: deferredText }).text
+    const text = readIf(join(ART, r.key + '.md'))
     if (AUTO) return judgeAuto(r, section, text)
     if (text === null) {
       const gate = mockupGateOk(section, r.key, verdicts, gateCfg)

@@ -139,11 +139,10 @@ if (m) {
   const key = m[1]
   log('review ' + key)
   const f = join(art, findStory(key))
-  if (process.env.E2E_CLAUDE_FOREIGN) {
-    // (2026-10-02) 리뷰어가 범위 밖 파일 지적을 [다른 스토리 소관] 표식으로 분리하고, 그것 때문에 in-progress 로 둔 경우('1' 이 아니면 그 값이 지적 줄이다)
-    const line = process.env.E2E_CLAUDE_FOREIGN === '1' ? '- [ ] [Review][Patch][medium] [다른 스토리 소관: src/b.ts] 이웃 화면 정렬 [src/b.ts:1] — 이 스토리 변경이 아니다' : process.env.E2E_CLAUDE_FOREIGN
+  if (process.env.E2E_CLAUDE_FOREIGN === '1') {
+    // (2026-10-02) 리뷰어가 범위 밖 파일 지적을 [다른 스토리 소관] 표식으로 분리하고, 그것 때문에 in-progress 로 둔 경우
     writeFileSync(join(process.env.E2E_STATE, 'claude-review-prompt.txt'), prompt)
-    writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: in-progress') + '\n### Review Findings — 1차 (claude 스텁)\n\n' + line + '\n')
+    writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: in-progress') + '\n### Review Findings — 1차 (claude 스텁)\n\n- [ ] [Review][Patch][medium] [다른 스토리 소관: src/b.ts] 이웃 화면 정렬 [src/b.ts:1] — 이 스토리 변경이 아니다\n')
   } else
   writeFileSync(f, readFileSync(f, 'utf8').replace(/^Status:\s*\S+/m, 'Status: done') + '\n### Review Findings — claude 스텁\n\n- ✅ Clean review — 발견 0건\n')
   if (process.env.E2E_CLAUDE_TRACE === '1') {
@@ -255,9 +254,8 @@ const decision = process.env.E2E_CODEX_DECISION === '1'
   ? [{ lens: 'auditor', severity: 'medium', kind: 'decision', title: '기간 필터 기본값', file: 'src/a.ts', line: 1, detail: '사람이 정해야 한다', evidence: '-', preExisting: false }]
   : []
 // (2026-10-02) 변경 파일 목록 밖 파일의 지적 — title 앞 [다른 스토리 소관: …] 표식(엔진이 소유 스토리로 이관)
-const foreign = process.env.E2E_CODEX_FOREIGN
-  ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: src/b.ts] 이웃 화면 정렬이 흔들린다', file: 'src/b.ts', line: 1, detail: '이 스토리 변경이 아니다', evidence: '-', preExisting: false,
-      ...(process.env.E2E_CODEX_FOREIGN === '1' ? {} : JSON.parse(process.env.E2E_CODEX_FOREIGN)) }]
+const foreign = process.env.E2E_CODEX_FOREIGN === '1'
+  ? [{ lens: 'blind', severity: 'high', kind: 'patch', title: '[다른 스토리 소관: src/b.ts] 이웃 화면 정렬이 흔들린다', file: 'src/b.ts', line: 1, detail: '이 스토리 변경이 아니다', evidence: '-', preExisting: false }]
   : []
 const json = { summary: '스텁 리뷰', verdict: decision.length + foreign.length ? 'findings' : 'clean', acVerdicts: [{ ac: 'AC-1', status: 'pass', evidence: 'stub' }], findings: [...decision, ...foreign] }
 ev({ type: 'thread.started', thread_id: 't1' })
@@ -542,18 +540,19 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     assert.match(r.reviewDiff, /\[공용 기록 문서 — 커밋된 라운드라 .*: _bmad-output\/implementation-artifacts\/deferred-work\.md\]/)
     assert.ok(!/^diff --git .*deferred-work\.md/m.test(r.reviewDiff))
   })
-  it('리뷰어가 [다른 스토리 소관] 지적(medium)을 내면 이 스토리 Patch 로 세지 않고 닫아 deferred-work 로 이관 → done', () => {
+  it('리뷰어가 [다른 스토리 소관] 지적(high)을 내면 이 스토리 Patch 로 세지 않고 닫아 deferred-work 로 이관 → done', () => {
     const fx = setup()
-    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_FOREIGN: '{"severity":"medium"}' } })
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_FOREIGN: '1' } })
     assert.equal(r.status, 0, r.out.slice(-2000))
     const md = readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
-    assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[medium\] \[다른 스토리 소관: src\/b\.ts\] 이웃 화면 정렬이 흔들린다.*~~ — ⏭️ 다른 스토리 소관: src\/b\.ts\(이관 · 소유 2-2-b · \d{4}-\d{2}-\d{2}\)$/m)
+    assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[high\] \[다른 스토리 소관: src\/b\.ts\] 이웃 화면 정렬이 흔들린다.*~~ — ⏭️ 다른 스토리 소관: src\/b\.ts\(이관 · 소유 2-2-b · \d{4}-\d{2}-\d{2}\)$/m)
     // 리뷰 적용 단계의 전이(기계 Task 완료 상태 · 미완 체크칸이 남으면 review 유지 — 2026-12-16)
     assert.match(r.log('run-summary.log'), /\[2-1-a\]\[CODEX\]\[REVIEW\] 기재 완료 — decision 0 · patch 0\(high 0\) .*→ status=done/)
     assert.match(r.log('run-summary.log'), /다른 스토리 소관 1건 — 이 스토리 Patch 로 세지 않고 소유 스토리로 이관\(src\/b\.ts→2-2-b\)/)
     const dw = readFileSync(join(fx.art, 'deferred-work.md'), 'utf8')
     assert.match(dw, /^## Deferred from: Codex code review of 2-1-a \(\d{4}-\d{2}-\d{2}\) — 다른 스토리 소관\(소유 = 2-2-b\)$/m)
-    assert.match(dw, /이웃 화면 정렬이 흔들린다.* — ⏭️ 다른 스토리 소관\(소유 = 2-2-b · 출처 2-1-a /)
+    assert.match(dw, /이웃 화면 정렬이 흔들린다.* — ⏭️ 다른 스토리 소관\(소유 = 2-2-b · 출처 2-1-a .* ⚠ high\/이월 금지 5범주/)
+    assert.equal(r.manifest('2-1-a')?.review?.counts?.high, 0, '다른 스토리 소관 high 가 이 스토리 high 로 세어졌다')
   })
   it('claude(bmad-code-review) 경로 — 지시문에 표식 규칙·제외 목록 · 표식 줄을 닫아 이관하고 남은 지적 0 이면 done 전이', () => {
     const fx = setup()
@@ -568,92 +567,6 @@ describe('[engine-e2e][범위] baseline..HEAD 에 섞인 다른 활성 스토리
     assert.match(md, /^- \[x\] ~~\[Review\]\[Patch\]\[medium\] \[다른 스토리 소관: src\/b\.ts\] 이웃 화면 정렬 .*~~ — ⏭️ 다른 스토리 소관: src\/b\.ts\(이관 · 소유 2-2-b · \d{4}-\d{2}-\d{2}\)$/m)
     assert.match(readFileSync(join(fx.art, 'deferred-work.md'), 'utf8'), /^## Deferred from: bmad-code-review of 2-1-a \(\d{4}-\d{2}-\d{2}\) — 다른 스토리 소관\(소유 = 2-2-b\)$/m)
     assert.match(r.log('run-summary.log'), /다른 스토리 소관 이관 뒤 열린 findings 0 ⇒ done/)
-  })
-})
-
-// ── 2026-12-23 BarosOne 22-7 5차 — high 4건이 「소유 미상」·엉뚱한 스토리로 닫혔다가 뒤늦게 회수됐다 ──────────────────────
-// 두 검토 경로(Codex = 엔진이 기재 · Claude = 워커가 기재)를 같은 표로 돌린다.
-describe('[engine-e2e][중요 지적] high·5범주·AC 위반은 다른 스토리로 넘기지 않고 찾은 스토리가 고친다', { timeout: 600_000 }, () => {
-  const setup = ({ findings = '' } = {}) => {
-    const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
-    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
-    writeFileSync(join(fx.proj, 'src', 'a.ts'), 'export const a = 2\n')
-    const md = join(fx.art, '2-1-a.md')
-    writeFileSync(md, readFileSync(md, 'utf8').replace('# Story 2-1-a', `# Story 2-1-a\nbaseline_commit: ${base}`).replace('- [ ] T1', '- [x] T1') + findings)
-    ok(git(fx.proj, ['add', '-A']), 'add')
-    ok(git(fx.proj, ['commit', '-q', '-m', 'round 1']), 'commit')
-    return fx
-  }
-  const PATHS = {
-    codex: (f) => ({ args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_FOREIGN: JSON.stringify({ title: `[다른 스토리 소관: ${f.path}] 이웃 결함`, file: f.path, severity: f.severity ?? 'high', detail: f.detail ?? '이 스토리 변경이 아니다' }) } }),
-    claude: (f) => ({ args: ['--stages', 'review', '--dev-model', 'codex:dev-m'], env: { E2E_CLAUDE_TRACE: '1', E2E_CLAUDE_FOREIGN: `- [ ] [Review][Patch][${f.severity ?? 'high'}] [다른 스토리 소관: ${f.path}] 이웃 결함 [${f.path}:1] — ${f.detail ?? '이 스토리 변경이 아니다'}` } }),
-  }
-  const story = (fx) => readFileSync(join(fx.art, '2-1-a.md'), 'utf8')
-  const ledger = (fx) => readFileSync(join(fx.art, 'deferred-work.md'), 'utf8')
-  const sprintOf = (fx) => /^ {2}2-1-a: (\S+)/m.exec(readFileSync(join(fx.art, 'sprint-status.yaml'), 'utf8'))?.[1]
-  for (const [name, call] of Object.entries(PATHS)) {
-    it(`${name} — 담당이 있든 없든 high 는 이 스토리의 열린 지적으로 남아 완료를 막는다(원장으로 넘기지 않는다 · File List 에 그 파일 · 회수 대기 exit 8)`, () => {
-      for (const path of ['src/b.ts', 'src/nobody.ts']) {
-        const fx = setup(), c = call({ path })
-        const r = runEngine(fx, { ...c, args: [...c.args, '--commit', '--branch', 'auto/x'] }) // 러너가 부르는 모양 — 회수 대기(8)는 커밋 모드에서만 갈린다
-        assert.match(story(fx), /^- \[ \] \[Review\]\[Patch\]\[high\] \[범위 밖 파일: src\/\w+\.ts\] 이웃 결함/m, r.out.slice(-2500))
-        assert.ok(story(fx).includes(`- \`${path}\` — 범위 밖 중요 지적`), '고칠 파일이 겹침 판정에 안 들어간다')
-        assert.doesNotMatch(story(fx), /^Status:\s*done/m)
-        assert.notEqual(sprintOf(fx), 'done')
-        assert.doesNotMatch(ledger(fx), /이웃 결함/)
-        assert.deepEqual([r.manifest('2-1-a').review.counts.patch, r.manifest('2-1-a').review.counts.high], [1, 1])
-        assert.notEqual(r.manifest('2-1-a').completion.verdict, 'ready')
-        assert.deepEqual([r.status, JSON.parse(r.log('exit-info.json')).kind], [8, 'recovery-pending'], r.out.slice(-2500))
-      }
-    })
-    it(`${name} — medium 은 이 스토리 AC 위반이면 남고, 아니면 종전대로 넘어가 닫힌다`, () => {
-      const fx = setup()
-      const r = runEngine(fx, call({ path: 'src/b.ts', severity: 'medium', detail: '목록이 비어 AC-1 을 충족하지 못한다' }))
-      assert.match(story(fx), /^- \[ \] \[Review\]\[Patch\]\[medium\] \[범위 밖 파일: src\/b\.ts\]/m, r.out.slice(-2500))
-      assert.doesNotMatch(ledger(fx), /이웃 결함/)
-      assert.notEqual(r.manifest('2-1-a').completion.verdict, 'ready')
-      const m = setup()
-      runEngine(m, call({ path: 'src/nobody.ts', severity: 'medium' }))
-      assert.match(story(m), /^- \[x\] ~~\[Review\]\[Patch\]\[medium\] .*소유 소유 미상 · /m)
-      assert.match(ledger(m), /이웃 결함.*다른 스토리 소관\(소유 = 소유 미상/)
-    })
-  }
-  it('한 바퀴 — 다른 활성 스토리의 파일이라도 회수 개발이 최소 수정 허용을 받고, 고친 파일이 다음 검토 diff 에 실려 이 스토리가 끝난다', () => {
-    const fx = setup()
-    runEngine(fx, PATHS.codex({ path: 'src/b.ts', detail: '두 번 저장된다' }))
-    const dev = runEngine(fx, { args: ['--stages', 'dev', '--force'] })
-    assert.match(dev.log('2-1-a-dev.log'), /\[범위 밖 파일\].*원래 범위 밖 파일이라도 그 지적을 고치는 \*\*최소 수정\*\*은 허용된다/)
-    writeFileSync(join(fx.art, '2-1-a.md'), story(fx).replace(/^- \[ \] (\[Review\]\[Patch\]\[high\] \[범위 밖 파일.*)$/m, '- [x] ~~$1~~ — ✅ 해소(2026-12-23 · T1)')) // 스텁 개발은 줄을 닫지 않는다
-    ok(git(fx.proj, ['commit', '-q', '-m', 'sprint', '--', '_bmad-output/implementation-artifacts/sprint-status.yaml']), 'commit') // 스텁 검토자는 첫 비문서 변경 파일만 연다
-    const r = runEngine(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--force'] })
-    assert.match(r.reviewDiff, /^diff --git a\/src\/b\.ts b\/src\/b\.ts$/m, r.out.slice(-2500))
-    assert.equal(r.status, 0, r.out.slice(-2500))
-    assert.match(r.out, /\[2-1-a\] 완료/)
-  })
-  it('그런 지적이 없으면 개발 지시문은 종전 그대로', () => {
-    const plain = makeFixture(); const r = runEngine(plain, { args: ['--stages', 'dev'] })
-    assert.doesNotMatch(r.log('2-1-a-dev.log'), /\[범위 밖 파일\]/)
-  })
-  it('codex 결정(decision)의 high 는 이 스토리의 결정으로 인박스에 오른다 · 5범주 경로의 medium 도 남는다', () => {
-    const run = (f) => { const fx = setup(); return { fx, r: runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex'], env: { E2E_CODEX_FOREIGN: JSON.stringify(f) } }) } }
-    const d = run({ kind: 'decision', severity: 'high', title: '[다른 스토리 소관: src/nobody.ts] 기본값', file: 'src/nobody.ts' })
-    assert.match(story(d.fx), /^- \[ \] \[Review\]\[Decision\] \[범위 밖 파일: src\/nobody\.ts\] 기본값/m, d.r.out.slice(-2500))
-    assert.match(readFileSync(join(d.fx.art, 'DECISIONS-INBOX.md'), 'utf8'), /결정 대기 — Story 2\.1 [\s\S]*기본값/)
-    const p = run({ severity: 'medium', title: '[다른 스토리 소관: src/auth/access.ts] 순서', file: 'src/auth/access.ts' })
-    assert.match(story(p.fx), /^- \[ \] \[Review\]\[Patch\]\[medium\] \[범위 밖 파일: src\/auth\/access\.ts\]/m, p.r.out.slice(-2500))
-    for (const x of [d, p]) assert.notEqual(x.r.manifest('2-1-a').completion.verdict, 'ready')
-  })
-  it('옛 엔진이 「소유 미상」으로 닫은 high 는 아직 끝나지 않은 스토리에서 다시 열려 완료를 막는다 · 이미 done 이면 손대지 않는다', () => {
-    const closed = '\n### Review Findings — 1차 (옛 라운드)\n\n- [x] ~~[Review][Patch][high] [다른 스토리 소관: src/nobody.ts] 옛 결함 [src/nobody.ts:1] — 저장이 사라진다~~ — ⏭️ 다른 스토리 소관: src/nobody.ts(이관 · 소유 소유 미상 · 2026-12-17)\n'
-    const args = ['--stages', 'review', '--review-model', 'codex', '--force']
-    const fx = setup({ findings: closed }), r = runEngine(fx, { args })
-    assert.match(story(fx), /^- \[ \] \[Review\]\[Patch\]\[high\] \[범위 밖 파일: src\/nobody\.ts\] 옛 결함 .*저장이 사라진다$/m, r.out.slice(-2500))
-    assert.notEqual(r.manifest('2-1-a').completion.verdict, 'ready')
-    assert.notEqual(sprintOf(fx), 'done')
-    const done = setup({ findings: closed })
-    writeFileSync(join(done.art, '2-1-a.md'), story(done).replace(/^Status: .*$/m, 'Status: done'))
-    runEngine(done, { args })
-    assert.match(story(done), /^- \[x\] ~~\[Review\]\[Patch\]\[high\] .*옛 결함/m)
   })
 })
 

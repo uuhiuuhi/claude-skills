@@ -95,8 +95,8 @@ import { deepRedact } from './providers/redact.mjs';
 import { ENV_STOP, implementerRecord, parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
 import { countReviewRounds, recoveryReviewPromotion } from '../story-ledger.mjs';
-import { applyReviewTail, applyReviewTailBlock, keepImportantFindings, keepImportantJson, OUT_OF_SCOPE_MARK, routeForeignFindings } from './review-tail.mjs';
-import { addFileListPaths, safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
+import { applyReviewTail, applyReviewTailBlock, routeForeignFindings } from './review-tail.mjs';
+import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summarizeExcluded, isRunnerToolingPath, isSharedDocPath } from './review-scope.mjs';
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
@@ -845,17 +845,17 @@ const REVIEW_POLICY = (s) => {
     ? `${deferTailFromRound}차부터 엔진이 high 가 아닌 Patch 를 자동 이월(⏭️ Defer · 이월 금지 5범주 제외)하고 done 을 허용한다 — ${n >= deferTailFromRound ? "지금이 그 라운드다: " : ""}정말 막아야 할 것만 high 로 낸다.`
     : "꼬리 이월 정책은 꺼져 있다.";
   const again = n >= 2 ? ' [재검토 규율] 앞선 라운드를 먼저 읽는다. 새로 내는 Patch 는 앞선 지적이 실제로 안 고쳐진 것 · 이번 수리가 만든 회귀 · high(이월 금지 5범주 포함)뿐이다 — 앞선 라운드에 없던 medium·low 는 Optional 로 적는다. 새 중대 결함(high)은 몇 차든 반드시 낸다.' : '';
-  return `${again} [리뷰 정책 · 2026-09-07] 이 스토리는 ${n}차 리뷰다. ① 정확성·명시 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만 \`- [ ] [Review][Patch][high|medium|low] <제목> [file:line] — <상세>\` 또는 \`- [ ] [Review][Decision][high|medium|low] …\` 으로 낸다 — 심각도 표기는 필수(high = AC 실패·데이터 오염·사용자 차단 · 표기 없는 Patch 는 medium 으로 보고, 범위 밖 파일의 지적은 표기가 없으면 중요한 것으로 본다). ② 취향·스타일·과잉 방어·리팩터링 제안은 \`- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)\` 로 적는다. ③ 이번 diff 가 만든 회귀가 아닌 기존 문제는 \`- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing\` 으로 분리한다. ④ 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 지적은 Patch/Decision 으로 내되 **심각도를 high 로 매기고 줄 끝에 \`[5범주]\` 표식을 붙인다**(엔진은 이 표식·해당 파일 경로·5범주 어휘 중 하나만 있어도 이월하지 않는다 — 에둘러 쓰지 말고 범주를 그대로 적어라). ⑤ 발견 0건이면 억지로 만들지 말고 \`- ✅ Clean review — 발견 0건\` 한 줄만 남긴다. ⑥ ${tail} ⑦ 이번 라운드 기록은 스토리 파일 Tasks 절 안에 **반드시 새 헤딩 \`### Review Findings — ${n}차 (${today()} · bmad-code-review)\`** 을 열고 그 아래에 적는다 — 엔진이 이 헤딩으로 라운드를 세고 꼬리 정책을 적용한다(헤딩 없이 기존 절에 덧붙이면 라운드가 0 으로 남아 상한·이월이 작동하지 않는다 · 2-25 실사고).`;
+  return `${again} [리뷰 정책 · 2026-09-07] 이 스토리는 ${n}차 리뷰다. ① 정확성·명시 요구사항(AC·Dev Notes 제약)에 영향을 주는 것만 \`- [ ] [Review][Patch][high|medium|low] <제목> [file:line] — <상세>\` 또는 \`- [ ] [Review][Decision] …\` 으로 낸다 — 심각도 표기는 필수(high = AC 실패·데이터 오염·사용자 차단 · 표기 없는 Patch 는 medium 으로 본다). ② 취향·스타일·과잉 방어·리팩터링 제안은 \`- [x] [Review][Optional] <제목> — ⏭️ optional(정확성·명시 요구사항 영향 없음)\` 로 적는다. ③ 이번 diff 가 만든 회귀가 아닌 기존 문제는 \`- [x] [Review][Defer] <제목> [file:line] — ⏭️ deferred, pre-existing\` 으로 분리한다. ④ 보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치에 닿는 지적은 Patch/Decision 으로 내되 **심각도를 high 로 매기고 줄 끝에 \`[5범주]\` 표식을 붙인다**(엔진은 이 표식·해당 파일 경로·5범주 어휘 중 하나만 있어도 이월하지 않는다 — 에둘러 쓰지 말고 범주를 그대로 적어라). ⑤ 발견 0건이면 억지로 만들지 말고 \`- ✅ Clean review — 발견 0건\` 한 줄만 남긴다. ⑥ ${tail} ⑦ 이번 라운드 기록은 스토리 파일 Tasks 절 안에 **반드시 새 헤딩 \`### Review Findings — ${n}차 (${today()} · bmad-code-review)\`** 을 열고 그 아래에 적는다 — 엔진이 이 헤딩으로 라운드를 세고 꼬리 정책을 적용한다(헤딩 없이 기존 절에 덧붙이면 라운드가 0 으로 남아 상한·이월이 작동하지 않는다 · 2-25 실사고).`;
 };
 const prompts = {
   create: (s) => `/bmad-create-story ${s}\n\n${GUARD} 스토리 스펙(AC·파일 그라운딩)을 작성·저장하고 종료.`,
-  dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}${outOfScopeBrief(s)}`,
+  dev: (s) => `/bmad-dev-story ${s}\n\n${GUARD} 구현 후 검증까지 자동 실행.${AUTO_DEV}${FULL ? ` [검사 관문] ${GATES_BRIEF.join(' ')}` : ''}`,
   review: (s, excluded = []) => `/bmad-code-review ${s}\n\n${GUARD} 다른 LLM 관점에서 적대적으로. findings 리포트만 작성(코드 자동수정·commit 금지).${REVIEW_POLICY(s)} ⚠️ 판정은 발견 0건·재오픈 불요 결론이어도 **반드시 스토리 파일의 Review Findings 절에 라운드 기록으로 기재**하라 — stdout 채팅 보고만 하고 파일을 안 쓰면 엔진이 산출물 부재(NO-OP exit 4)로 실패 처리한다(실사고 3회).${AUTO_REVIEW} ${foreignScopeBrief(excluded)}`,
   // replan — 시니어 개발 기획자 재계획(자율운전 · 2026-09-03). 스토리 md·인박스·sprint-status 만 쓴다(코드 0줄).
   replan: (s) => [
     `[REPLAN] 스토리 ${s} 재계획 — 너는 시니어 개발 기획자다. 결정이 필요한 항목은 스스로 판단해 기록하고(사람은 인박스에서 사후 확인한다) 스토리 파일(_bmad-output/implementation-artifacts/${s}*.md)을 갱신하라. 코드는 고치지 않는다.`,
     "",
-    GUARD + outOfScopeBrief(s),
+    GUARD,
     "",
     "절차:",
     "1) 스토리 파일 · epics.md 의 해당 절 · 열린 [Review][Patch]/[Review][Decision] · Dev Agent Record · Status 를 읽는다.",
@@ -938,26 +938,6 @@ function scopeReviewFiles(story, storyFile, files, ownOnly = false) {
     warn(`리뷰 범위 좁히기 실패(${e?.message ?? e}) — 종전 전체 범위로 리뷰한다`);
     return { kept: [...files], excludedByOwner: [], excludedOutside: [], owners: [], fallback: "오류" };
   }
-}
-
-/** (2026-12-23 · 22-7) 범위 밖 파일의 중요 지적을 이 스토리의 보통 열린 지적으로 되돌려 적고 본문을 돌려준다 — 규칙은 review-tail.keepImportantFindings(편성기도 같은 함수). */
-function claimImportant(story) {
-  const sf = findStoryFile(story);
-  if (!sf) return "";
-  const md = readFileSync(sf, "utf8");
-  let ledger = "";
-  try { ledger = deferredWorkBase(); } catch { /* 원장을 못 읽으면 해결 표시를 모른다 — 다시 여는 쪽 */ }
-  const r = keepImportantFindings(md, { story: basename(sf, ".md"), noDeferPaths, ledger });
-  if (r.text === md) return md;
-  writeFileSync(sf, r.text);
-  note(`[${story}] 범위 밖 파일의 중요 지적 ${r.kept}건은 넘기지 않고 이 스토리가 고친다${r.reopened ? ` · 옛 「소유 미상」 ${r.reopened}건 다시 엶` : ""}`);
-  return r.text;
-}
-/** 그런 지적이 열려 있을 때만 구현·재계획 지시문에 붙는 문장(없으면 빈 문자열 = 종전 지시문). */
-function outOfScopeBrief(story) {
-  const sf = findStoryFile(story);
-  if (!sf || !readFileSync(sf, "utf8").split("\n").some((l) => /^[ \t]*- \[ \]/.test(l) && l.includes(OUT_OF_SCOPE_MARK))) return "";
-  return ` [범위 밖 파일] \`${OUT_OF_SCOPE_MARK} <경로>]\` 가 든 열린 지적도 이 스토리가 고친다 — 원래 범위 밖 파일이라도 그 지적을 고치는 **최소 수정**은 허용된다(그 김에 다른 것을 고치지 마라 · 러너 엔진 사본 tools/auto/ 는 고치지 말고 까닭을 적어 남긴다). 고친 파일은 File List 에 적는다.`;
 }
 
 function collectReviewDiff(story, storyFile, scoped) {
@@ -1114,10 +1094,8 @@ function applyCodexReview(story, res, w) {
   const storyFile = findStoryFile(story);
   if (!storyFile) return { ok: false, why: "스토리 파일 없음" };
   const storyKey = basename(storyFile, ".md");
-  // (2026-12-23) 범위 밖 파일이라도 중요 지적(high·5범주·AC 위반)은 넘기지 않는다 — 표식을 떼어 이 스토리의 보통 지적으로 기재하고 그 파일을 File List 에 더한다.
-  const mine = keepImportantJson(json.findings, { story: storyKey, noDeferPaths });
-  const md = addFileListPaths(readFileSync(storyFile, "utf8"), mine.paths);
-  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: { ...json, findings: mine.findings } });
+  const md = readFileSync(storyFile, "utf8");
+  const r = renderReviewFindings({ story: storyKey, model: w.spec.model, date: today(), targetRef: w.targetRef, round: reviewRoundOf(md) + 1, result: json });
   // (👤 2026-09-07 리뷰 꼬리 정책) N차 이상이면 high 가 아닌 열린 Patch 를 ⏭️ Defer 로 닫는다(이월 금지 5범주 제외 · review-tail.mjs).
   // **삽입 전 렌더 블록**에 적용한다 — insertReviewFindings 는 Tasks 절 끝에 넣으므로 파일 순서상 마지막 리뷰가 아닐 수 있다(Codex 교차리뷰 1차 M3).
   // (2026-10-02) [다른 스토리 소관: …] 표식 지적은 이 스토리 몫이 아니다 — 꼬리 정책보다 먼저 닫고 소유 스토리 몫으로 deferred-work 에 이관한다
@@ -1268,7 +1246,7 @@ function prepareWorker(stage, story, variant) {
     } else if (role === "repair") {
       prompt = codexRepairPrompt({ story, storyFile: storyRel, qaCmd, attempt: variant.attempt, maxAttempts: variant.maxAttempts, failure: variant.failure, integrity: variant.integrity ?? [], guard: GUARD });
     } else {
-      prompt = codexDevPrompt({ story, storyFile: storyRel, sprintStatusFile: rel(sprintStatusFile), qaCmd, guard: GUARD + outOfScopeBrief(story) });
+      prompt = codexDevPrompt({ story, storyFile: storyRel, sprintStatusFile: rel(sprintStatusFile), qaCmd, guard: GUARD });
     }
     // build*Command 는 **문자열이 아니라** `{ file, argv, display, sandbox }` 를 돌려준다(셸 결합 제거 · #6).
     // 실행에는 객체를 통째로 넘기고 로그에는 display 만 쓴다.
@@ -1453,7 +1431,6 @@ function runClaude(stage, story, variant = null) {
     // 쓰기 순서 = 이월 원장 → 스토리(원장 기록이 실패하면 줄은 열린 채 남는다 — 그래도 표식 줄은 계수에서 빠진다).
     let foreignClosed = 0;
     if (sfTail && postOk) {
-      mdTail = claimImportant(story); // (2026-12-23) 중요 지적은 넘기지 않는다 — 먼저 표식을 떼어 이 스토리 몫으로 둔다
       const foreign = routeForeignFindings(mdTail, { date: today(), ownerOf: (p) => ownerOfPath(w.reviewInputs?.owners ?? [], p) });
       if (foreign.closed.length) {
         try {
@@ -2141,8 +2118,6 @@ for (const story of stories) {
     }
   }
 
-  // 앞선 판이 남긴 것도 같은 규칙으로 — 이미 done 인 스토리는 손대지 않는다(편성기가 센 것과 같다)
-  if (!dryRun && findStoryFile(story) && !/^Status:[ \t]*done\b/m.test(readFileSync(findStoryFile(story), "utf8"))) claimImportant(story);
   for (const stage of stages) {
     // ---- (U1) skip 판정 ----
     if (stage === "create") {

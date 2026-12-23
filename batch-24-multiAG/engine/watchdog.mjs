@@ -214,6 +214,8 @@ const PLAYBOOK = [
     name: '구현자 기록 부재(provenance-missing · missing implementation provenance)',
     match: (s) => /missing implementation provenance|구현자 모델 기록/.test(s),
     // 감시자는 구현자를 채우지 않는다(2026-12-23) — 종전엔 스토리 본문 낱말이나 기본값 opus 로, 그다음엔 실행 일지로 채웠는데 어느 쪽도 지금 코드의 구현자를 증명하지 못한다.
+    // 고친 것이 없으니 「고침」으로 적지도, 차단기를 풀고 다시 띄우지도 않는다(noFix) — 안 그러면 같은 이유로 또 멈추고 「수리 뒤 재발」로 넘어간다.
+    noFix: true,
     fix: () => '구현자 기록은 채우지 않음 — 다음 편성이 다시 구현해 새 기록을 만들거나(full) 그 스토리만 뺀다(guarded)',
   },
   {
@@ -458,12 +460,12 @@ function claudeDiagnose(signatureText) {
 if (verdict === 'repeat' || has('--force-restart')) {
   const hit = PLAYBOOK.find((p) => p.match(signature + ' ' + lastHold))
   if (hit?.weather) { log(`플레이북 — ${hit.name}: ${hit.fix()}`) }
-  else if (hit && /^창 차단기/.test(hit.name) && !/차단기 리셋\(/.test((wd._breakerResult = hit.fix()))) {
+  else if (hit && (hit.noFix || /^창 차단기/.test(hit.name)) && !/차단기 리셋\(/.test((wd._breakerResult = hit.fix()))) {
     // 원인 미해소 — 창을 열지 않는다. fixed 로 적지 않고(다음엔 RETRY_AFTER_MIN 뒤 재시도) 재기동도 하지 않는다(기동해도 「이 창 차단」으로 즉시 죽는다).
     const result = wd._breakerResult; delete wd._breakerResult
     wd.fixed[signature] = { done: false, at: now().toISOString(), by: hit.name, result }
     log(`플레이북 — ${hit.name}: ${result}`)
-    notify(`창 차단기 걸림(${breakerWin}) — ${result} · ${RETRY_AFTER_MIN}분 뒤 재시도`)
+    notify(`${hit.noFix ? `반복 정지 — ${exitInfo?.story ?? '?'}` : `창 차단기 걸림(${breakerWin})`} — ${result} · ${RETRY_AFTER_MIN}분 뒤 재시도`)
   } else if (hit) {
     const result = wd._breakerResult ?? hit.fix(); delete wd._breakerResult
     // ⚠ 2026-09-22 실사고: 플레이북이 「미해결 — 사람 몫」을 돌려줘도 done:true 로 적혀, 같은 서명이 다시 나면

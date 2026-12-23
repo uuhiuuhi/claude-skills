@@ -30,6 +30,13 @@ if (process.env.E2E_STOP) {
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'exit-info.json'), JSON.stringify({ ...info, at: new Date().toISOString() }))
   appendFileSync(join(dir, 'run-summary.log'), '[' + new Date().toISOString() + '] ──────── STORY ' + info.story + ' ────────\\n')
+  // E2E_LAND = 앞에서 완료 커밋까지 간 스토리 — 엔진이 남기는 커밋 제목·검증 매니페스트와 같은 모양(뒤이은 통합 검사는 이 시험 프로젝트에 시험 명령이 없어 실제로 실패한다)
+  if (process.env.E2E_LAND) {
+    if (process.env.E2E_LAND !== info.story) appendFileSync(join(dir, 'run-summary.log'), '[' + new Date().toISOString() + '] ──────── STORY ' + process.env.E2E_LAND + ' ────────\\n')
+    mkdirSync('src', { recursive: true }); writeFileSync(join('src', process.env.E2E_LAND + '.ts'), 'export const f = (a: number) => (a > 1 ? 1 : 2)\\n')
+    writeFileSync(join(dir, process.env.E2E_LAND + '-verification.json'), JSON.stringify({ completion: { verdict: 'ready' }, quality: { verdict: 'ready' } }))
+    spawnSync('git', ['add', '-A']); spawnSync('git', ['commit', '-qm', 'auto(' + process.env.E2E_LAND + '): done'])
+  }
   process.exit(info.code)
 }
 `
@@ -93,7 +100,7 @@ function killedWhileHolding(fx, cwd = fx.proj) {
 
 describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 가른다(2026-12-23)', { timeout: 300_000 }, () => {
   const K = '2-1-a'
-  const after = (t, info, { pair = false } = {}) => {
+  const after = (t, info, { pair = false, land = '' } = {}) => {
     const fx = fixture(t)
     if (pair) { // 파일이 안 겹치는 두 스토리 = 한 배치 · 병렬 끔(순차)
       const art = join(fx.proj, '_bmad-output', 'implementation-artifacts'), cfg = join(fx.auto, 'auto.config.json')
@@ -103,10 +110,10 @@ describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 
       git(fx.proj, 'add', '-A'); git(fx.proj, 'commit', '-qm', 'pair')
     }
     git(fx.proj, 'rm', '-q', 'tools/auto/night-queue.json'); git(fx.proj, 'commit', '-qm', 'no manual queue') // 수동 큐가 없어야 편성기가 하루 기록(planned)을 남긴다
-    const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(info) } })
+    const r = run(fx, { args: ['--auto-plan'], env: { E2E_STOP: JSON.stringify(info), E2E_LAND: land } })
     assert.equal(r.engineRuns, 1, r.out.slice(-2000))
     const st = JSON.parse(read(join(fx.state, 'auto-plan-state.json')))
-    return { win: Object.values(st.windows)[0], planned: Object.values(st.days).flatMap((d) => d.planned) }
+    return { out: r.out, win: Object.values(st.windows)[0], planned: Object.values(st.days).flatMap((d) => d.planned) }
   }
   it('환경 정지는 코드 실패 횟수를 쓰지 않고 무진전으로 쌓이지도 않는다', (t) => {
     const { win, planned } = after(t, { code: 1, kind: 'environment', story: K, held: [{ story: K, kind: 'environment' }] })
@@ -120,9 +127,18 @@ describe('[run-night] 엔진이 적은 정지 까닭으로 차단기·환불을 
     const qa = after(t, { code: 1, kind: 'qa', story: K })
     assert.deepEqual([qa.win.total, qa.planned], [1, [K]])
   })
+  it('환경 정지 뒤 통합 검사까지 실패하면 환경 정지가 아니라 실제 실패로 센다', (t) => {
+    const { out, win } = after(t, { code: 1, kind: 'environment', story: '2-2-b', held: [{ story: '2-2-b', kind: 'environment' }] }, { pair: true, land: K })
+    assert.match(out, /\[INTEGRATION\]\[FAIL\].*되돌림/, out.slice(-3000))
+    assert.equal(win.total, 1, JSON.stringify(win))
+    assert.equal(win.sigs.environment, undefined, JSON.stringify(win))
+  })
   it('순차 배치가 앞 스토리에서 끊기면 시작도 못 한 뒤 스토리는 하루 기록에서 빠진다(무진전 횟수를 쓰지 않는다)', (t) => {
     const { win, planned } = after(t, { code: 1, kind: 'qa', story: K }, { pair: true })
     assert.deepEqual([win.total, planned], [1, [K]])
+    const back = after(t, { code: 1, kind: 'qa', story: K }, { pair: true, land: K }) // 통합 검사 실패의 되돌림이 엔진 일지까지 지워도 같다
+    assert.match(back.out, /\[INTEGRATION\]\[FAIL\].*되돌림/, back.out.slice(-3000))
+    assert.deepEqual([back.win.total, back.planned], [1, [K]])
   })
 })
 

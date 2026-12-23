@@ -12,7 +12,7 @@
 //       applyReviewTailBlock = 삽입 전 렌더 블록 전체(Codex 경로 · 1차 M3). 펜스는 story-ledger.fenceStep(기호·길이 추적).
 import { NO_DEFER_RE } from './providers/codex.mjs'
 import { fenceStep, atxHeadingDepth, reviewRoundHeadingDepth } from '../story-ledger.mjs'
-import { FOREIGN_MARK, FOREIGN_MARK_RE, addFileListPaths, violatesOwnAc } from './review-scope.mjs'
+import { FOREIGN_MARK_RE } from './review-scope.mjs'
 
 // 심각도는 닫는 강조 기호·공백 뒤에도 올 수 있다: `**[Review][Patch]**[high]` · `[Review][Patch] [low]` (1차 H2)
 const OPEN_PATCH_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[Patch\][*_]{0,2}[ \t]*(?:\[([A-Za-z]+)\])?.*)$/
@@ -153,65 +153,10 @@ export function applyReviewTailBlock(block, { round, fromRound = 3, date = '', s
   return finish(text, lines, nl, rewriteRegion(lines, 0, lines.length, { round, date, story, noDeferPaths }), round)
 }
 
-// ── 중요 지적은 넘기지 않는다(2026-12-23 · BarosOne 22-7 5차 high 4건이 「소유 미상」·엉뚱한 스토리로 닫혔다) ─────────────────
-// high·5범주·이 스토리 AC 위반(그리고 심각도를 모르는 것)은 표식을 떼어 **찾은 스토리의 보통 열린 지적**으로 둔다 — 그 뒤 계수·회수 개발·재검토·완료·상한은
-// 다른 지적과 같은 길이다. 고칠 파일은 File List 에 더한다. 나머지(medium·low)만 아래 routeForeignFindings 로 넘어간다.
-export const OUT_OF_SCOPE_MARK = '[범위 밖 파일:'
-// 대괄호가 든 동적 경로(`[id]` · `[[...slug]]`)도 끝까지 읽는다 · 「a.py · b.js」「a.ts:12」를 받는다
-const MARK_PATH_RE = /\[다른 스토리 소관:[ \t]*((?:[^[\]]|\[(?:[^[\]]|\[[^[\]]*\])*\])*)\]/g
-const unmark = (s) => String(s ?? '').replaceAll(FOREIGN_MARK, OUT_OF_SCOPE_MARK)
-const markedPaths = (s) => [...String(s ?? '').matchAll(MARK_PATH_RE)].flatMap((m) => m[1].split(/\s+·\s+|,\s*|\s+및\s+/))
-  .map((p) => p.replace(/`/g, '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/:\d+(?:[-~:]\d+)?$/, '')).filter((p) => /^[^\s<>]*[/.][^\s<>]*$/.test(p))
-const isImportant = (sev, full, { story, noDeferPaths }) => !/^(?:medium|low)$/i.test(sev ?? '') || NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full) ||
-  pathGuarded(full, buildNoDeferPathRes(noDeferPaths)) || violatesOwnAc(full, story)
-const FINDING_SEV_RE = /\[Review\]\[(Patch|Decision)\][*_]{0,2}[ \t]*(?:\[(high|critical|medium|low)\])?/i
-const MARKED_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*\[다른 스토리 소관:.*)$/
-// 옛 엔진이 담당 없이 닫은 줄. 뒤에 사람·개발자가 덧붙인 말(해소 기록 등)이 있으면 손대지 않는다.
-const OLD_UNOWNED_RE = /^([ \t]*- )\[x\] ~~([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*\[다른 스토리 소관:.*)~~ — ⏭️ 다른 스토리 소관: .*\(이관 · 소유 소유 미상(?: · [^()]*)?\)[ \t]*$/
-/** 스토리 본문의 중요 지적을 이 스토리 몫으로 되돌린다(순수 · 멱등) — ① 열린 표식 줄 ② 옛 엔진이 「소유 미상」으로 닫은 줄 중 high 로 적혔거나 5범주가 분명한 것
- *  (등급 없는 옛 결정 항목 · 이월 원장 ledger 에 해결(✅·취소선)로 적힌 것은 열지 않는다). 이미 done 인 스토리에는 부르지 않는다.
- *  @param {{story?:string, noDeferPaths?:string[], ledger?:string}} o
- *  @returns {{text:string, kept:number, reopened:number}} */
-export function keepImportantFindings(md, { story = '', noDeferPaths = [], ledger = '' } = {}) {
-  const text = String(md ?? '')
-  if (!FOREIGN_MARK_RE.test(text)) return { text, kept: 0, reopened: 0 }
-  const lines = text.split(/\r?\n/), paths = []
-  const solved = (body) => String(ledger).split(/\r?\n/).some((l) => /^\s*- (?:~~|\[x\]|.*✅)/i.test(l) && l.includes(oneLine(body)))
-  let kept = 0, reopened = 0, fence = null
-  for (let i = 0; i < lines.length; i++) {
-    const f = fenceStep(fence, lines[i]); fence = f.state
-    if (f.toggled || fence) continue
-    const open = MARKED_OPEN_RE.exec(lines[i]), old = open ? null : OLD_UNOWNED_RE.exec(lines[i])
-    const m = open ?? old
-    if (!m) continue
-    const full = [m[2], ...collectContinuation(lines, i, lines.length)].join('\n')
-    const [head, tag, sev] = FINDING_SEV_RE.exec(m[2])
-    if (open ? !isImportant(sev, full, { story, noDeferPaths })
-      : !(/^(?:high|critical)$/i.test(sev ?? '') || ((sev || tag === 'Patch') && (NO_DEFER_RE.test(full) || GUARD_TAG_RE.test(full)))) || solved(full)) continue
-    paths.push(...markedPaths(m[2]))
-    // 심각도 없는 Patch 는 꼬리 정책이 medium 으로 읽는다 — 중요로 본 것을 적어 둔다
-    lines[i] = m[1] + '[ ] ' + unmark(!sev && tag === 'Patch' ? m[2].replace(head, `${head.trimEnd()}[high] `) : m[2])
-    if (open) kept++; else reopened++
-  }
-  if (!kept && !reopened) return { text, kept, reopened }
-  return { text: addFileListPaths(lines.join(text.includes('\r\n') ? '\r\n' : '\n'), paths), kept, reopened }
-}
-/** 같은 규칙을 Codex 리뷰 JSON 에 — 기재·계수·결정 인박스가 이 스토리의 보통 지적과 같은 길을 타게 렌더 **전에** 표식을 뗀다. */
-export function keepImportantJson(findings, o = {}) {
-  const paths = []
-  const out = (Array.isArray(findings) ? findings : []).map((f) => {
-    const full = [f.title, f.detail, f.evidence].join('\n')
-    if (!FOREIGN_MARK_RE.test(full) || !isImportant(f.severity, `${full}\n${f.file ?? ''}`, { story: o.story ?? '', noDeferPaths: o.noDeferPaths ?? [] })) return f
-    paths.push(...markedPaths(full))
-    return { ...f, severity: f.severity || 'high', title: unmark(f.title), detail: unmark(f.detail), evidence: unmark(f.evidence) }
-  })
-  return { findings: out, paths }
-}
-
 // ── 다른 스토리 소관 지적 이관(2026-10-02 5-18·4-18 오귀속 실사고) ──────────────────────────────────────────────
 // 리뷰어가 변경 파일 목록 밖 파일의 문제에 `[다른 스토리 소관: <경로>]` 를 붙이면 그 줄은 이 스토리의 열린 Patch 가 아니다.
 // 엔진이 `- [x] ~~원문~~ — ⏭️ 다른 스토리 소관: <경로>(이관 · 소유 <키> · 날짜)` 로 닫고(원장 가드 닫힘 기호 ⏭️) deferred-work 로 넘긴다 —
-// 지적은 사라지지 않는다. 중요 지적은 호출부가 위에서 이미 표식을 뗐으므로 여기 오지 않는다(guarded 표시는 종전 원장 형식).
+// 지적은 사라지지 않는다. 이월 금지 5범주·high 도 같은 길로 **소유 스토리 몫으로** 이관하되 guarded 표시를 남긴다.
 const FOREIGN_OPEN_RE = /^([ \t]*- )\[ \] ([*_]{0,2}\[Review\]\[(?:Patch|Decision)\].*?\[다른 스토리 소관:[ \t]*([^\]]*)\].*)$/
 /**
  * @param {string} md 스토리 원문 또는 렌더 블록

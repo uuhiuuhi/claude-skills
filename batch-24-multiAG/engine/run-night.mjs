@@ -2019,7 +2019,9 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
     let code = run.status ?? 1
     const engineCode = code
     const stopInfo = code !== 0 && !dryRun ? readExitInfo(process.cwd()) : null
-    let seqIntegration = 'pass'
+    let notStarted = [] // 통합 검사보다 먼저 읽는다 — 실패의 되돌림이 추적 파일인 엔진 일지까지 되돌린다
+    if (code !== 0 && !dryRun) try { notStarted = notStartedStories(readFileSync(join(LOG_DIR, 'run-summary.log'), 'utf8'), batch.stories, started) } catch { /* 일지 없음 = 모른다 → 종전대로 센다 */ }
+    let seqIntegration = 'pass', gateFailed = false
     // ── 순차 경로의 통합 게이트 · push · 배치 매니페스트 (N1 · 병렬과 같은 함수) ──
     if (seqGate && !dryRun) {
       const seqBatchId = `${START_DATE}-${Date.now()}`
@@ -2030,6 +2032,7 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
       })
       code = worseExit(code, gateOut.worst)
       seqIntegration = gateOut.integration.result
+      gateFailed = gateOut.worst !== 0
       // landing 0건이면 push 할 것이 없다 — 엔진이 커밋 전에 STOP 한 자리에서 없는 브랜치를 밀지 않는다.
       const pushed = pushBranchOnce({ enabled: Boolean(defaults.push) && landedStories.length > 0, skipPush: gateOut.skipPush, record })
       writeBatchManifest({
@@ -2044,10 +2047,8 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
         workers: 1, quality: { integration: seqIntegration }, tokens: {},
       })
     }
-    // 엔진 부기는 그 배치가 적은 것이고 통합 게이트가 다른 실패로 덮지 않았을 때만 믿는다
-    const mine = stopInfo && Number(stopInfo.code) === engineCode && code === engineCode && Date.parse(stopInfo.at ?? '') >= Date.parse(started)
-    let notStarted = []
-    if (code !== 0 && !dryRun) try { notStarted = notStartedStories(readFileSync(join(LOG_DIR, 'run-summary.log'), 'utf8'), batch.stories, started) } catch { /* 일지 없음 = 모른다 → 종전대로 센다 */ }
+    // 엔진 부기는 그 배치가 적은 것이고 통합 검사가 실패하지 않았을 때만 믿는다 — 둘 다 1 이면 종료 코드로는 못 가린다(환경 정지가 검사 실패를 가렸다)
+    const mine = stopInfo && Number(stopInfo.code) === engineCode && !gateFailed && Date.parse(stopInfo.at ?? '') >= Date.parse(started)
     results.push({ label, code, notStarted, ...(mine ? { kind: stopInfo.kind, held: stopInfo.held ?? [] } : {}), started, batchBase, stories: batch.stories ?? [], stages: batch.stages ?? [] })
     record(`- ${code === 0 ? '완주' : isReviewPendingExit(code) ? `⏳ 리뷰 대기(exit ${code} · 다음 편성이 마감 재검수)` : `**중단(exit ${code})**`}: ${label}`)
     if (code !== 0) {

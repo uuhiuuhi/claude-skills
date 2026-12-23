@@ -155,7 +155,6 @@ describe('[review-scope] 계수 — [다른 스토리 소관] 표식 줄은 열�
 describe('[review-scope] 지시문 · Codex 렌더러', () => {
   it('foreignScopeBrief — 표식 규칙은 항상 · 제외 목록은 있을 때만', () => {
     assert.match(foreignScopeBrief([]), /\[다른 스토리 소관: <경로>\]/)
-    assert.match(foreignScopeBrief([]), /high·이월 금지 5범주·이 스토리 AC 위반은 넘기지 않고 이 스토리가 고친다/)
     assert.ok(!foreignScopeBrief([]).includes('제외된 파일 목록'))
     assert.match(foreignScopeBrief([{ file: 'src/b.ts', owner: '2-2-b' }]), /제외된 파일 목록: src\/b\.ts\(2-2-b\)/)
   })
