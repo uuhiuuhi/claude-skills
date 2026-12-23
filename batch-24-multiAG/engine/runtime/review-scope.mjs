@@ -203,6 +203,11 @@ export const summarizeExcluded = (excluded) => `리뷰 범위 밖 ${excluded.len
  * @param {{file:string, owner:string}[]} excluded
  * @param {{codex?:boolean}} o codex = JSON 출력이라 표식을 title 맨 앞에 붙이게 한다
  */
+/** (2026-12-23 O3 최소 판) 2차 이상 재검수 규율 — Claude·Codex 리뷰어 지시문 공통. 엔진은 이 문구로 심각도를 바꾸지 않는다(리뷰어 판단만). */
+export const RECHECK_RULE = '[재검토 규율 · 2차 이상] 앞선 라운드 기록을 먼저 읽는다. 이번 라운드는 ⓐ 직전 라운드 지적이 실제로 해소됐는가(안 고쳐졌으면 그 지적을 다시 낸다) ⓑ 이번 diff 가 만든 회귀 ⓒ 스토리 AC 항목을 직접 어기는 결함(AC 번호를 들 수 있는 것)을 중심으로 본다. 그 밖의 새 medium·low 지적은 정확성·AC·이월 금지 5범주에 영향이 없다는 것이 확실할 때만 Optional(이번 diff 와 무관한 기존 문제면 Defer)로 적고, 확실하지 않으면 Patch 로 낸다. 제품 코드·DB(마이그레이션·RLS·DB 함수)·Edge Function 의 실제 5범주 결함(보안·권한 / 개인정보 / 데이터 손실·복구 / 결제·청구 / 외부 발송·배포 안전장치)은 몇 차든 high 로 낸다.'
+/** (2026-12-23 O3 최소 판) 시험 전용 적정성 지적 심각도 — 모든 라운드 · 리뷰어 지시문 공통. */
+export const TEST_FINDING_RULE = '스토리 AC 항목을 직접 어기는 결함(acVerdicts=fail)과 이월 금지 5범주 결함은 시험 전용 파일에서 나왔어도 낮추지 않는다(원래 심각도 · 5범주는 high). 그 밖에 시험 전용 파일(*.test.* · tests/ · e2e/ · fixtures/)만 가리키는 시험 적정성 지적(변형 미검출·단언 약함·증거 형식)은 그 시험이 가리는 제품·DB·Edge Function 결함이 없다는 것이 확실할 때만 medium 으로 낸다 — 확실하지 않거나 시험이 실제 결함을 가리고 있을 수 있으면 원래 심각도 그대로 낸다. 시험 자체가 실제 피해를 내면(비밀값 하드코딩·노출 · 운영 DB/주소 접속 · 실제 발송 · 남의 데이터 삭제·오염) 시험 파일이라도 high 다. 제품·DB·Edge Function 의 5범주 결함은 몇 차든 high 다.'
+
 export function foreignScopeBrief(excluded = [], { codex = false } = {}) {
   const where = codex ? '그 finding 의 title 맨 앞에' : '그 줄에'
   const head = `[리뷰 범위 · 2026-10-02] 변경 파일 목록 밖 파일에서 발견한 문제는 ${where} \`${FOREIGN_MARK} <경로>]\` 를 붙여 **별도 줄로 분리**하라 — 그 줄은 이 스토리의 Patch 로 세지 않고 엔진이 소유 스토리 몫으로 이관한다(지적을 없애지는 않는다 · 이월 금지 5범주도 기록은 그대로 남는다).`
