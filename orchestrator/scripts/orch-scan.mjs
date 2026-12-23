@@ -28,6 +28,7 @@ import { fileURLToPath } from 'node:url'
 import { epicsDueForRetro, retroConfig } from '../../batch-24-multiAG/engine/epic-retro.mjs'
 import { readNeedsHuman } from './needs-human-lib.mjs'
 import { testRoot, loadConfig, readAlertLog, replaySends, receivedOf, pushesByDay } from './alert-lib.mjs'
+import { IDLE } from './orch-report.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..', '..')
@@ -397,12 +398,39 @@ export function validObservation(o) {
   if (o.excluded.some((e) => !clsOk(e.cls))) return dmg('excluded 의 cls 칸 자료형 이상') // null·참거짓·객체를 글자로 바꿔 세지 않는다
   return { ok: true }
 }
+/**
+ * 「할 일 없음」 재료(👤 12-23) — 최근 IDLE.windowH 시간에 뽑은 수·배치 수가 모두 0 인 편성이 이어진 최대 횟수. 유효 관측(N7 · 바닥·완료 단계 재료)과 **따로** 센다:
+ *   검증에서 뺀 스토리가 있는 편성(validation 'fail')도 뽑은 수는 사실이라 쓴다. 리허설 · 'missing' · 키 없는 오류 > 0 은 건너뛴다(연속을 끊지도 잇지도 않는다) · 똑같이 겹쳐 적힌 줄은 한 번만.
+ *   읽지 못하는 줄(깨진 JSON·칸 이상·미래 시각·같은 runId 인데 다른 내용)은 연속을 끊는다 — 그 뒤에 읽히는 편성이 없으면 마지막 편성도 모름(lastPicked null).
+ * → { zeroRun, from, to, lastPicked, lastAt } 또는 「모름」(24시간 안에 쓸 줄이 없음).
+ */
+export function idleRun(text, nowMs) {
+  const seen = new Map(); let run = null; let best = null; let last = null
+  const broken = () => { run = null; if (last) last = { ...last, picked: null } }
+  for (const raw of String(text).split('\n')) {
+    const line = raw.trim(); if (!line) continue
+    let o; try { o = JSON.parse(line) } catch { broken(); continue }
+    const at = Date.parse(o?.at)
+    if (Number.isFinite(at) && at < nowMs - IDLE.windowH * H_MS) continue
+    if (o?.rehearsal === true || o?.validation === 'missing') continue
+    if (typeof o?.runId === 'string' && o.runId) { const was = seen.get(o.runId); if (was === line) continue; if (was !== undefined) { broken(); continue } seen.set(o.runId, line) }
+    const count = (v) => Number.isInteger(v) && v >= 0
+    if (o?.rehearsal !== false || !VALIDATION_VALUES.has(o.validation) || !o.runId || typeof o.runId !== 'string' || !count(o.keylessErrors) || !Number.isFinite(at) || at > nowMs + 10 * 60000) { broken(); continue }
+    if (o.keylessErrors > 0) continue
+    if (!count(o.picked) || !count(o.batches)) { broken(); continue }
+    last = { at: o.at, picked: o.picked }
+    if (o.picked || o.batches) { run = null; continue }
+    run = run ? { ...run, zeroRun: run.zeroRun + 1, to: o.at } : { zeroRun: 1, from: o.at, to: o.at }
+    if (!best || run.zeroRun >= best.zeroRun) best = run
+  }
+  return last ? { ...(best ?? { zeroRun: 0, from: null, to: null }), lastPicked: last.picked, lastAt: last.at } : U(`최근 ${IDLE.windowH}시간 쓸 수 있는 편성 기록 없음`)
+}
 const clsCounts = (excluded) => { const c = {}; for (const e of Array.isArray(excluded) ? excluded : []) { const k = e?.cls === undefined ? '(생략)' : String(e.cls); c[k] = (c[k] ?? 0) + 1 } return c }
 export function readPlannerObs(state, nowMs, days) {
   const logP = join(state, 'human-gates.log.jsonl')
   const out = {}
   if (!statOrNull(logP)) {
-    Object.assign(out, U('human-gates.log.jsonl 없음(E0 기록 전) — 편성 관측 「모름」')); out.status = 'unknown'
+    Object.assign(out, U('human-gates.log.jsonl 없음(E0 기록 전) — 편성 관측 「모름」')); out.status = 'unknown'; out.idle = U('편성 기록 없음')
   } else {
     const since = nowMs - days * 86400000
     const valid = []; const invalid = {}; let bad = 0
@@ -413,6 +441,7 @@ export function readPlannerObs(state, nowMs, days) {
     let covered = cur.covered; let text = cur.text
     const curFirst = cur.text.split('\n').map(jsonDay).find(Boolean)
     if (statOrNull(rotated) && (!curFirst || curFirst >= fromDay)) { const r = tailSince(rotated, fromDay, jsonDay); text = `${r.text}\n${text}`; covered = r.covered }
+    out.idle = idleRun(text, nowMs)
     const seen = new Map() // runId → 그 줄 원문(리허설·검증 실패 줄 포함) · validIds = 유효 관측의 runId
     const validIds = new Set()
     let lineNo = 0; const damagedAt = []; const lineOf = new Map() // 판독 불가 줄의 순번 · 유효 관측 → 줄 순번(추가 전용 일지라 순번 = 시간 순서)
@@ -731,7 +760,7 @@ export async function scanProject(p, { nowMs, days, checkPid = true, remote = U(
   const sprintText = safe(() => readText(join(p.clone, SPRINT_REL)))
   const out = {
     id: p.id, name: p.name, pairOk: true, clone: p.clone, state: p.state,
-    runnerWindow: p.runnerWindow ?? null, // projects.json 의 러너 창 찾는 규칙 그대로(보고기가 「완료 없음」 질문을 보낼 창을 고를 때 쓴다)
+    runnerWindow: p.runnerWindow ?? null, feedWindow: p.feedWindow ?? null, // projects.json 의 러너 창·러너일감 창 찾는 규칙 그대로(보고기가 「완료 없음」 질문·일감 부탁을 보낼 창을 고를 때 쓴다)
     watchdog: safe(() => readWatchdog(p.state, nowMs)),
     liveness: safe(() => readLiveness(p.state, nowMs, { checkPid })),
     schedule: safe(() => readSchedule(p, pair.cfg, taskQuery)),

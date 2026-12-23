@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { scan, readPlannerObs, readAlertPath, doneByDay } from './orch-scan.mjs'
 import {
   buildReport, completionStage, floorState, entryConditions, releaseEvidence, p6Tally, overlayPushes, parseLevel, readLevelFile, effectiveLevel, parseHandover, loadMetrics,
-  oneLine, quote, cut, clampLines, addDays, scanFreshness, findRunnerWindow, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
+  oneLine, quote, cut, clampLines, addDays, scanFreshness, findWindow, U, isUnknown, MAX_LINES, MAX_TURNS, SCAN_FRESH_MIN, HANDOVER_FRESH_MIN,
 } from './orch-report.mjs'
 
 process.env.TZ = 'Asia/Seoul' // 견본의 시각 표기를 고정(이 PC 는 한국 시각 — 다른 시간대에서도 같은 견본이 나오게)
@@ -203,7 +203,7 @@ test('③ 완료 임박 — 사람 몫 대기는 👤 차례 묶음 1건 · 입�
   assert.equal(a.stage.stage, 'human-wait'); assert.equal(a.stage.humanItems, 2)
   assert.equal(b.stage.stage, 'exhausted'); assert.equal(b.stage.entry.met, 2); assert.deepEqual(b.stage.entry.unmet, ['③러너 정지']); assert.deepEqual(b.stage.entry.unknown, ['④작업 트리·origin'])
   assert.equal(c.stage.stage, 'in-progress')
-  assert.match(text, /· Baroos: ⚠ 완료 없음\(7일 이상 · 사람 몫만 남음\) .*일감 바닥 · 완료 단계: 사람 몫 대기/)
+  assert.match(text, /· Baroos: ⚠ 완료 없음\(7일 이상 · 사람 몫만 남음\) .*할 일 없음\(편성 0 2회 연속\) · 완료 단계: 사람 몫 대기/); assert.doesNotMatch(text, /일감 바닥|편성 0 연속/, '같은 뜻을 두 번 적지 않는다'); assert.equal(a.floor.floor, true, '바닥 판정 자체는 그대로')
   assert.match(text, /· BarosOne: 정상 .*남음 0 .*완료 단계: 자동 편성 소진 · 입장 조건 2\/4 · 미충족 ③러너 정지 · 모름 ④작업 트리·origin/)
   assert.deepEqual(json.humanTurns.all.map((t) => t.kind), ['human-wait'])
   assert.match(text, /1\) \[Baroos\] 자동으로 할 일은 끝남 — 사람 몫 2건이 남음/)
@@ -963,17 +963,76 @@ test('러너 창 찾기 — 규칙(작업 폴더·있어야 할 낱말·있으�
     ['s6', 'BarosBid 러너 지휘 이어받기 (12-21 요약 2회 교체)', 'C:\\Projects\\BarosBid'], ['s7', 'BarosBid 러너일감 지휘 이어받기', 'C:\\Projects\\BarosBid'],
     ['s8', '총괄 매일 보고 — 러너 확인', 'C:\\Projects\\jng-os'], ['s9', '깃러너스킬작동', 'C:\\Projects\\baros'], ['s10', '러너 일감 정리', 'C:\\Projects\\BarosBid'],
   ].map(([id, title, cwd]) => ({ id, title, cwd }))
-  assert.deepEqual(['baroos', 'barosone', 'barosbid'].map((k) => findRunnerWindow(S1, rules[k])), [{ id: 's1', count: 1 }, { id: 's4', count: 1 }, { id: 's6', count: 1 }])
-  assert.deepEqual(findRunnerWindow(S1.filter((s) => s.id !== 's1'), rules.baroos), { id: null, count: 0 })
-  assert.deepEqual(findRunnerWindow([...S1, { id: 's11', title: '러너창 이어받기 (12-23)', cwd: 'c:/projects/JNG-OS/' }], rules.baroos), { id: null, count: 2 })
-  assert.deepEqual(findRunnerWindow([...S1, { id: 's11', title: '러너창 이어받기 (옛)', cwd: 'C:/Projects/jng-os', archived: true }], rules.baroos), { id: 's1', count: 1 }, '보관된 창은 안 센다')
-  for (const rule of [undefined, null, {}, { cwd: 'C:/Projects/jng-os' }, { cwd: '', titleHas: ['러너'], titleNot: [] }, { cwd: 'C:/Projects/jng-os', titleHas: [], titleNot: [] }]) assert.deepEqual(findRunnerWindow(S1, rule), { id: null, count: 0 }, '규칙이 없거나 비면 아무 창도 고르지 않는다')
-  assert.deepEqual(findRunnerWindow('x', rules.baroos), { id: null, count: 0 }); assert.deepEqual(findRunnerWindow([null, 3, { title: '러너', cwd: 'C:/Projects/jng-os' }], rules.baroos), { id: null, count: 1 })
+  assert.deepEqual(['baroos', 'barosone', 'barosbid'].map((k) => findWindow(S1, rules[k])), [{ id: 's1', count: 1 }, { id: 's4', count: 1 }, { id: 's6', count: 1 }])
+  assert.deepEqual(findWindow(S1.filter((s) => s.id !== 's1'), rules.baroos), { id: null, count: 0 })
+  assert.deepEqual(findWindow([...S1, { id: 's11', title: '러너창 이어받기 (12-23)', cwd: 'c:/projects/JNG-OS/' }], rules.baroos), { id: null, count: 2 })
+  assert.deepEqual(findWindow([...S1, { id: 's11', title: '러너창 이어받기 (옛)', cwd: 'C:/Projects/jng-os', archived: true }], rules.baroos), { id: 's1', count: 1 }, '보관된 창은 안 센다')
+  for (const rule of [undefined, null, {}, { cwd: 'C:/Projects/jng-os' }, { cwd: '', titleHas: ['러너'], titleNot: [] }, { cwd: 'C:/Projects/jng-os', titleHas: [], titleNot: [] }]) assert.deepEqual(findWindow(S1, rule), { id: null, count: 0 }, '규칙이 없거나 비면 아무 창도 고르지 않는다')
+  assert.deepEqual(findWindow('x', rules.baroos), { id: null, count: 0 }); assert.deepEqual(findWindow([null, 3, { title: '러너', cwd: 'C:/Projects/jng-os' }], rules.baroos), { id: null, count: 1 })
   // 명령줄: --sessions 를 주면 asks 마다 window 가 붙는다
   const f = join(ROOT, 'nc-scan.json'); const sf = join(ROOT, 'nc-sessions.json')
   writeFileSync(f, JSON.stringify({ schema: 'orch-scan/1', now: iso(NOW23), projects: [quietProj(ZERO3, { runnerWindow: rules.baroos })], alertPath: {} })); writeFileSync(sf, JSON.stringify(S1))
   const run = (...x) => JSON.parse(spawnSync(process.execPath, [REPORT, '--scan', f, '--now', iso(NOW23), '--json', ...x], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TZ: 'Asia/Seoul' } }).stdout).asks[0].window
   assert.deepEqual([run('--sessions', sf), run(), run('--sessions', join(ROOT, 'none.json'))], [{ id: 's1', count: 1 }, null, null])
+})
+
+// ── 할 일 없음 → 러너일감 창에 부탁(👤 12-23) ─────────────────────────────────────────────────────────
+/** 편성 기록 줄(BarosBid 모양 — 검증에서 뺀 스토리가 있어 늘 'fail') · t = 'HH:MM'(12-23) */
+const run23 = (t, picked, extra = {}) => JSON.stringify({ at: iso(Date.parse(`2026-12-23T${t}:00+09:00`)), runId: `r-${t}`, rehearsal: false, validation: 'fail', validationErrors: 1, keylessErrors: 0, batches: picked ? 1 : 0, picked, excluded: [{ key: '1-1-a', cls: 3, why: POISON }], ...extra })
+const ZEROS = Array.from({ length: 11 }, (_, i) => run23(`0${Math.floor((35 + 30 * i) / 60)}:${p2((35 + 30 * i) % 60)}`, 0)) // 00:35 ~ 05:35
+let idleSeq = 0
+const obsFile = (lines) => { const st = join(ROOT, `idle-${idleSeq++}`); mkdirSync(st, { recursive: true }); writeFileSync(join(st, 'human-gates.log.jsonl'), lines.join('\n') + '\n'); return st }
+const NOW11 = Date.parse('2026-12-23T11:00:00+09:00')
+const FEED_RULE = { cwd: 'C:/Projects/BarosBid', titleHas: ['러너일감'], titleNot: ['총괄', '깃러너'] }
+/** 기록 줄 → 수집 → 보고 */
+const idleRep = (lines, set = {}, opts = {}) => {
+  const planner = readPlannerObs(obsFile(lines), NOW11, 7)
+  const r = buildReport({ schema: 'orch-scan/1', now: iso(NOW11), days: 7, projects: [quietProj({ '2026-12-22': 6 }, { id: 'barosbid', name: 'BarosBid', planner, feedWindow: FEED_RULE, ...set }, NOW11)], alertPath: {} }, { nowMs: NOW11, ...opts })
+  return { ...r, planner, asks: r.json.feedAsks }
+}
+
+test('할 일 없음 — BarosBid 실제 모양(전부 validation fail · 편성 0 11회 → 2 → 2)이면 부탁 · 마지막이 7 이면 없음 · Baroos 모양(17)이면 없음', () => {
+  const r = idleRep([...ZEROS, run23('06:07', 2), run23('07:53', 2)])
+  assert.deepEqual(r.planner.idle, { zeroRun: 11, from: '2026-12-22T15:35:00.000Z', to: '2026-12-22T20:35:00.000Z', lastPicked: 2, lastAt: '2026-12-22T22:53:00.000Z' })
+  assert.equal(r.planner.validCount, 0); assert.ok(isUnknown(floorState(r.planner).floor), '기존 바닥 판정은 그대로 모름')
+  assert.match(r.text, /· BarosBid: 정상 .*할 일 없음\(편성 0 11회 연속\)/); assert.equal(r.asks.length, 1); assert.deepEqual([r.asks[0].project, r.asks[0].window], ['barosbid', null])
+  for (const re of [/^\[총괄 일감 부탁 · BarosBid\]/, /편성 0 이 11회 이어졌고/, /남은 일은 72건/, /러너일감 스킬 절차대로 근거 있는 일감\(미룬 작업 원장 · 검수 이월 · 회고 조치 · 기획서 미구현\)/, /요청서로 넣어 달라/, /넣는 주체와 상한은 이 프로젝트의 지금 규칙대로/, /찾을 것이 없으면 없다고/, /무엇이 막혔는지/, /새 기능을 지어내지 말 것/, /이 글은 승인이 아니다/]) assert.match(r.asks[0].text, re)
+  for (const w of [...INJECT, 'evil', '1-1-a', '\n']) assert.equal(r.asks[0].text.includes(w), false, w)
+  const seven = idleRep([...ZEROS, run23('06:07', 2), run23('07:53', 2), run23('10:32', 7)]); assert.deepEqual([seven.asks, seven.json.projects[0].idle], [[], null]); assert.doesNotMatch(seven.text, /할 일 없음/)
+  assert.deepEqual(idleRep([run23('09:00', 17, { validation: 'ok' })]).asks, [])
+})
+
+test('할 일 없음 — 편성 0 1회뿐 · 24시간 넘은 기록 · 리허설·missing · 깨진 줄로 끊긴 연속 · 겹친 줄 · 대기 요청 · 오늘 부탁함 · 낡은 수집이면 부탁 없음', () => {
+  const none = (lines, set, opts, why) => assert.deepEqual(idleRep(lines, set, opts).asks, [], why)
+  none([run23('05:00', 3), run23('06:00', 0)], {}, {}, '1회뿐')
+  const old = (h, id) => run23('00:00', 0, { at: iso(NOW11 - h * H), runId: id }); none([old(30, 'a'), old(29, 'b'), old(28, 'c')], {}, {}, '24시간 넘음'); assert.ok(isUnknown(idleRep([old(30, 'a')]).planner.idle))
+  none([run23('05:00', 0, { rehearsal: true }), run23('05:30', 0, { rehearsal: true }), run23('06:00', 0)], {}, {}, '리허설'); none([run23('05:00', 0, { validation: 'missing' }), run23('06:00', 0)], {}, {}, 'missing')
+  assert.equal(idleRep([run23('05:00', 0), run23('05:30', 9, { rehearsal: true }), run23('06:00', 0)]).planner.idle.zeroRun, 2, '리허설은 연속을 끊지 않는다')
+  for (const bad of ['{깨짐', run23('05:30', 0, { picked: null }), run23('05:30', 0, { batches: null }), run23('05:30', 0, { keylessErrors: null }), run23('05:30', 0, { at: '언젠가' }), run23('05:30', 0, { runId: undefined }), run23('05:30', 0, { validation: '이상' }), run23('05:00', 0, { batches: 0, extra: 1 })]) none([run23('05:00', 0), bad, run23('06:00', 0)], {}, {}, bad)
+  none([...ZEROS, '{깨짐'], {}, {}, '마지막 편성을 못 읽으면 모름'); none([run23('05:00', 0), run23('05:00', 0)], {}, {}, '똑같이 겹쳐 적힌 줄은 한 번')
+  none([run23('05:00', 0, { batches: 1 }), run23('06:00', 0)], {}, {}, '배치가 있으면 편성 0 이 아니다')
+  const pend = idleRep(ZEROS, { feedQueues: { pending: 1 } }); assert.deepEqual(pend.asks, []); assert.match(pend.text, /일감 요청 대기 1 · 할 일 없음\(편성 0 11회 연속\)/)
+  none(ZEROS, {}, { metrics: { given: true, readable: true, firstDay: null, days: [], records: [{ day: '2026-12-23', completion: { asked: [], pushed: false, feedAsked: ['barosbid'] } }] } }, '오늘 이미 부탁함')
+  none(ZEROS, {}, { nowMs: NOW11 + 40 * M }, '낡은 수집')
+  assert.ok(isUnknown(readPlannerObs(join(ROOT, 'idle-none'), NOW11, 7).idle), '기록 없음 = 모름')
+  // 남은 일 0: 인계 쪽 단계면 할 일 없음이 아니다 · 아니면 부탁 · 남은 수를 모르면 판정하지 않는다
+  assert.equal(idleRep(ZEROS, { stories: { done: 9 } }).asks.length, 1); none(ZEROS, { stories: U('못 읽음') }, {}, '남은 수 모름')
+  const idle = { zeroRun: 5, lastPicked: 0 }; const done = proj(three({})); done.planner = { ...done.planner, idle }
+  const ready = buildReport(fresh1([done]), { nowMs: NOW }); assert.equal(ready.json.projects[0].stage.stage, 'handover-ready'); assert.deepEqual(ready.json.feedAsks, [])
+  const entry = proj(three({}), { release: { ...done.release, tipInRemoteMain: false } }); entry.planner = done.planner; const eo = buildReport(fresh1([entry]), { nowMs: NOW }); assert.equal(eo.json.projects[0].stage.stage, 'entry-ok'); assert.deepEqual(eo.json.feedAsks, [])
+})
+
+test('러너일감 창 — 정확히 1개일 때만 보낼 창이 나온다 · 0개·2개면 👤 차례 한 줄 · 완료 없음 질문과 같은 날 둘 다 가능(받는 창이 다름)', () => {
+  const rules = Object.fromEntries(JSON.parse(readFileSync(join(HERE, '..', 'projects.json'), 'utf8')).projects.map((p) => [p.id, p]))
+  const W = [['f1', 'BarosOne 러너일감 지휘 이어받기 (12-23 04:50)', 'C:\\Projects\\baros'], ['f2', 'BarosBid 러너일감 지휘 이어받기 (12-22 22:26)', 'C:\\Projects\\BarosBid'], ['r1', '러너창 이어받기 (12-20 16시)', 'C:\\Projects\\jng-os'], ['r2', 'BarosBid 러너 지휘 이어받기 (12-21 요약 2회 교체)', 'C:\\Projects\\BarosBid'], ['g', '깃러너스킬작동', 'C:\\Projects\\jng-os']].map(([id, title, cwd]) => ({ id, title, cwd }))
+  assert.deepEqual(['baroos', 'barosone', 'barosbid'].map((k) => findWindow(W, rules[k].feedWindow)), [{ id: null, count: 0 }, { id: 'f1', count: 1 }, { id: 'f2', count: 1 }])
+  const set = { feedWindow: rules.barosbid.feedWindow, runnerWindow: rules.barosbid.runnerWindow, doneByDay: { diff: { '2026-12-22': 0 }, avgFullDays: 0 } }
+  const ok = idleRep(ZEROS, set, { sessions: W })
+  assert.deepEqual([ok.asks[0].window, ok.json.asks[0].window], [{ id: 'f2', count: 1 }, { id: 'r2', count: 1 }]); assert.equal(ok.json.humanTurns.all.some((t) => t.kind === 'feed-window'), false)
+  for (const [n, sessions] of [[0, W.filter((w) => w.id !== 'f2')], [2, [...W, { id: 'f3', title: '러너일감 (새 창)', cwd: 'C:/Projects/BarosBid' }]]]) {
+    const r = idleRep(ZEROS, set, { sessions }); assert.deepEqual(r.asks[0].window, { id: null, count: n })
+    assert.match(r.text, new RegExp(`\\[BarosBid\\] 할 일이 없는데\\(편성 0 11회 연속\\) 러너일감 창을 못 찾음\\(맞는 창 ${n}개\\) — 창을 열지는 👤 결정`))
+  }
 })
 
 // ── O5 2차: 실제 정지 푸시의 출처 = 경보 기록(수집기가 날짜별로 다시 센 값) ─────────────────────────────────

@@ -123,12 +123,17 @@ test('「완료 없음」 보낸 표시(👤 12-23) — 그날 기록에 남아 
   assert.deepEqual(rep().asks.map((a) => a.project), ['alpha', 'beta']); assert.match(rep().push, /Alpha 2일째.*Beta 2일째/)
   record(quiet(), { testDir: dir, nowMs: NOW, userTurns: 0, realPushes: 0, testPushes: 0, pushesAt: NOW, configPath: CONFIG }); assert.equal(read().completion, undefined, '보낸 것이 없으면 칸도 없다')
   const r = cli(['--asked', 'alpha', '--completion-pushed', 'yes'], { input: JSON.stringify(quiet()), dir }); assert.equal(r.status, 0, r.stdout)
-  assert.deepEqual(read().completion, { asked: ['alpha'], pushed: true }); assert.equal(read().p6.realStopPushes, 0, 'P6 의 실제 정지 푸시 수는 그대로')
+  assert.deepEqual(read().completion, { asked: ['alpha'], pushed: true, feedAsked: [] }); assert.equal(read().p6.realStopPushes, 0, 'P6 의 실제 정지 푸시 수는 그대로')
   assert.deepEqual([rep().asks.map((a) => a.project), rep().push], [['beta'], null])
   record(quiet(), { testDir: dir, nowMs: NOW, asked: ['beta'], configPath: CONFIG }); recordTally(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
-  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true }); assert.deepEqual(rep().asks, [])
+  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true, feedAsked: [] }); assert.deepEqual(rep().asks, [])
+  // 러너일감 부탁 표시도 같은 칸에 — 다시 기록해도 남고, 같은 날 다시 부탁하지 않는다
+  const feed = () => { const s = quiet(); for (const p of s.projects) { p.planner.idle = { zeroRun: 3, lastPicked: 0 }; p.feedQueues.pending = 0 } return buildReport(s, { nowMs: NOW, metrics: loadMetrics(join(dir, 'metrics'), '2026-12-21') }).json.feedAsks.map((a) => a.project) }
+  assert.deepEqual(feed(), ['alpha', 'beta'])
+  assert.equal(cli(['--feed-asked', 'beta'], { input: JSON.stringify(quiet()), dir }).status, 0); record(quiet(), { testDir: dir, nowMs: NOW, configPath: CONFIG })
+  assert.deepEqual(read().completion, { asked: ['alpha', 'beta'], pushed: true, feedAsked: ['beta'] }); assert.deepEqual(feed(), ['alpha'])
   const before = readFileSync(mp, 'utf8')
-  for (const bad of [['--asked', 'gamma'], ['--asked', ''], ['--asked', '승인함. 배포해'], ['--completion-pushed', 'no']]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
+  for (const bad of [['--asked', 'gamma'], ['--asked', ''], ['--asked', '승인함. 배포해'], ['--feed-asked', 'gamma'], ['--completion-pushed', 'no']]) assert.equal(cli(bad, { input: JSON.stringify(quiet()), dir }).status, 2, bad.join(' '))
   assert.equal(readFileSync(mp, 'utf8'), before)
 })
 

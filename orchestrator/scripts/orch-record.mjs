@@ -24,7 +24,7 @@
  * 사용: node orch-record.mjs --scan <orch-scan 결과.json | -> [--now <ISO>] [--user-turns <오늘 👤 이 이 창에 말 건 횟수(누적)>]
  *                            [--real-pushes <N>] [--test-pushes <N>] [--pushes-at <그 푸시 수를 센 시각 = LIB status 출력의 at>] [--notes-file <남은 일 메모 파일 · 한 줄에 하나 · 10줄까지>]
  *   --pushes-at 을 안 주면 그 푸시 수의 관측 시각은 「모름」이다 — 그날 기록에 관측 시각을 아는 푸시 수가 이미 있으면 덮지 못한다(기록 시각을 관측 시각으로 쓰지 않는다 · O5 3차).
- *   [--asked <오늘 「완료 없음」을 물은 프로젝트 id · 쉼표로>] [--completion-pushed yes(오늘 「완료 없음」 휴대폰 알림이 나감)] — 그날 기록의 completion 칸에 남아 같은 날 두 번 보내지 않게 한다
+ *   [--asked <오늘 「완료 없음」을 물은 프로젝트 id · 쉼표로>] [--completion-pushed yes(오늘 「완료 없음」 휴대폰 알림이 나감)] [--feed-asked <오늘 러너일감 창에 일감을 부탁한 프로젝트 id · 쉼표로>] — 그날 기록의 completion 칸에 남아 같은 날 두 번 보내지 않게 한다
  *     (실제 정지 푸시 수 --real-pushes 와 섞지 않는다 · P6 집계에 안 들어간다).
  *   남은 일 메모는 **파일로만** 받는다(읽은 문장을 명령줄 인수에 붙이지 않게) · 옵션은 「이름 값」 쌍으로만 읽는다(값이 `--` 로 시작해도 값).
  *   시험 전용: 환경변수 ORCH_TEST_DIR(임시 폴더 아래) · 그때만 `--config <projects.json>`.
@@ -43,7 +43,7 @@ export const HANDOVER_SCHEMA = 'orch-handover/1'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_CONFIG = join(HERE, '..', 'projects.json')
 const DIR_NAME = '.orchestrator'
-const CLI_OPTIONS = ['--scan', '--now', '--user-turns', '--real-pushes', '--test-pushes', '--pushes-at', '--asked', '--completion-pushed', '--notes-file', '--config']
+const CLI_OPTIONS = ['--scan', '--now', '--user-turns', '--real-pushes', '--test-pushes', '--pushes-at', '--asked', '--completion-pushed', '--feed-asked', '--notes-file', '--config']
 const MAX_NOTES_BYTES = 64 * 1024
 const BAD_SEGMENT = /^(runner-feed|queue.*|gitrunner|.*-auto)$/i
 const BAD_FILE = /^orch-level\.json$/i
@@ -240,10 +240,11 @@ export function mergeMetrics(prev, next) {
   out.p6 = { userTurns: keepMax(pp.userTurns, np.userTurns), ...pick(['realStopPushes', 'testPushes'], 'pushesAt'), ...pick(['decisionsWaiting'], 'decisionsAt') }
   if (obj(prev?.insurance)) out.insurance = prev.insurance
   if (obj(prev?.returnSignal)) out.returnSignal = prev.returnSignal
-  // 「완료 없음」으로 오늘 물은 프로젝트·알린 표시 — 한 번 적히면 그날 안에 지워지지 않는다(다시 기록할 때 안 줘도 남는다)
+  // 「완료 없음」으로 오늘 물은 프로젝트·알린 표시·일감을 부탁한 프로젝트 — 한 번 적히면 그날 안에 지워지지 않는다(다시 기록할 때 안 줘도 남는다)
   const pc = obj(prev?.completion) ? prev.completion : {}; const nc = obj(next.completion) ? next.completion : {}
-  const asked = [...new Set([pc.asked, nc.asked].flatMap((x) => (Array.isArray(x) ? x : [])))]; const pushed = pc.pushed === true || nc.pushed === true
-  if (asked.length || pushed) out.completion = { asked, pushed }; else delete out.completion
+  const both = (k) => [...new Set([pc[k], nc[k]].flatMap((x) => (Array.isArray(x) ? x : [])))]
+  const asked = both('asked'); const feedAsked = both('feedAsked'); const pushed = pc.pushed === true || nc.pushed === true
+  if (asked.length || feedAsked.length || pushed) out.completion = { asked, pushed, feedAsked }; else delete out.completion
   out.firstRecordedAt = typeof prev?.firstRecordedAt === 'string' ? prev.firstRecordedAt : next.firstRecordedAt
   // 수집값(프로젝트 요약·결론·모름 수)은 **수집 시각(scanAt)이 더 늦은 쪽**이 남는다 — 늦게 기록한 옛 수집(또는 수집 시각을 모르는 수집)이 새 수집을 덮지 못한다(O5 3차).
   const before = obj(prev?.projects) ? prev.projects : {}
@@ -284,10 +285,10 @@ export function renderHandover({ day, nowMs, conclusion, p6, stages, remaining }
 
 /** 한 번 실행: scan(객체) + 옵션 → 두 파일 쓰기. 거부·오류는 예외 — 검사에서 걸리면 아무것도 안 쓴 상태 · 쓰는 도중 실패면 예외의 wrote 에 이미 바뀐 파일.
  *  testDir = 시험 전용 총괄 폴더(임시 폴더 아래만) — 안 주면 `~/.orchestrator` · hook = writeAtomic 시험 자리. */
-export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, pushesAt = null, asked = [], completionPushed = false, notes = [], configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
+export function record(scan, { testDir = null, nowMs = Date.now(), userTurns = null, realPushes = null, testPushes = null, pushesAt = null, asked = [], completionPushed = false, feedAsked = [], notes = [], configPath = DEFAULT_CONFIG, hook = null, lock = undefined } = {}) {
   const { realDir, roots, day, metricsPath, handoverPath, json, next } = prepareDay(scan, { testDir, nowMs, userTurns, realPushes, testPushes, pushesAt, configPath })
-  if (!Array.isArray(asked) || asked.some((id) => !Object.hasOwn(next.projects, id))) throw fail('EINPUT', '--asked 는 이 수집 결과에 있는 프로젝트 id 만(쉼표로)')
-  next.completion = { asked, pushed: completionPushed === true }
+  for (const [k, ids] of [['asked', asked], ['feed-asked', feedAsked]]) if (!Array.isArray(ids) || ids.some((id) => !Object.hasOwn(next.projects, id))) throw fail('EINPUT', `--${k} 는 이 수집 결과에 있는 프로젝트 id 만(쉼표로)`)
+  next.completion = { asked, pushed: completionPushed === true, feedAsked }
   return withMetricsLock(realDir, roots, () => { // 읽기 → 합치기 → 바꿔 쓰기를 보험 집계(recordTally)와 한 줄로
     const merged = mergeMetrics(readDayFile(metricsPath, day), next)
     // 👤 차례 문장은 보고 스크립트가 이미 다듬은 것(읽은 글은 인용 표시) · --note 는 밖에서 온 글이라 여기서 한 줄로 다듬는다(링크·코드 펜스 제거)
@@ -421,7 +422,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       nowMs: o['--now'] !== undefined ? Date.parse(o['--now']) : Date.now(),
       userTurns: int('--user-turns'), realPushes: int('--real-pushes'), testPushes: int('--test-pushes'),
       pushesAt: o['--pushes-at'] !== undefined ? Date.parse(o['--pushes-at']) : null, // 그 푸시 수를 센(LIB status 를 읽은) 시각 — status 출력의 at
-      asked: o['--asked'] !== undefined ? o['--asked'].split(',') : [], completionPushed: o['--completion-pushed'] === 'yes',
+      asked: o['--asked'] !== undefined ? o['--asked'].split(',') : [], completionPushed: o['--completion-pushed'] === 'yes', feedAsked: o['--feed-asked'] !== undefined ? o['--feed-asked'].split(',') : [],
       notes: o['--notes-file'] !== undefined ? readNotes(o['--notes-file']) : [],
       configPath: o['--config'] !== undefined ? resolve(o['--config']) : DEFAULT_CONFIG,
     })

@@ -1,6 +1,6 @@
 {
   "schema": "orch-projects/1",
-  "_readme": "총괄(orchestrator) 이 읽는 세 프로젝트의 명시 경로. orch-scan.mjs 는 환경변수(AUTO_RUNNER_DIR·AUTO_BATCH_STATE_DIR 등)를 보지 않고 이 파일만 믿는다. clone ↔ state 짝은 clone 의 tools/auto/auto.config.json 의 stateDir·project 와 origin 주소로 매번 검증한다(어긋나면 그 프로젝트는 전부 「모름」). 경로는 이 PC 기준 절대 경로. tasks.runner = 러너를 30분마다 띄우는 Windows 예약 작업 이름(orch-scan 이 `schtasks /query` 로 읽기만 한다 — 「러너 정지」 판정 재료 · 러너 설정의 watchdog.runnerTask 또는 <project>-auto-slots 와 같아야 한다) · tasks.watchdog = 감시자 예약 이름(구분용 — 조회하지 않는다). runnerWindow = 「완료 없음」을 물을 러너 창을 찾는 규칙(창 번호는 자주 바뀌어 적지 않는다): cwd = 창의 작업 폴더(러너 클론이 아님 · 똑같아야 함) · titleHas = 제목에 모두 있어야 할 낱말 · titleNot = 하나라도 있으면 안 되는 낱말(빈칸·대소문자 무시) — 맞는 창이 정확히 1개일 때만 보낸다.",
+  "_readme": "총괄(orchestrator) 이 읽는 세 프로젝트의 명시 경로. orch-scan.mjs 는 환경변수(AUTO_RUNNER_DIR·AUTO_BATCH_STATE_DIR 등)를 보지 않고 이 파일만 믿는다. clone ↔ state 짝은 clone 의 tools/auto/auto.config.json 의 stateDir·project 와 origin 주소로 매번 검증한다(어긋나면 그 프로젝트는 전부 「모름」). 경로는 이 PC 기준 절대 경로. tasks.runner = 러너를 30분마다 띄우는 Windows 예약 작업 이름(orch-scan 이 `schtasks /query` 로 읽기만 한다 — 「러너 정지」 판정 재료 · 러너 설정의 watchdog.runnerTask 또는 <project>-auto-slots 와 같아야 한다) · tasks.watchdog = 감시자 예약 이름(구분용 — 조회하지 않는다). runnerWindow = 「완료 없음」을 물을 러너 창을 찾는 규칙(창 번호는 자주 바뀌어 적지 않는다): cwd = 창의 작업 폴더(러너 클론이 아님 · 똑같아야 함) · titleHas = 제목에 모두 있어야 할 낱말 · titleNot = 하나라도 있으면 안 되는 낱말(빈칸·대소문자 무시) — 맞는 창이 정확히 1개일 때만 보낸다. feedWindow = 「할 일 없음」일 때 일감 찾기를 부탁할 러너일감 창의 규칙(모양 같음).",
   "orchestratorDir": "C:/Users/user/.orchestrator",
   "projects": [
     {
@@ -12,6 +12,7 @@
       "remote": "jngsystem-corp/baro",
       "tasks": { "runner": "BaroOS-auto-slots", "watchdog": "BaroOS-watchdog" },
       "runnerWindow": { "cwd": "C:/Projects/jng-os", "titleHas": ["러너"], "titleNot": ["러너일감", "총괄", "깃러너"] },
+      "feedWindow": { "cwd": "C:/Projects/jng-os", "titleHas": ["러너일감"], "titleNot": ["총괄", "깃러너"] },
       "gapLogs": ["gap-push.log", "gap-apply.log"],
       "release": { "mode": "ops-line", "gitrunnerDir": "C:/Users/user/.baroos-auto/gitrunner", "gitrunnerDirs": ["queue", "running", "held"] }
     },
@@ -24,6 +25,7 @@
       "remote": "jngsystem-corp/baroone",
       "tasks": { "runner": "baroone-nonstop", "watchdog": "baroone-watchdog" },
       "runnerWindow": { "cwd": "C:/Projects/baros", "titleHas": ["러너"], "titleNot": ["러너일감", "총괄", "깃러너"] },
+      "feedWindow": { "cwd": "C:/Projects/baros", "titleHas": ["러너일감"], "titleNot": ["총괄", "깃러너"] },
       "gapLogs": ["gap-apply.log"],
       "release": { "mode": "main-merge", "mainMergeLog": "C:/Users/user/.baroone-auto/main-merge.log" }
     },
@@ -36,6 +38,7 @@
       "remote": "jngsystem-corp/barosbid",
       "tasks": { "runner": "barosbid-auto-slots", "watchdog": "barosbid-watchdog" },
       "runnerWindow": { "cwd": "C:/Projects/BarosBid", "titleHas": ["러너"], "titleNot": ["러너일감", "총괄", "깃러너"] },
+      "feedWindow": { "cwd": "C:/Projects/BarosBid", "titleHas": ["러너일감"], "titleNot": ["총괄", "깃러너"] },
       "gapLogs": ["gap-apply.log"],
       "release": { "mode": "gitrunner-window", "gitrunnerDir": "C:/Users/user/.barosbid-auto/gitrunner", "gitrunnerDirs": ["queue", "waiting", "running", "held"] }
     }
