@@ -120,6 +120,7 @@ node <skill>/scripts/orch-record.mjs --scan <임시>/orch-scan.json --user-turns
 - `projects.json` 에 클론·상태 폴더(절대 경로)·러너 예약 이름(`tasks.runner`)을 넣는다(없으면 완료 단계 ③ 이 「모름」).
 - **GitHub Actions 트리거(👤 2026-12-22)**: 그 저장소 `.github/workflows/*` 트리거가 `push: branches: [main]` + `pull_request`, 둘 다 `paths-ignore: ['**/*.md', '_bmad-output/**']` 인가. `on: [push]` 처럼 갈래 제한 없는 트리거 · 꼭 필요하지 않은 잦은 `schedule` 이면 그 러너 창에 고치라고 넘긴다 — 러너 `auto/*`·운영 판 `prod/*` 푸시가 Actions 를 부르면 조직(jngsystem-corp) 전체가 나눠 쓰는 월 무료 3,000분이 바닥난다(12월 Baroos `ci.yml` 이 모든 푸시에 돌아 12-07부터 조직 Actions 정지 · 주간 백업 실패). 검사는 러너·깃러너가 로컬에서 한다.
 - 사용량 = `gh api organizations/jngsystem-corp/settings/billing/usage`(월·저장소별 분 · 읽기만). 무료 3,000분의 70% 를 넘는 달이면 보고 「👤 차례」에 알린다. 지출 한도·결제는 👤 만.
+- **검사가 메모리 한도로 죽는가(👤 2026-12-23)**: 러너 일지에 `Reached heap limit` · `JavaScript heap out of memory` 가 있으면 코드 결함이 아니라 Node 힙 상한 문제다. 그 러너 창에 「정본 `package.json` 의 검사 스크립트에 상한을 적어 main 에 넣을 것」으로 넘긴다(절차 = batch-24-multiAG `SKILL.md` 「검사가 메모리 한도로 죽을 때」). 값은 프로젝트별이고 이 실패가 없는 프로젝트에는 넣지 않는다.
 
 ## 8. 설치·예약 (정본 = `references/schedules.md`)
 

@@ -52,6 +52,8 @@ node "$env:USERPROFILE\.claude\skills\batch-24-multiAG\install.mjs" --force
 
 **GitHub Actions(👤 2026-12-22)**: 러너 `auto/*` 푸시와 운영 판 태그 `prod/*` 푸시는 GitHub Actions 를 부르지 않아야 한다(검사는 러너·깃러너가 로컬에서 · 조직 jngsystem-corp 저장소 전체가 월 무료 3,000분을 나눠 쓴다 — 12월 Baroos `ci.yml` 이 모든 푸시에 돌아 조직 Actions 가 멈췄다). 워크플로 트리거 = `push: branches: [main]` + `pull_request`, 둘 다 `paths-ignore: ['**/*.md', '_bmad-output/**']` · `on: [push]` 같은 갈래 제한 없는 트리거 금지 · `schedule` 은 주 1회처럼 꼭 필요한 빈도만. 사용량 = `gh api organizations/jngsystem-corp/settings/billing/usage` — 70% 를 넘는 달이면 👤 에게 알린다(지출 한도·결제는 👤 만). 여섯 모델 정책은 `modelPolicy.enabled: true`일 때 적용된다. `workers.max`와 `providers.*.max`는 동시 실행 상한이며 하루 총 호출량 제한이 아니다.
 
+**검사가 메모리 한도로 죽을 때(👤 2026-12-23)**: 일지에 `Reached heap limit` · `JavaScript heap out of memory` 가 있으면 코드 결함이 아니라 Node 힙 상한(지정이 없으면 PC 메모리와 무관하게 약 4GB)에 닿은 것이다. 엔진은 이 실패를 일반 게이트 실패와 구분하지 못하므로 러너 창이 일지로 가린다. ① 코드를 고치는 수리·회수를 되풀이하지 않는다 ② 그 프로젝트 정본 `package.json` 의 해당 스크립트에 상한을 적는다(예 `node --max-old-space-size=8192 node_modules/typescript/bin/tsc -b --noEmit`) — 러너·깃러너·작업 창이 같은 스크립트를 부르므로 한 곳이면 된다 ③ 게이트 정의 변경이라 작업 창 → 교차 검토 → 깃러너 요청서로 main 에 넣는다(러너 클론에만 두면 main 기준으로 다시 맞출 때 사라진다) ④ 값은 프로젝트별이다 — 실측 사용량(`tsc --extendedDiagnostics` 의 Memory used)에 여유를 더해 정하고, 이 실패가 없는 프로젝트에는 넣지 않는다. 선례 = Baroos 2026-12-20~22(실측 4.25~4.8GB → 8GB).
+
 ## 실행과 검증
 
 먼저 실제 호출 없이 편성 결과를 확인한다.
