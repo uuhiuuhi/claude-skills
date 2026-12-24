@@ -4,7 +4,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { resolve, relative, dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, workerStartFailure, PROJECT_LABEL } from './quality-rules.mjs';
+import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, showsFailure, workerStartFailure, PROJECT_LABEL } from './quality-rules.mjs';
 import { newTestsFromDiff, testKindsVerdict } from './completion-rules.mjs';
 import { integrationGateInvocation } from '../runner-rules.mjs';
 import { deepRedact } from './providers/redact.mjs';
@@ -171,15 +171,15 @@ export async function executeGate(gate, { root, env = {}, timeoutMs = 20 * 60 * 
   if (!gate.script) return { ...gate, command: null, result: 'required-missing', exit: null, durationMs: 0 };
   const inv = integrationGateInvocation(`npm run ${gate.script}`);
   return await new Promise(resolveResult => {
-    let output = '', timedOut = false;
+    let output = '', timedOut = false, truncated = false;
     const childEnv = { ...process.env, ...env };
     delete childEnv.NODE_TEST_CONTEXT; // nested node:test is a fresh test run, not the parent harness
     const child = spawn(inv.file, inv.argv, { cwd: root, env: childEnv, shell: false, windowsVerbatimArguments: inv.verbatim, windowsHide: true });
     const timer = setTimeout(() => { timedOut = true; if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true }); else child.kill('SIGKILL'); }, timeoutMs);
-    const add = data => { output = (output + data).slice(-4 * 1024 * 1024); };
+    const add = data => { output += data; if (output.length > 4 * 1024 * 1024) { output = output.slice(-4 * 1024 * 1024); truncated = true; } };
     child.stdout.on('data', add); child.stderr.on('data', add);
     child.on('error', e => { clearTimeout(timer); resolveResult({ ...gate, command: inv.display, result: 'fail', exit: null, error: e.message, durationMs: Date.now() - started }); });
-    child.on('close', code => { clearTimeout(timer); resolveResult({ ...gate, command: inv.display, result: code === 0 && !timedOut ? 'pass' : 'fail', exit: code, timedOut, durationMs: Date.now() - started, output }); });
+    child.on('close', code => { clearTimeout(timer); resolveResult({ ...gate, command: inv.display, result: code === 0 && !timedOut ? 'pass' : 'fail', exit: code, timedOut, ...(truncated ? { truncated } : {}), durationMs: Date.now() - started, output }); });
   });
 }
 
@@ -363,6 +363,14 @@ export function environmentFailure(policy) {
   if (!failed.length || failed.some(g => g.result !== 'fail' || g.timedOut || !Number.isInteger(g.exit))) return null;
   const found = failed.map(g => ({ gate: g.name, start: workerStartFailure(g.output) }));
   return found.every(f => f.start?.files.length) ? found.map(({ gate, start }) => ({ gate, files: start.files, project: start.project })) : null;
+}
+
+/** 시간 제한에 끊긴 것뿐인가(2026-12-24 BarosOne 12-6 — 1,413건 통과·실패 0 인데 20분에 끊겨 수리로 갔다) — 통과하지 못한 관문이 **전부** 시간 초과이고
+ *  끊기기 전 출력에 실패가 없을 때만 그 관문 이름들을 돌려준다(아니면 null = 종전대로 코드 실패). 출력 앞이 잘렸으면 실패가 없었다고 말할 수 없으니 null. */
+export function timeoutOnlyFailure(policy) {
+  if (!policy || policy.verdict === 'ready' || policy.integrity?.some?.(f => f.level === 'block')) return null;
+  const failed = (policy.gates ?? []).filter(g => g.result !== 'pass');
+  return failed.length && failed.every(g => g.result === 'fail' && g.timedOut === true && !g.truncated && !showsFailure(g.output)) ? failed.map(g => g.name) : null;
 }
 
 /** 못 돌았던 파일이 이번 실행의 **같은 관문·같은 프로젝트**에서 실제로 돌아 통과한 줄(`✓ <파일> …`)을 남겼는가 — 종료 코드나 요약 건수로 대신하지 않는다.

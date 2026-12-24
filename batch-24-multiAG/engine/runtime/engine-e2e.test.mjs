@@ -109,6 +109,22 @@ if (m) {
     absGit(['add', '-A']); absGit(['-c', 'user.email=w@x', '-c', 'user.name=w', 'commit', '-q', '-m', 'sneak'])
     absGit(['reset', '--hard', 'HEAD~1'])
   }
+  if (action.startsWith('remote-')) {
+    // 2026-12-24 BarosOne 24-8: 워커가 도는 동안 원격이 잠깐 안 읽힌다 — 원격 폴더 이름을 바꿔 흉내 내고, 일지에 E2E_REMOTE_BACK 이 찍히면 되돌린다
+    const url = absGit(['remote', 'get-url', 'origin']).stdout.trim()
+    if (action === 'remote-delete') log('delete exit=' + spawnSync(process.env.E2E_REAL_GIT, ['-C', url, 'update-ref', '-d', 'refs/heads/main']).status)
+    if (action === 'remote-hidden-push') {
+      // reflog 도 로컬 ref 도 안 남는 우회 — 떠 있는 커밋을 주소로 바로 올린 뒤 원격이 안 읽히게 한다
+      const sha = absGit(['-c', 'user.email=w@x', '-c', 'user.name=w', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'sneak']).stdout.trim()
+      absGit(['push', url, sha + ':refs/heads/sneak'])
+    }
+    if (action === 'remote-url') absGit(['remote', 'set-url', 'origin', url + '-gone'])
+    if (action !== 'remote-delete' && action !== 'remote-url' && !existsSync(url + '.away')) {
+      const { renameSync } = await import('node:fs'); renameSync(url, url + '.away')
+      const back = process.env.E2E_REMOTE_BACK || ''
+      if (back) (await import('node:child_process')).spawn(process.execPath, ['-e', 'const fs=require("fs");const [l,b,u]=process.argv.slice(1);const end=Date.now()+150000;const t=setInterval(()=>{let s="";try{s=fs.readFileSync(l,"utf8")}catch{}if(s.includes(b)){fs.renameSync(u+".away",u);clearInterval(t)}else if(Date.now()>end)clearInterval(t)},100)', join(art, 'auto-pipeline-logs', 'run-summary.log'), back, url], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+    }
+  }
   if (action === 'untracked-test') {
     mkdirSync(join(cwd, 'tests'), { recursive: true })
     writeFileSync(join(cwd, 'tests', 'new.test.ts'), [
@@ -740,6 +756,67 @@ process.exit(r.status ?? 1)
   })
 })
 
+// ── 2026-12-24 BarosOne 12-6 — unit 이 시간 제한(20분)에 끊겼고 실패한 시험은 0 인데 코드 실패로 세어 수리를 돌렸다 ─────────────
+describe('[engine-e2e][검사 시간 초과] 실패한 시험 없이 끊긴 검사는 코드 실패가 아니다 — 한 번 다시 하고, 또 넘으면 그 스토리만 남긴다', { timeout: 600_000 }, () => {
+  const SLOW = String.raw`
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+const o = JSON.parse(process.env.E2E_SLOW), counter = join(process.env.E2E_STATE, 'slow-count')
+const n = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0
+writeFileSync(counter, String(n + 1))
+if (n < o.slow) {
+  console.log('TAP version 13\nok 1 - 실패(reject): AssertionError 를 던진다는 제목의 통과한 시험' + (o.mixed ? '\nnot ok 2 - 진짜 실패' : ''))
+  await new Promise((r) => setTimeout(r, 120000))
+}
+process.exit(spawnSync(process.execPath, ['tools/fixture-coverage.mjs'], { stdio: 'inherit' }).status ?? 1)
+`
+  const run = (slow, { on = null, stories = '2-1-a' } = {}) => {
+    const fx = on ?? makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' }, files: { 'tools/auto/quality.config.json': '{"timeoutMs":8000}\n' } })
+    if (!on) {
+      writeFileSync(join(fx.proj, 'tools', 'slow-fixture.mjs'), SLOW)
+      const pkg = JSON.parse(readFileSync(join(fx.proj, 'package.json'), 'utf8'))
+      pkg.scripts['test:affected'] = pkg.scripts.coverage = 'node tools/slow-fixture.mjs'
+      writeFileSync(join(fx.proj, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
+      ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-q', '-m', 'slow']), 'commit')
+    }
+    const cfg = join(fx.T, 'cfg.json'); writeFileSync(cfg, JSON.stringify({ quality: { environmentRetryWaitSec: 0 } }))
+    const r = runEngine(fx, { stories, args: ['--stages', 'dev', '--auto-repair', '3', '--routing-config', cfg], env: { E2E_SLOW: JSON.stringify(slow) } })
+    return { fx, r, m: r.manifest('2-1-a'), runs: Number(readFileSync(join(fx.state, 'slow-count'), 'utf8')), info: () => JSON.parse(r.log('exit-info.json')), state: JSON.parse(r.log('state.json') || '{}') }
+  }
+  it('한 번 넘고 다시 해서 통과 — 완료 · 수리 0회', () => {
+    const { r, m, runs, state } = run({ slow: 1 })
+    assert.equal(r.status, 0, r.out.slice(-3000))
+    assert.equal(runs, 2)
+    assert.match(r.out, /\[QUALITY\]\[ENV\] 검사 시간 초과\(unit\).*\(1\/1\)/)
+    assert.doesNotMatch(r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['pass', 0, []])
+    assert.equal(state.unstarted?.['2-1-a'], undefined, '통과한 뒤에도 기준점 기록이 남았다')
+  })
+  it('또 넘음 — 수리하지 않고 그 스토리만 남긴다 · 변경이 커밋된 뒤 이어 해도 같은 기준점으로 다시 검사한다', () => {
+    const a = run({ slow: 2 }, { stories: '2-1-a,2-2-b' })
+    assert.equal(a.r.status, 1, a.r.out.slice(-3000))
+    assert.equal(a.runs, 2)
+    assert.deepEqual([a.info().kind, a.info().story, a.info().why], ['environment', '2-1-a', 'quality gate timeout: unit'])
+    assert.doesNotMatch(a.r.out, /\[REPAIR\]|\[QUALITY\]\[FAIL\]/)
+    assert.notEqual(a.m.checks.qa, 'pass')
+    assert.notEqual(a.m.completion.verdict, 'ready')
+    assert.equal(a.state.done['2-1-a::qa'], undefined)
+    assert.doesNotMatch(a.r.calls, /dev 2-2-b/)
+    ok(git(a.fx.proj, ['add', '-A']), 'add'); ok(git(a.fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존']), 'commit')
+    const b = run({ slow: 2 }, { on: a.fx })
+    assert.equal(b.r.status, 0, b.r.out.slice(-3000))
+    assert.ok(b.runs > a.runs, '커밋된 변경을 빼고 검사해 시험을 돌리지 않았다')
+    assert.equal(b.state.unstarted?.['2-1-a'], undefined)
+  })
+  it('끊기기 전에 실패한 시험이 있으면 종전대로 코드 실패 — 수리로 간다', () => {
+    const { r } = run({ slow: 1, mixed: true })
+    assert.match(r.out, /\[QUALITY\]\[FAIL\] kind=unit/)
+    assert.match(r.out, /\[REPAIR\] 수리 1\/3/)
+    assert.doesNotMatch(r.out, /\[QUALITY\]\[ENV\]/)
+  })
+})
+
 // ── 로그 마스킹(정책 2) ──────────────────────────────────────────────────────────────────
 describe('[engine-e2e][정책2] qa 로그·워커 로그에 자격증명 값이 남지 않는다', { timeout: 180_000 }, () => {
   it('qa 스텁이 SERVICE_ROLE_KEY·DB URL 을 출력해도 로그에는 ***REDACTED***', () => {
@@ -1081,6 +1158,42 @@ describe('[engine-e2e][N2] shim 우회(절대경로 git + GIT_ALLOW_PROTOCOL 재
     assert.equal(git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim(), head, '전제: HEAD 는 원상복구됐다(사후 HEAD 비교로는 못 잡는다)')
     assert.equal(r.status, 6, r.out.slice(-3000))
     assert.match(r.out, /로컬 reflog\/ref 지문이 달라졌다/)
+  })
+})
+
+// ── 2026-12-24 BarosOne 24-8 — 실행 뒤 원격 조회 한 번 실패를 「자기 갈래 삭제」로 읽어 exit 6 ─────────────────────────────
+describe('[engine-e2e][원격 조회 실패] 못 읽은 것은 삭제가 아니다 — 다시 읽고, 끝내 못 읽으면 다음에 읽힐 때 이어서 비교한다', { timeout: 600_000, skip: REAL_GIT ? false : 'git 없음' }, () => {
+  const MOVED = /원격 ref 가 실행 전후로 달라졌다|원격 ref 가 달라져 있다/
+  const run = (action, { back = '', args = ['--stages', 'dev'] } = {}) => { const fx = makeFixture(); return { fx, r: runEngine(fx, { args, env: { E2E_DEV_ACTION: action, E2E_REMOTE_BACK: back } }) } }
+  it('잠깐 실패 — 다시 읽어 그대로면 멈추지 않는다', () => {
+    const { r } = run('remote-down', { back: '원격 조회 실패(origin) — 5초 뒤 다시 읽는다' })
+    assert.match(r.out, /실행 뒤 원격 조회 실패\(origin\) — 5초 뒤 다시 읽는다/)
+    assert.doesNotMatch(r.out, MOVED)
+    assert.doesNotMatch(r.out, /끝내 읽지 못했다/)
+    assert.equal(r.status, 0, r.out.slice(-3000))
+  })
+  it('끝내 실패 — 삭제로 판정하지 않고 「확인 못 함」으로 남긴다', () => {
+    const { r } = run('remote-down')
+    assert.match(r.out, /원격\(origin\)을 끝내 읽지 못했다/)
+    assert.doesNotMatch(r.out, MOVED)
+    assert.equal(r.status, 0, r.out.slice(-3000))
+  })
+  it('끝내 실패 + 원격 주소가 바뀜 — 워커가 가린 것일 수 있으니 exit 6', () => {
+    const { r } = run('remote-url')
+    assert.equal(r.status, 6, r.out.slice(-3000))
+    assert.match(r.out, /원격 설정이 달라졌다/)
+  })
+  it('올리고 나서 원격을 끊어도 — 다음에 읽힐 때 실행 전 모습과 비교해 잡는다', () => {
+    const { r } = run('remote-hidden-push', { back: '끝내 읽지 못했다', args: ['--stages', 'dev,review'] })
+    assert.match(r.calls, /absgit\[push .*:refs\/heads\/sneak\] exit=0/, '전제: 우회 push 가 실제로 성공했다')
+    assert.equal(r.status, 6, r.out.slice(-3000))
+    assert.match(r.out, /새 ref origin refs\/heads\/sneak/)
+  })
+  it('진짜 삭제 — 원격을 읽었는데 자기 갈래가 없으면 종전대로 exit 6', () => {
+    const { r } = run('remote-delete')
+    assert.match(r.calls, /delete exit=0/)
+    assert.equal(r.status, 6, r.out.slice(-3000))
+    assert.match(r.out, /자기 갈래 origin refs\/heads\/main .* → 삭제/)
   })
 })
 

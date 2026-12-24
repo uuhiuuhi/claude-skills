@@ -100,7 +100,7 @@ import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summ
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
-import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind, environmentFailure } from './quality-gates.mjs';
+import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind, environmentFailure, timeoutOnlyFailure } from './quality-gates.mjs';
 import { readRecord, writeFileAtomic } from './schema-migration.mjs';
 import { acquireQaMutex } from './qa-mutex.mjs';
 const SKILL_DIR = dirname(fileURLToPath(import.meta.url));
@@ -610,6 +610,36 @@ function remoteHeads() {
   }
   return parts.join("\n");
 }
+/** (2026-12-24 BarosOne 24-8 exit 6) 실행 **뒤** 조회가 한 번 실패하면 모든 갈래가 사라진 것처럼 보여 「자기 갈래 삭제」로 STOP 했다 — 못 읽은 것은 삭제가 아니다.
+ *  ① 5초·15초 뒤 다시 읽는다 ② 끝내 못 읽으면 실행 전 스냅샷을 들고 있다가(remoteCarry) 다음 워커 앞·엔진 푸시 앞에서 읽히는 대로 이어서 비교한다. */
+const lostRemotes = (before, snap) => { const bad = (s) => s.split("\n").filter((l) => l.endsWith(" !unreachable")).map((l) => l.split(" ")[0]); const was = new Set(bad(before)); return bad(snap).filter((n) => !was.has(n)); };
+function remoteHeadsAfter(before) {
+  let snap = remoteHeads();
+  for (const sec of [5, 15]) {
+    const lost = lostRemotes(before, snap);
+    if (!lost.length) break;
+    note(`   ⚠ 실행 뒤 원격 조회 실패(${lost.join(",")}) — ${sec}초 뒤 다시 읽는다`);
+    sleepSync(sec * 1000);
+    snap = remoteHeads();
+  }
+  return snap;
+}
+/** 원격이 안 읽히게 만들 수 있는 git 설정 — 비교만 한다(값에 자격증명이 있을 수 있어 찍지 않는다). */
+const remoteConfig = () => git(["config", "--get-regexp", "^(remote|url|http|protocol|include|includeif)\\.|^core\\.(sshcommand|gitproxy)$"]).out;
+let remoteCarry = null; // 끝내 못 읽은 워커의 실행 전 스냅샷 — 읽혀서 확인되면 비운다
+function settleRemoteCarry(story, stage) {
+  if (!remoteCarry) return;
+  const now = remoteHeads();
+  if (lostRemotes(remoteCarry, now).length) return;
+  const moved = remoteMoved(remoteCarry, now);
+  remoteCarry = null;
+  if (!moved) { note(`   ✓ 앞서 읽지 못한 원격을 다시 읽어 확인 — 워커가 바꾼 것 없음`); return; }
+  const why = `앞선 워커 실행 때 읽지 못한 원격을 다시 읽으니 원격 ref 가 달라져 있다(push 의심 · ${moved})`;
+  note(`✖ COMMIT GUARD STOP — [${story}] ${stage}: ${why}. **사람 확인 후 재개**`);
+  push("COMMIT GUARD STOP", `[${story}] 워커 원격 변경 의심 — 사람 확인 필요`);
+  writeExitInfo({ code: 6, kind: "git-guard", provider: "n/a", story, stage, why });
+  process.exit(6);
+}
 /** (2026-11-11 깃러너) 원격 변화 중 **워커가 낸 것**만 가린다 — 종전엔 문자열 전체 비교라 다른 창·깃러너가
  *  main 이나 새 갈래를 올릴 때마다 워커가 STOP(exit 6)했다. 의심 = ① 원격 이름 목록 변화(sneak remote)
  *  ② 러너 자기 갈래(--branch · 현재 갈래)의 변화 ③ **새로 생긴** 원격 ref 가 이 클론에 이미 있는 커밋을 가리킴
@@ -638,7 +668,7 @@ function remoteMoved(before, after) {
     if (own.has(ref) && a.refs.get(k) !== sha) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → ${s7(sha)}`;
     if (!a.refs.has(k) && workerMade(sha)) return `새 ref ${k} → ${s7(sha)}(이 클론에만 있는 커밋 · 실행 전 ref ${a.refs.size}개)`;
   }
-  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k)) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → 삭제`;
+  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k) && !b.failed.has(k.slice(0, k.indexOf(" ")))) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → 삭제`;
   return "";
 }
 /** (N2) 로컬 git 이동의 흔적 — HEAD reflog 엔트리 수 + 모든 로컬 ref.
@@ -749,6 +779,8 @@ function ensureBranch() {
  *  `--branch auto/…` 검사는 그 뒤의 브랜치 전환·설정 오류를 못 잡는다 — GitHub Free 는 서버가 main 을 보호하지
  *  못하므로(2026-09-03 실측 · 룰셋 API 403) 여기가 마지막 문이다. 반환값 = push 성공 여부. */
 function enginePush(label) {
+  settleRemoteCarry(label.trim(), "push");
+  if (remoteCarry) { note(`⚠ ${label}git push 보류(계속): 앞선 워커 뒤 원격을 아직 읽지 못해 확인하지 못했다 — 커밋은 로컬에 있다`); push("PUSH FAILED", `${label}push 보류 — 원격 조회 실패`); return false; }
   const r = safeGitPush({ ref: branchName });
   if (r.verdict) {
     note(`✖ PUSH GUARD STOP — ${label}${r.verdict}. 정본 main 은 사람 승인 머지로만 바뀐다.`);
@@ -1310,7 +1342,9 @@ function runClaude(stage, story, variant = null) {
   const branchBefore = w.guardCommit ? currentBranch() : "";
   const stashBefore = w.guardCommit ? stashCount() : 0;
   const fpBefore = w.role === "repair" ? treeFingerprint() : "";
-  const remoteBefore = remoteHeads(); // (#3 2차 방어) 사후 비교로 push 를 되돌릴 수는 없지만, 일어난 사실은 반드시 안다
+  settleRemoteCarry(story, w.stageLabel);
+  const remoteConfigBefore = remoteConfig();
+  const remoteBefore = remoteCarry ?? remoteHeads(); // (#3 2차 방어) 사후 비교로 push 를 되돌릴 수는 없지만, 일어난 사실은 반드시 안다
   if (remoteBefore.includes(" !unreachable")) note(`   ⚠ 실행 전 원격 조회 실패(${remoteBefore.split("\n").filter((l) => l.endsWith(" !unreachable")).map((l) => l.split(" ")[0]).join(",")}) — 그 원격은 이번 커밋 가드 비교에서 뺀다`);
   const localBefore = localGitFingerprint(); // (N2) 절대경로 git 우회의 흔적 — reflog 는 원상복구돼도 자란다
   // (#3) 워커 프로세스의 git 을 **실행 단계에서** 막는다 — PATH shim(읽기 전용 허용 목록) + GIT_ALLOW_PROTOCOL=none.
@@ -1379,9 +1413,10 @@ function runClaude(stage, story, variant = null) {
   // 판정 정본 = providers/git-guard.mjs isGuardBlocked — shim 종료 코드 + **stderr 의 줄 시작** 프리픽스만 본다.
   // stdout 부분 문자열 검색은 2026-09-21 낮 오탐의 원인이었다(리뷰어가 옛 로그 파일을 읽어 출력하자 exit 0 인데 STOP).
   const guardBlocked = isGuardBlocked({ code, stderr: res.stderr }, guard);
-  const remoteAfter = remoteHeads();
+  const remoteAfter = remoteHeadsAfter(remoteBefore);
   const localAfter = localGitFingerprint();
-  const remoteChanged = remoteMoved(remoteBefore, remoteAfter);
+  const lost = lostRemotes(remoteBefore, remoteAfter);
+  const remoteChanged = remoteMoved(remoteBefore, remoteAfter) || (lost.length && remoteConfig() !== remoteConfigBefore ? `원격(${lost.join(",")})을 읽지 못하는데 실행 중 원격 설정이 달라졌다` : "");
   if (guardBlocked || remoteChanged || localBefore !== localAfter) {
     const why = [
       guardBlocked ? `워커가 금지된 git 명령을 실행하려다 차단됨(${guard.blockedPrefix} · exit ${guard.exitCode})` : "",
@@ -1393,6 +1428,9 @@ function runClaude(stage, story, variant = null) {
     writeExitInfo({ code: 6, kind: "git-guard", provider: w.provider, story, stage, why });
     process.exit(6);
   }
+
+  remoteCarry = lost.length ? remoteBefore : null;
+  if (lost.length) note(`   ⚠ [${story}] ${w.stageLabel}: 원격(${lost.join(",")})을 끝내 읽지 못했다 — 삭제로 보지 않는다 · 워커가 원격을 바꿨는지는 확인 못 함(다음에 읽히면 실행 전 모습과 비교한다)`);
 
   // (P6/F4) 워커 커밋 가드(2차 방어) — dev/repair 워커가 HEAD·브랜치·stash 를 움직였으면 즉시 STOP
   if (w.guardCommit && headBefore) {
@@ -1750,23 +1788,25 @@ function workingTreeChanges() {
 const envSetting = (name, def, max) => { const n = Number(routingConfig.quality?.[name] ?? def); return Number.isFinite(n) ? Math.min(max, Math.max(0, n)) : def; };
 const ENV_RETRIES = Math.floor(envSetting('environmentRetries', 2, 5));
 const ENV_RETRY_WAIT_SEC = envSetting('environmentRetryWaitSec', 60, 1800);
+const TIMEOUT_RETRIES = Math.floor(envSetting('timeoutRetries', 1, 3)); // 실패한 시험 없이 시간 제한에 끊긴 검사(2026-12-24 BarosOne 12-6) — 한 번이 길어 따로 센다
 /** 못 돈 시험 파일 — 완료 원장(state.json)에 남겨 재개·수리·다른 작업 폴더에서도 이어진다. {base: 그때의 비교 기준 커밋, files: [{gate, file, project}]}.
+ *  files 가 비고 timedOut 만 있으면 시간 초과로 못 마친 검사다 — 기준 커밋만 이어 쓴다(변경이 커밋되면 HEAD 기준 변경분이 비어 검사 없이 통과한다).
  *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 기준 커밋이 이 갈래의 조상이 아니면 쓰지 않는다. */
 function unstartedOf(story) {
   const u = state.unstarted?.[story];
   const files = (u?.files ?? []).filter((x) => existsSync(resolve(x.file)));
-  return { files, base: files.length && u.base && git(["merge-base", "--is-ancestor", u.base, "HEAD"]).code === 0 ? u.base : null };
+  return { files, base: (files.length || u?.timedOut) && u.base && git(["merge-base", "--is-ancestor", u.base, "HEAD"]).code === 0 ? u.base : null };
 }
 function saveUnstarted(story, value) {
   state.unstarted ??= {};
-  if (value) state.unstarted[story] = { base: value.base, files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file && y.project === x.project) === i) };
+  if (value) state.unstarted[story] = { base: value.base, ...(value.timedOut ? { timedOut: true } : {}), files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file && y.project === x.project) === i) };
   else delete state.unstarted[story];
   writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
 }
 /** 품질 루프 — true = 통과 · false = 환경 실패로 재시도를 다 썼다(코드 실패가 아니다 · 호출부가 이 스토리만 남긴다) · 코드 실패는 안에서 STOP(exit 1). */
 function runQualityLoop(story) {
   if (dryRun) { note(`[${story}][QUALITY] dry-run — no commands or manifests`); return true; }
-  let envTries = 0;
+  let envTries = 0, timeoutTries = 0;
   const unstartedFile = resolve(logDir, `${story}-unstarted.json`);
   const q = (qualityLog[story] ??= { attempts: 0, signatures: [], integrity: [], qaExit: null, failureKind: "unknown", escalation: null, security: { required: false, reasons: [] }, performance: { required: false, reasons: [] } });
   for (;;) {
@@ -1831,7 +1871,25 @@ function runQualityLoop(story) {
       const env = qa.code === 0 ? null : environmentFailure(q.policy);
       const unproven = q.policy.unproven ?? [];
       if (env) saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f), project: e.project })))] });
-      else if (qa.code === 0 && pending.files.length) saveUnstarted(story, null);
+      else if (qa.code === 0 && state.unstarted?.[story]) saveUnstarted(story, null);
+      const late = qa.code === 0 || env ? null : timeoutOnlyFailure(q.policy);
+      if (late) {
+        saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: pending.files, timedOut: true });
+        q.failureKind = "environment";
+        if (timeoutTries < TIMEOUT_RETRIES) {
+          timeoutTries++; q.envRetries = (q.envRetries ?? 0) + 1;
+          note(`⏳ [${story}][QUALITY][ENV] 검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0 · 코드 실패로 세지 않는다 · ${ENV_RETRY_WAIT_SEC}초 뒤 같은 검사를 다시 한다(${timeoutTries}/${TIMEOUT_RETRIES})`);
+          sleepSync(ENV_RETRY_WAIT_SEC * 1000);
+          continue;
+        }
+        note(`⏸ [${story}][QUALITY][ENV] 검사 시간 초과(${late.join(",")}) — 재시도 ${timeoutTries}회 소진 · 통과로 치지 않는다 · 수리하지 않는다(실패한 시험 0) · 멈춘 시험이 있는지, 제한(quality.config.json timeoutMs)이 짧은지 볼 것`);
+        q.qaExit = 1;
+        q.timedOut = late.join(",");
+        q.policy = { ...q.policy, verdict: "not-verified", why: `environment: 검사 시간 초과(${q.timedOut})` };
+        holdStory(story);
+        finalizeManifest(story, null);
+        return false;
+      }
       if (env || unproven.length) {
         const missing = (env ? unstartedOf(story).files : unproven).map((u) => u.file).join(", ");
         q.failureKind = "environment";
@@ -2072,7 +2130,7 @@ const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 �
 const heldStories = []; // (2026-12-23) 보류한 스토리 [{story, kind, stage, why}] — 끝에서 exit 1 로 나간다
 const holdForLater = (story, kind, stage, why) => { heldStories.push({ story, kind, stage, why }); };
 /** 시험 일꾼이 끝내 못 떠 검사를 못 마침 — 코드 실패도 한도도 아니다. */
-const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', 'test worker start timeout');
+const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', qualityLog[story]?.timedOut ? `quality gate timeout: ${qualityLog[story].timedOut}` : 'test worker start timeout');
 /** (2026-12-23) 보류한 스토리의 변경이 작업 트리에 남았는가(엔진 로그·실행 폴더 표식 제외) — 남은 채 다음 스토리로 가면 그 스토리 커밋에 검토 안 된 코드가 실린다.
  *  병렬 작업 폴더는 스토리가 하나라 멈춰도 다른 스토리에 닿지 않는다. git 이 답하지 못하면 남은 것으로 본다. */
 const leftoverChanges = () => { const r = git(["status", "--porcelain"]); return r.code !== 0 || r.out.split("\n").some((l) => l.trim() && !l.includes("auto-pipeline-logs/") && !l.endsWith(".auto-batch-worktree")); };

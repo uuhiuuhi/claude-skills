@@ -76,6 +76,13 @@ export function classifyQaFailure(logText) {
   return { kind, signature, excerpt }
 }
 
+/** 실패한 시험·단언·커버리지 미달을 알리는 줄(줄 머리에서만 — 통과한 시험의 제목에 든 같은 말은 세지 않는다). */
+const FAILED_LINE = /^[ \t]*(?:FAIL[ \t]|[×✗✖][ \t]|not ok\b|(?:Assertion|Snapshot)Error\b|(?:ℹ|#) fail [1-9]|⎯+[ \t]*Failed\b)|Coverage for .* does not meet/m
+/** 요약·다른 도구의 실패 줄 — Vitest 요약/파일 줄의 N failed · unittest·pytest · TypeScript · ESLint. */
+const FAILED_SUMMARY = /^[ \t]*(?:Test Files|Tests)[ \t]+(?:.*\D)?[1-9]\d* failed\b|\|[ \t]*[1-9]\d* failed\)|^[ \t]*(?:FAIL|ERROR|FAILED)(?::| \()|^FAILED[ \t]|\berror TS\d{4}\b|\([1-9]\d* errors?\b/m
+/** 끊긴 검사의 출력에 이미 실패가 찍혔는가(2026-12-24 BarosOne 12-6) — 애매하면 true(= 종전대로 코드 실패). */
+export const showsFailure = (output) => { const text = norm(output ?? ''); return FAILED_LINE.test(text) || FAILED_SUMMARY.test(text) }
+
 /** 결과 줄의 Vitest 프로젝트 이름표 — ` ✓ |이름| 파일` · 색을 켜면 막대 대신 빈칸(` ✓  이름  파일`). 프로젝트가 하나뿐이고 이름이 없으면 붙지 않는다. */
 export const PROJECT_LABEL = /^[ \t]*[✔✓√↓×][ \t]+(?:\||[ \t]\S)/m
 /** 시험 일꾼이 **못 뜬 것뿐**인 Vitest 실패인가(2026-12-23 Baroos 9-8 — PC 과부하로 일꾼 시작이 시간 초과, 실행된 시험은 전부 통과인데 종료 1).
@@ -98,7 +105,7 @@ export function workerStartFailure(output) {
     const lines = all(new RegExp('^[ \\t]*' + label + '[ \\t]{2,}(.*)$', 'gm'))
     if (!runs || lines.length !== runs || !lines.every((m) => new RegExp('^' + CLEAN).test(m[1]))) return null
   }
-  if (/^[ \t]*(?:FAIL[ \t]|[×✗✖][ \t]|not ok\b|(?:Assertion|Snapshot)Error\b|(?:ℹ|#) fail [1-9]|⎯+[ \t]*Failed\b)|Coverage for .* does not meet/m.test(text)) return null
+  if (FAILED_LINE.test(text)) return null
   if (all(/^[ \t]*quality adapter not-verified: (.*)$/gm).some((m) => !/^Vitest failed or reported unhandled errors/.test(m[1]))) return null
   return { files: [...new Set(starts.flatMap((m) => m[1].split(/,\s+/)).map((f) => f.trim().replace(/\\/g, '/')).filter(Boolean))], errors: starts.length, project: PROJECT_LABEL.test(text) ? null : '' }
 }
