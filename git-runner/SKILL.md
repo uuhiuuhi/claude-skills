@@ -43,6 +43,12 @@ description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서�
 - **반영 증거**: 성공 결과에 `main`(배포 커밋 H) · `logHead`(RELEASE-LOG 기록 커밋 LH) 전체 번호 · `logPushed` · `logParent` · `logFiles`, STATUS.log 성공 줄에도 H·LH 전체 번호. `node gitrunner-state.mjs evidence <G> <작업폴더>` = 원격 main 이 LH(기록 푸시 성공 · LH 부모 = H · 바꾼 파일 = RELEASE-LOG 만) 또는 H(기록 푸시 실패)면 `match` · 아니면 `undetermined`(판정 불가) · running/ 미완료가 있으면 `in-progress`.
 - held·done 칸의 딸린 파일 이름은 `.json` 으로 끝나지 않는다(`<id>.phase` · `<id>.side-effect` · `<id>.retry`) — 감시 스크립트가 요청서로 세지 않게.
 
+## 지금 하는 일 보기 (`scripts/gitrunner-now.sh` · 읽기만)
+- `bash ~/.claude/skills/git-runner/scripts/gitrunner-now.sh ""` = 지금 상태 한 줄(상태 · 요청 id · 하는 일 · 대기열 · 멈춤함 · 권하는 백그라운드 제목)과 `KEY=` 를 찍고 끝.
+- `WATCH_MAX_MIN=120 bash gitrunner-now.sh "<KEY>"` 를 찍힌 제목(예 `[작업/A/-/깃러너] 26.2배포·검사`)으로 백그라운드에 띄운다. 하는 일이 바뀌거나 새 held 가 생기면 한 줄 찍고 끝난다 → 새 KEY·제목으로 다시 띄운다.
+- 같은 요청을 60분 넘게 처리 중이면 🔴 를 찍고 끝난다 — 원인을 확인하고 나서 다시 띄운다. 폴더 = `GITRUNNER_DIR` · 멈춤 기준 = `WATCH_STALL_MIN`.
+- 단계 기록(`phase.json`)이 없는 옛 설치판에서는 합치기·검사·반영 세 칸까지만 구분한다.
+
 ## 설치 (BaroOS 기준 · 다른 프로젝트는 스크립트 맨 위 값만 바꾼다)
 1. `scripts/*`(시험 파일 제외 · `gitrunner-lock.ps1`·`gitrunner-state.mjs` 포함) 를 `~/.baroos-auto/gitrunner/` 에 복사, `references/REQUEST-FORM.md` 도 같은 폴더에. 실행 중 덮어쓰기 금지 — 깃러너 창의 바꿔치기 절차: 예약 작업 끄기 → 돌던 실행 끝·옛 `lock/` 폴더 없음 확인(남았으면 주인 죽음 확인 뒤 지움) → 교체 → 켜기. 옛 판 폴더가 남아 있으면 새 판은 일하지 않는다.
 2. 작업 폴더: `git -C <본선> worktree add --detach <W> origin/main` → `npm ci`. (`gitrunner.sh` 의 `M`·`W`·`PROD`·`DEV`·`SITE`·`SB` 값)
