@@ -1396,7 +1396,8 @@ function runClaude(stage, story, variant = null) {
   // 판정 정본 = providers/git-guard.mjs isGuardBlocked — shim 종료 코드 + **stderr 의 줄 시작** 프리픽스만 본다.
   // stdout 부분 문자열 검색은 2026-09-21 낮 오탐의 원인이었다(리뷰어가 옛 로그 파일을 읽어 출력하자 exit 0 인데 STOP).
   const guardBlocked = isGuardBlocked({ code, stderr: res.stderr }, guard);
-  const localAfter = localGitFingerprint(); // 원격을 다시 읽는 동안(최대 8분) 다른 창이 낸 커밋이 섞이지 않게 먼저 뜬다
+  const localAfter = localGitFingerprint(); // 원격을 다시 읽는 동안(최대 8분) 다른 창이 낸 커밋이 섞이지 않게 먼저 뜬다(아래 2차 방어의 값도 같이)
+  const [headAfter, branchAfter, stashAfter] = w.guardCommit ? [headSha(), currentBranch(), stashCount()] : [];
   const remoteAfter = remoteHeadsAfter(remoteBefore);
   const remoteChanged = remoteMoved(remoteBefore, remoteAfter);
   if (guardBlocked || remoteChanged || localBefore !== localAfter) {
@@ -1414,9 +1415,9 @@ function runClaude(stage, story, variant = null) {
   // (P6/F4) 워커 커밋 가드(2차 방어) — dev/repair 워커가 HEAD·브랜치·stash 를 움직였으면 즉시 STOP
   if (w.guardCommit && headBefore) {
     const moved = [];
-    if (headSha() !== headBefore) moved.push(`HEAD ${headBefore.slice(0, 7)} → ${headSha().slice(0, 7)}`);
-    if (currentBranch() !== branchBefore) moved.push(`브랜치 ${branchBefore} → ${currentBranch()}`);
-    if (stashCount() !== stashBefore) moved.push(`stash ${stashBefore} → ${stashCount()}`);
+    if (headAfter !== headBefore) moved.push(`HEAD ${headBefore.slice(0, 7)} → ${headAfter.slice(0, 7)}`);
+    if (branchAfter !== branchBefore) moved.push(`브랜치 ${branchBefore} → ${branchAfter}`);
+    if (stashAfter !== stashBefore) moved.push(`stash ${stashBefore} → ${stashAfter}`);
     if (moved.length) {
       note(`✖ COMMIT GUARD STOP — [${story}] ${w.stageLabel}: 워커(${w.provider})가 git 상태를 움직였다(${moved.join(" · ")}). 워커의 직접 commit/branch/stash 는 금지 — 사람 확인 필요. log=${logFile}`);
       push("COMMIT GUARD STOP", `[${story}] 워커 git 상태 변경 감지(${moved.join(" · ")}) — 사람 확인 필요`);

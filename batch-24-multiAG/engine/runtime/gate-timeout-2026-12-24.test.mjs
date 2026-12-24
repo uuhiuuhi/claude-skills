@@ -28,7 +28,7 @@ describe('[검사 시간 초과] 끊긴 것뿐일 때만 코드 실패가 아니
   })
   it('경계 — 끊기지 않은 실패가 섞임 · 관문 부재 · 무결성 차단 · 출력 앞이 잘림 · 통과 · 보고서 없음은 null', () => {
     for (const p of [policy([unit(), { ...ok, result: 'fail', exit: 1 }]), policy([unit({ timedOut: false })]), policy([unit(), { name: 'security', result: 'required-missing', exit: null }]),
-      policy([unit()], { integrity: [{ level: 'block', rule: 'test-only' }] }), policy([unit({ truncated: true })]), policy([ok, unit({ name: 'lint' })], { executedTests: { result: 'not-verified' } }), policy([ok]), policy([]), { verdict: 'ready', gates: [unit()] }, null]) assert.equal(timeoutOnlyFailure(p), null)
+      policy([unit()], { integrity: [{ level: 'block', rule: 'test-only' }] }), policy([unit({ truncated: true })]), policy([unit()], { codeFingerprint: 'a', afterFingerprint: 'b' }), policy([ok, unit({ name: 'lint' })], { executedTests: { result: 'not-verified' } }), policy([ok]), policy([]), { verdict: 'ready', gates: [unit()] }, null]) assert.equal(timeoutOnlyFailure(p), null)
   })
   it('실제 관문 — 제한에 걸리면 timedOut · 4MB 를 넘겨 앞을 버리면 truncated', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gate-timeout-'))

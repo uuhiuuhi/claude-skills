@@ -366,9 +366,9 @@ export function environmentFailure(policy) {
 }
 
 /** 시간 제한에 끊긴 것뿐인가(2026-12-24 BarosOne 12-6 — 1,413건 통과·실패 0 인데 20분에 끊겨 수리로 갔다) — 통과하지 못한 관문이 **전부** 시간 초과이고
- *  끊기기 전 출력에 실패가 없을 때만 그 관문 이름들을 돌려준다(아니면 null = 종전대로 코드 실패). 출력 앞이 잘렸으면 실패가 없었다고 말할 수 없으니 null. */
+ *  끊기기 전 출력에 실패가 없을 때만 그 관문 이름들을 돌려준다(아니면 null = 종전대로 코드 실패). 출력 앞이 잘렸으면 실패가 없었다고 말할 수 없고, 검사 도중 코드가 바뀌었으면 다시 한 검사가 바뀐 코드를 기준으로 삼으니 null. */
 export function timeoutOnlyFailure(policy) {
-  if (!policy || policy.verdict === 'ready' || policy.integrity?.some?.(f => f.level === 'block') || policy.executedTests?.result === 'not-verified') return null;
+  if (!policy || policy.verdict === 'ready' || policy.integrity?.some?.(f => f.level === 'block') || policy.executedTests?.result === 'not-verified' || policy.afterFingerprint !== policy.codeFingerprint) return null;
   const failed = (policy.gates ?? []).filter(g => g.result !== 'pass');
   return failed.length && failed.every(g => g.result === 'fail' && g.timedOut === true && !g.truncated && !showsFailure(g.output)) ? failed.map(g => g.name) : null;
 }

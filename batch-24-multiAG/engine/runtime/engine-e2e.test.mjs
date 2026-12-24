@@ -794,7 +794,7 @@ process.exit(spawnSync(process.execPath, ['tools/fixture-coverage.mjs'], { stdio
     assert.deepEqual([m.checks.qa, m.repair.attempts, m.repair.signatures], ['pass', 0, []])
     assert.equal(state.unstarted?.['2-1-a'], undefined, '통과한 뒤에도 기준점 기록이 남았다')
   })
-  it('또 넘음 — 통과로 치지 않고 수리로 보낸다 · 수리 워커가 시간 초과임을 안다 · 재검사는 스토리당 한 번', () => {
+  it('또 넘음 — 통과로 치지 않고 수리로 보낸다 · 수리 워커가 시간 초과임을 안다 · 재검사는 품질 검사 한 묶음에 한 번', () => {
     const { r, m, runs } = run({ slow: 3 })
     assert.equal(r.status, 0, r.out.slice(-3000))
     assert.equal(runs, 4, '첫 검사 · 재검사 · 수리 1 뒤(또 넘음) · 수리 2 뒤 통과')
