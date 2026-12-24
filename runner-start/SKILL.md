@@ -52,7 +52,7 @@ cd "$RUNNER" && node tools/auto/plan-queue.mjs --dry
 | 환경 | 명령 |
 |---|---|
 | Windows(예약작업 등록됨) | `Start-ScheduledTask -TaskName "<TASK>"` |
-| 예약작업이 없는 환경 | 프로젝트가 등록한 동등 예약(cron 등)을 즉시 1회 실행. 그것도 없으면 러너 폴더에서 `node tools/auto/run-night.mjs --auto-plan` 을 백그라운드로 — 제목 `[지금작업중·<계획 모델>] 24시간 러너 1라운드 …` |
+| 예약작업이 없는 환경 | 프로젝트가 등록한 동등 예약(cron 등)을 즉시 1회 실행. 그것도 없으면 러너 폴더에서 `node tools/auto/run-night.mjs --auto-plan` 을 백그라운드로 — 제목 `[작업/<계정>/<모델 판>/러너가동] 24시간러너1라운드 …` |
 
 - 중복 기동은 lock(`STATE/runner.lock`)이 막는다. 이미 돌고 있으면 그대로 둔다.
 - 예약작업이 「사용 안 함」이면 켜는 것은 설정 변경이다 — 누가 왜 껐는지(`STATE` 의 로그·감시자 기록) 먼저 보고, 이유가 불분명하면 사람에게 묻는다.
