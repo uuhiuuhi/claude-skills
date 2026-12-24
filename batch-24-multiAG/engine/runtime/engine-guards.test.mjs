@@ -105,12 +105,14 @@ describe('[engine-guards] v3 다중 프로바이더 규율', () => {
     // 2026-09-21: 판정은 git-guard.mjs 의 isGuardBlocked 가 소유한다 — stdout 부분 문자열 검색은 폐지(읽기 전용 워커 오탐).
     assert.ok(has('const guardBlocked = isGuardBlocked({ code, stderr: res.stderr }, guard);'))
     assert.ok(!/res\.stdout \|\| ""\}`\.includes\(guard\.blockedPrefix\)/.test(src), 'stdout 부분 문자열 판정이 되살아났다')
-    assert.ok(has('const remoteBefore = remoteHeads();') && has('const remoteAfter = remoteHeads();'))
+    assert.ok(has('const remoteBefore = remoteHeads();') && has('const remoteAfter = remoteHeadsAfter(remoteBefore);'))
+    // 2026-12-24 BarosOne 24-8: 실행 뒤 못 읽은 원격만 다시 읽는다 · 로컬 지문은 그 전에 뜬다(기다리는 동안 다른 창 커밋이 섞이지 않게)
+    assert.ok(src.indexOf('const localAfter = localGitFingerprint();') > 0 && src.indexOf('const localAfter = localGitFingerprint();') < src.indexOf('const remoteAfter = remoteHeadsAfter('))
     // 2026-11-11 깃러너: 원격 변화 중 워커가 낸 것만 STOP — 다른 창의 main·새 갈래 push 로 멈추지 않는다
     assert.ok(has('const remoteChanged = remoteMoved(remoteBefore, remoteAfter);'), '문자열 전체 비교 대신 remoteMoved')
     assert.ok(!has('remoteBefore !== remoteAfter'), '문자열 전체 비교가 되살아났다')
     // 2026-12-16 BarosBid 2-15: 실행 전 조회 실패 remote 는 비교에서 뺀다(전 목록이 비어 옛 갈래 전부가 「워커가 올린 새 ref」로 잡혔다)
-    assert.ok(has('else parts.push(`${n} !unreachable`);'), '조회 실패 표식')
+    assert.ok(has('return [`${n} !unreachable`];'), '조회 실패 표식')
     assert.ok(has('if (unjudged(k)) continue;'), '실행 전 실패 remote 건너뛰기')
     // 2026-12-16 BarosBid 2-5: 리뷰 단계의 done 전환 세 곳 모두 Tasks 절 미완 체크칸(기계·사람 게이트)이 남으면 막는다
     assert.ok(has('} else if (newStatus === "done" && tasksLeft > 0) {') && has('const doneNow = openNow === 0 && tasksLeftTail === 0;') && has("=== 0 && openTaskCount(mdTail) === 0) {"), 'done 전환 미완 체크칸 가드')

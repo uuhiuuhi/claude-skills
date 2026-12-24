@@ -655,7 +655,7 @@ function remoteMoved(before, after) {
     if (own.has(ref) && a.refs.get(k) !== sha) return `자기 갈래 ${k} ${s7(a.refs.get(k))} → ${s7(sha)}`;
     if (!a.refs.has(k) && workerMade(sha)) return `새 ref ${k} → ${s7(sha)}(이 클론에만 있는 커밋 · 실행 전 ref ${a.refs.size}개)`;
   }
-  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k)) return b.failed.has(k.slice(0, k.indexOf(" "))) ? `자기 갈래 ${k} ${s7(a.refs.get(k))} → 확인 못 함(원격을 ${REMOTE_RETRY_SEC.length}번 다시 읽어도 응답이 없다 · 삭제로 본 것이 아님)` : `자기 갈래 ${k} ${s7(a.refs.get(k))} → 삭제`;
+  for (const k of a.refs.keys()) if (own.has(k.slice(k.indexOf(" ") + 1)) && !b.refs.has(k)) return b.failed.has(k.slice(0, k.indexOf(" "))) ? `자기 갈래 ${k} ${s7(a.refs.get(k))} → 확인 못 함(원격을 여러 번 다시 읽어도 응답이 없다 · 삭제로 본 것이 아님)` : `자기 갈래 ${k} ${s7(a.refs.get(k))} → 삭제`;
   return "";
 }
 /** (N2) 로컬 git 이동의 흔적 — HEAD reflog 엔트리 수 + 모든 로컬 ref.

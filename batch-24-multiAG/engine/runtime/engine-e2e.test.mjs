@@ -1187,7 +1187,7 @@ describe('[engine-e2e][원격 조회 실패] 못 읽은 원격은 다시 읽는�
   it('끝내 실패 — 확인하지 못한 채 넘어가지 않고 exit 6 · 까닭은 「삭제」가 아니라 「확인 못 함」', () => {
     const { r } = run('remote-down')
     assert.equal(r.status, 6, r.out.slice(-3000))
-    assert.match(r.out, /자기 갈래 origin refs\/heads\/main .* → 확인 못 함\(원격을 2번 다시 읽어도/)
+    assert.match(r.out, /자기 갈래 origin refs\/heads\/main .* → 확인 못 함\(원격을 여러 번 다시 읽어도/)
     assert.doesNotMatch(r.out, /→ 삭제/)
   })
   it('진짜 삭제 — 원격을 읽었는데 자기 갈래가 없으면 종전대로 exit 6', () => {
