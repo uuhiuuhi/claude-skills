@@ -178,11 +178,11 @@ async function run(maxMin) {
   /** gap-apply 를 부른다 → 바로 정해진 판정 또는 null(끝을 기다릴 것). */
   const launch = (item) => {
     // 값은 환경변수로 넘긴다 — 윈도우 명령줄을 거치며 따옴표·별표가 바뀌지 않게
-    const env = { ...process.env, GQ_APPLY: APPLY, GQ_SCRIPT: item.script, GQ_MSG: item.msg, GQ_WAIT: String(item.waitMin), GQ_ADD: item.add ?? '' }
+    const env = { ...process.env, GQ_APPLY: APPLY, GQ_SCRIPT: item.script, GQ_MSG: item.msg, GQ_WAIT: String(item.waitMin), GQ_ADD: item.add ?? '', GQ_EDGE: item.batchEdge ? '1' : '' }
     delete env.MSYS2_ARG_CONV_EXCL; delete env.ENGINE_CANONICAL
     if (item.engineCanonical) env.ENGINE_CANONICAL = item.engineCanonical
     mustOwn()
-    const r = spawnSync('bash', ['-c', 'exec bash "$GQ_APPLY" --go "$GQ_SCRIPT" "$GQ_MSG" --wait-min "$GQ_WAIT" ${GQ_ADD:+--add "$GQ_ADD"}'], { encoding: 'utf8', env, timeout: LAUNCH_TIMEOUT_MS, windowsHide: true })
+    const r = spawnSync('bash', ['-c', 'exec bash "$GQ_APPLY" --go "$GQ_SCRIPT" "$GQ_MSG" --wait-min "$GQ_WAIT" ${GQ_ADD:+--add "$GQ_ADD"} ${GQ_EDGE:+--batch-edge}'], { encoding: 'utf8', env, timeout: LAUNCH_TIMEOUT_MS, windowsHide: true })
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`, tail = tailOf(out.split(/\r?\n/))
     if (r.error?.code === 'ENOENT') return { ...failed('bash 를 찾지 못함'), tail }
     if (r.status === null) return { ...human('gap-apply 를 부르다 시한 초과로 끊음 — 본체가 떴는지 확실하지 않음'), tail }
@@ -253,10 +253,11 @@ function listText() {
   return items.length ? items.map((i, k) => `${k + 1}. ${i.id} [${i.status}] ${firstLine(i.msg)}${i.commit ? ` · 커밋 ${i.commit}` : ''}${i.note ? ` · ${i.note}` : ''}${i.retries ? ` · 다시 건 횟수 ${i.retries}` : ''}`).join('\n') : '줄이 비어 있음'
 }
 
-function options(argv, allowed) {
+function options(argv, allowed, switches = []) {   // switches = 값이 없는 것
   const o = {}
   for (let k = 0; k < argv.length; k += 2) {
     const name = argv[k], v = argv[k + 1]
+    if (switches.includes(name)) { o[name.slice(2)] = true; k--; continue }
     if (!allowed.includes(name)) throw new Stop(2, `모르는 인자: ${name} (쓸 수 있는 것: ${allowed.join(' ') || '없음'})`)
     if (v === undefined || v.trim() === '' || v.startsWith('--')) throw new Stop(2, `${name} 의 값이 없습니다`)
     o[name.slice(2)] = v
@@ -269,7 +270,7 @@ const pick = (items, id) => { const i = items.find((x) => x.id === id); if (!i) 
 
 const COMMANDS = {
   add(argv) {
-    const o = options(argv, ['--id', '--script', '--msg', '--add', '--wait-min', '--engine-canonical']), id = needId(o)
+    const o = options(argv, ['--id', '--script', '--msg', '--add', '--wait-min', '--engine-canonical'], ['--batch-edge']), id = needId(o)
     if (!o.script || !o.msg) throw new Stop(2, '--script 와 --msg 가 필요합니다')
     const script = pathOf(o.script), waitMin = o['wait-min'] ?? '1440', engineCanonical = o['engine-canonical'] ? pathOf(o['engine-canonical']) : null
     if (!statSync(script, { throwIfNoEntry: false })?.isFile()) throw new Stop(2, `적용 스크립트 없음: ${script}`)
@@ -278,7 +279,7 @@ const COMMANDS = {
     let running = false, n = 0
     withQueue((items) => {
       if (items.some((i) => i.id === id)) throw new Stop(2, `같은 id 가 이미 있습니다: ${id}`)
-      n = items.push({ id, script, msg: o.msg, add: o.add ?? null, waitMin: Number(waitMin), engineCanonical, status: 'waiting', addedAt: new Date().toISOString() })
+      n = items.push({ id, script, msg: o.msg, add: o.add ?? null, waitMin: Number(waitMin), engineCanonical, batchEdge: o['batch-edge'] === true, status: 'waiting', addedAt: new Date().toISOString() })
       running = existsSync(RUNLOCK) && !lockDead(RUNLOCK, RUN_QUIET_MS)
     })
     console.log(`줄 ${n}번째에 넣음 — ${id} · ${running ? '도는 run 이 차례대로 집어 간다' : 'run 이 돌고 있지 않다 — gap-queue.sh run 을 백그라운드로 띄울 것'}`)

@@ -151,6 +151,17 @@ describe('gap-queue run — 끝난 요청 판정', SKIP, () => {
     assert.deepEqual([t.item('a').status, t.item('a').retries, t.item('a').commit], ['done', 2, 'ccccccc'])
   })
 
+  it('--batch-edge 는 항목에 저장되고 다시 걸 때도 넘어간다 · 안 준 항목과 칸이 없는 옛 줄 파일은 종전 인자 그대로', async () => {
+    const t = setup([SKIPPED, ok('aaaaaaa'), ok('bbbbbbb'), ok('ccccccc')])
+    await t.add('a', '--batch-edge', '--add', 'docs'); await t.add('b')
+    assert.equal((await t.q('add', '--id', 'x', '--script', t.at('apply.sh'), '--msg', '--batch-edge', '문구')).code, 2, '값 자리의 글자는 스위치가 아니다')
+    assert.deepEqual(t.items().map((i) => i.batchEdge), [true, false])
+    t.write([...t.items(), { ...running(t, 'c'), status: 'waiting' }])
+    assert.equal((await t.q('run')).code, 0)
+    const s = fwd(t.at('apply.sh')), a = ['--go', s, 'chore: a', '--wait-min', '1440', '--add', 'docs', '--batch-edge']
+    assert.deepEqual(t.calls().map((c) => c.args), [a, a, ...['b', 'c'].map((i) => ['--go', s, `chore: ${i}`, '--wait-min', '1440'])])
+  })
+
   it('적용 실패 → 뒤 항목은 걸지 않고 exit 1 · 다시 run 해도 넘어가지 않는다 · remove 뒤에는 이어 간다', async () => {
     const t = setup([{ lines: [...BOUNDARY, '!검사 실패 화면 줄', '적용 스크립트 실패 exit=1 — 되돌림', '되돌림 확인 — HEAD 00000000'], code: 1 }, ok('ddddddd')])
     await t.add('a'); await t.add('b')

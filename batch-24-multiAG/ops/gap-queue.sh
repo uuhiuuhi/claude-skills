@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # [대기] ops/gap-queue.sh — 반영 줄: 러너 틈에 넣을 여러 반영을 한 줄로 세워 gap-apply.sh 를 순서대로 부른다(본체 = gap-queue.mjs).
-# 사용: AUTO_RUNNER_DIR=<러너 폴더> bash gap-queue.sh add --id <id> --script <적용스크립트.sh> --msg "<커밋 메시지>" [--add "<경로 …>"] [--wait-min 1440] [--engine-canonical <폴더>]
+# 사용: AUTO_RUNNER_DIR=<러너 폴더> bash gap-queue.sh add --id <id> --script <적용스크립트.sh> --msg "<커밋 메시지>" [--add "<경로 …>"] [--wait-min 1440] [--engine-canonical <폴더>] [--batch-edge]
 #       … gap-queue.sh list | remove --id <id> | retry --id <id>
 #       … gap-queue.sh run [--max-min 2880]      # 백그라운드 칸에 띄우는 유일한 반영 줄 — 전부 끝나거나 사람이 볼 일이 생기면 끝난다
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
