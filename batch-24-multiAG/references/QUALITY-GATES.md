@@ -61,8 +61,9 @@ There, and for a file whose tests are all skipped, a person must remove the entr
 `kind: environment`; a sequential batch stops there if the held changes are still in the tree. The runner counts a batch whose
 stops are all environment stops apart from code failures and rests the window after 4 of them; a mixed batch is counted as before.
 A failed gate that was only cut off by its time limit (`timeoutMs` in `tools/auto/quality.config.json`, default 20 minutes; no failure line in the output before the
-cut) is also an environment failure: the gate is rerun `quality.timeoutRetries` times (default 1) without spending a repair attempt, then the story is held the same way.
-Any failure line, a missing pass line for a new test, another failing gate, or output too long to keep whole makes it a code failure as before. A gate cut off twice usually means a hung test or a limit that is too short.
+cut) is rerun `quality.timeoutRetries` times per story run (default 1) without spending a repair attempt. If it is cut off again it goes to repair as before, and the repair
+prompt says it was a time limit: the story's own tests may be slow or hung. Any failure line, a missing pass line for a new test, another failing gate, or output too
+long to keep whole makes it a code failure at once.
 The cache key includes HEAD, baseline, content SHA-256, full diff, scripts, config, phase, policy implementation, Node version, platform and architecture.
 Only ready results are cached. Old or malformed cache is a miss. Cache storage is project-local pipeline logs.
 Do not treat editable local cache as a security boundary against an administrator who can modify the engine itself.

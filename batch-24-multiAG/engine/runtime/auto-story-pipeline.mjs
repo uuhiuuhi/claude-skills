@@ -1769,16 +1769,15 @@ const ENV_RETRIES = Math.floor(envSetting('environmentRetries', 2, 5));
 const ENV_RETRY_WAIT_SEC = envSetting('environmentRetryWaitSec', 60, 1800);
 const TIMEOUT_RETRIES = Math.floor(envSetting('timeoutRetries', 1, 3)); // 실패한 시험 없이 시간 제한에 끊긴 검사(2026-12-24 BarosOne 12-6) — 한 번이 길어 따로 센다
 /** 못 돈 시험 파일 — 완료 원장(state.json)에 남겨 재개·수리·다른 작업 폴더에서도 이어진다. {base: 그때의 비교 기준 커밋, files: [{gate, file, project}]}.
- *  files 가 비고 timedOut 만 있으면 시간 초과로 못 마친 검사다 — 기준 커밋만 이어 쓴다(변경이 커밋되면 HEAD 기준 변경분이 비어 검사 없이 통과한다).
- *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 기준 커밋이 이 갈래의 조상이 아니면(이력 재작성) 둘이 갈라진 지점을 쓴다 — HEAD 로 물러서면 변경분이 비어 검사 없이 통과한다. */
+ *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 기준 커밋이 이 갈래의 조상이 아니면 쓰지 않는다. */
 function unstartedOf(story) {
   const u = state.unstarted?.[story];
   const files = (u?.files ?? []).filter((x) => existsSync(resolve(x.file)));
-  return { files, base: (files.length || u?.timedOut) && u.base ? git(["merge-base", u.base, "HEAD"]).out.trim() || null : null };
+  return { files, base: files.length && u.base && git(["merge-base", "--is-ancestor", u.base, "HEAD"]).code === 0 ? u.base : null };
 }
 function saveUnstarted(story, value) {
   state.unstarted ??= {};
-  if (value) state.unstarted[story] = { base: value.base, ...(value.timedOut ? { timedOut: true } : {}), files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file && y.project === x.project) === i) };
+  if (value) state.unstarted[story] = { base: value.base, files: value.files.filter((x, i, all) => all.findIndex((y) => y.gate === x.gate && y.file === x.file && y.project === x.project) === i) };
   else delete state.unstarted[story];
   writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
 }
@@ -1850,24 +1849,16 @@ function runQualityLoop(story) {
       const env = qa.code === 0 ? null : environmentFailure(q.policy);
       const unproven = q.policy.unproven ?? [];
       if (env) saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f), project: e.project })))] });
-      else if (qa.code === 0 && state.unstarted?.[story]) saveUnstarted(story, null);
+      else if (qa.code === 0 && pending.files.length) saveUnstarted(story, null);
+      // (2026-12-24 BarosOne 12-6 · 12-9) 실패한 시험 없이 시간 제한에만 끊긴 검사는 한 번 더 한다(PC 가 바쁜 탓이면 수리 없이 통과). 또 끊기면 종전대로 수리로 보낸다
+      // — 그 스토리의 느린 시험이 원인일 수 있고(12-9), 워커가 시간 초과임을 알아야 그것을 찾는다.
       const late = qa.code === 0 || env ? null : timeoutOnlyFailure(q.policy);
-      if (late) {
-        saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: pending.files, timedOut: true });
+      if (late && timeoutTries < TIMEOUT_RETRIES) {
+        timeoutTries++; q.envRetries = (q.envRetries ?? 0) + 1;
         q.failureKind = "environment";
-        if (timeoutTries < TIMEOUT_RETRIES) {
-          timeoutTries++; q.envRetries = (q.envRetries ?? 0) + 1;
-          note(`⏳ [${story}][QUALITY][ENV] 검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0 · 코드 실패로 세지 않는다 · ${ENV_RETRY_WAIT_SEC}초 뒤 같은 검사를 다시 한다(${timeoutTries}/${TIMEOUT_RETRIES})`);
-          sleepSync(ENV_RETRY_WAIT_SEC * 1000);
-          continue;
-        }
-        note(`⏸ [${story}][QUALITY][ENV] 검사 시간 초과(${late.join(",")}) — 재시도 ${timeoutTries}회 소진 · 통과로 치지 않는다 · 수리하지 않는다(실패한 시험 0) · 멈춘 시험이 있는지, 제한(quality.config.json timeoutMs)이 짧은지 볼 것`);
-        q.qaExit = 1;
-        q.timedOut = late.join(",");
-        q.policy = { ...q.policy, verdict: "not-verified", why: `environment: 검사 시간 초과(${q.timedOut})` };
-        holdStory(story);
-        finalizeManifest(story, null);
-        return false;
+        note(`⏳ [${story}][QUALITY][ENV] 검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0 · 코드 실패로 세지 않는다 · ${ENV_RETRY_WAIT_SEC}초 뒤 같은 검사를 다시 한다(${timeoutTries}/${TIMEOUT_RETRIES})`);
+        sleepSync(ENV_RETRY_WAIT_SEC * 1000);
+        continue;
       }
       if (env || unproven.length) {
         const missing = (env ? unstartedOf(story).files : unproven).map((u) => u.file).join(", ");
@@ -1899,7 +1890,7 @@ function runQualityLoop(story) {
         const failedGate = q.policy?.gates?.find(g => g.result === 'required-missing') ?? q.policy?.gates?.find(g => g.result !== 'pass');
         const classified = classifyQaFailure(failedGate?.output ?? qa.out);
         const kind = qualityFailureKind(q.policy, failedGate);
-        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, why: q.policy?.why, coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
+        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), why: q.policy?.why, coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
         q.failureKind = failure.kind;
       }
     } else {
@@ -2109,7 +2100,7 @@ const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 �
 const heldStories = []; // (2026-12-23) 보류한 스토리 [{story, kind, stage, why}] — 끝에서 exit 1 로 나간다
 const holdForLater = (story, kind, stage, why) => { heldStories.push({ story, kind, stage, why }); };
 /** 시험 일꾼이 끝내 못 떠 검사를 못 마침 — 코드 실패도 한도도 아니다. */
-const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', qualityLog[story]?.timedOut ? `quality gate timeout: ${qualityLog[story].timedOut}` : 'test worker start timeout');
+const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', 'test worker start timeout');
 /** (2026-12-23) 보류한 스토리의 변경이 작업 트리에 남았는가(엔진 로그·실행 폴더 표식 제외) — 남은 채 다음 스토리로 가면 그 스토리 커밋에 검토 안 된 코드가 실린다.
  *  병렬 작업 폴더는 스토리가 하나라 멈춰도 다른 스토리에 닿지 않는다. git 이 답하지 못하면 남은 것으로 본다. */
 const leftoverChanges = () => { const r = git(["status", "--porcelain"]); return r.code !== 0 || r.out.split("\n").some((l) => l.trim() && !l.includes("auto-pipeline-logs/") && !l.endsWith(".auto-batch-worktree")); };
