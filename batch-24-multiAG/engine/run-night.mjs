@@ -1960,9 +1960,10 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
   for (const [i, batch] of batches.entries()) {
     // 앞 배치의 착지·통합 게이트·push·매니페스트·잔여물 보존이 다 끝난 자리다(멈춰야 하는 경로는 이미 break 했다). 실작업이 한 건이라도 남은 뒤에만 내준다 — 한도·공회전으로
     // 끝난 앞 배치 뒤에 끊으면 반영이 이어질 때 돌 수 있는 뒤 배치가 계속 밀리고 공회전 경보도 가려진다. 수동 큐(autoQueueMeta 없음)는 한 번만 소비되므로 끊지 않는다 — 끊으면 남은 배치가 영영 안 돈다.
-    if (autoPlan && !dryRun && autoQueueMeta && results.length > 0) {
+    // 바로 앞이 한도(5)였으면 다른 프로바이더 배치부터 돌린다. 대기 확인은 맨 마지막(취소·복구와 엇갈리는 틈을 줄인다).
+    if (autoPlan && !dryRun && autoQueueMeta && results.length > 0 && Number(results.at(-1).code) !== 5 && roundDidRealWork(roundCommitFileLists(roundBaseShaForLedger))) {
       const gap = gapWaiting()
-      if (gap && roundDidRealWork(roundCommitFileLists(roundBaseShaForLedger))) {
+      if (gap) {
         record(`- 반영(gap-apply)이 ${gap.since} 부터 라운드 경계를 기다린다 — 남은 배치 ${batches.length - i}건은 돌리지 않고 러너를 끝내 lock 을 놓는다(반영 뒤 새 러너가 다시 편성한다)`)
         yielded = true
         break

@@ -187,6 +187,7 @@ else if (lock && slotsMtimeMin > LOCK_STALE_MIN) verdict = 'lock-stale'
 // MultipleInstances=IgnoreNew 라 06:35 트리거가 무시(0x800710E0)됐고 종전 판정은 taskState==='Ready' 만 침묵으로 봐 「정상」이었다.
 else if (!lock && slotsMtimeMin > SHELL_STUCK_MIN && taskState === 'Running') verdict = 'shell-stuck'
 else if (!lock && slotsMtimeMin > SILENT_MIN && taskState === 'Ready') verdict = 'silent'
+else if (!lock && taskState === 'Disabled') verdict = 'task-off' // 예약이 꺼져 있다 = gap-apply 가 러너 트리에 반영 중이거나 사람이 세웠다 — 수리·편성 제외로 같은 트리에 쓰지 않는다(2026-12-24 · 꺼짐 자체는 아래 3 이 본다)
 else if (isWeather(signature)) verdict = 'weather' // 한도·라우팅 차단은 반복이어도 정지가 아니다 — 다음 슬롯이 다시 집는다
 else if (lock) verdict = 'ok' // 러너가 살아 있으면(lock · 정체는 위 lock-stale 이 본다) 반복 정지 판정을 하지 않는다 — 09-11 05:50 오탐
 else if (signature && repeats >= REPEAT_FIX_AT && !(wd.fixed[signature]?.done) && triedRecently(signature)) verdict = 'retry-wait'

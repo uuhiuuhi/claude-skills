@@ -3,7 +3,7 @@
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gapApplyWaiting, procStartCommand } from './runner-rules.mjs'
 import { cleanRoots, stubRunner } from './fixtures/stub-runner.mjs'
@@ -38,6 +38,21 @@ describe('[gapYield] 반영 대기 판정', () => {
   })
 })
 
+describe('[gapYield] 틈을 내준 뒤 — 반영 도구·감시자가 같은 트리에서 엇갈리지 않는다', () => {
+  const src = (p) => readFileSync(new URL(p, import.meta.url), 'utf8')
+  it('gap-apply: lock 부재로 잡은 뒤의 안정 대기는 applying 표식보다 먼저다(여기서 죽어도 waiting 이라 감시자가 되살린다)', () => {
+    const s = src('../ops/gap-apply.sh')
+    assert.equal(s.split('sleep 8').length, 2)
+    assert.ok(s.indexOf('sleep 8') < s.indexOf('\nwrite_mark applying'))
+  })
+  it('감시자: 예약이 꺼져 있으면 반복 정지 수리·편성 제외·하향 동기 수리로 가지 않는다', () => {
+    const s = src('./watchdog.mjs'), at = (v) => s.indexOf(`verdict = '${v}'`)
+    assert.match(s, /!lock && taskState === 'Disabled'\) verdict = 'task-off'/)
+    for (const v of ['repeat', 'repeat-after-fix', 'downsync']) assert.ok(at('task-off') < at(v), v)
+    assert.ok(!s.includes("verdict === 'task-off'"), '행동 없음 갈래로 간다')
+  })
+})
+
 // 엔진 스텁 — 부를 때마다 스토리를 적고, at 번째(기본 1) 부름에 표식을 만든다(cancel = 취소 파일도). 평소엔 그 스토리를 done 으로 커밋(실작업).
 const ENGINE_STUB = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -51,7 +66,7 @@ if (nth === (o.at ?? 1) && o.mark) { writeFileSync(join(S, 'gap-apply.lock'), o.
 if (o.idle) process.exit(0)
 const code = first ? (o.code ?? 0) : 0
 if (code) { mkdirSync(join(art, 'auto-pipeline-logs'), { recursive: true }); writeFileSync(join(art, 'auto-pipeline-logs', 'exit-info.json'), JSON.stringify({ code, kind: code === 5 ? 'limit' : 'qa', story, at: new Date().toISOString() })) }
-if (code !== 5) {
+if (code !== 5 || o.partial) {
   if (code) appendFileSync(join(art, story + '.md'), '\\n- 진행 기록\\n')
   else { const p = join(art, 'sprint-status.yaml'); writeFileSync(p, readFileSync(p, 'utf8').replace('  ' + story + ': ready-for-dev', '  ' + story + ': done')) }
   spawnSync('git', ['add', '-A']); spawnSync('git', ['commit', '-qm', 'work ' + story])
@@ -109,6 +124,8 @@ describe('[gapYield] run-night — 배치가 끝난 자리에서 틈을 내준�
     yielded(r, { status: 5, calls: [A, B], planned: [B] })
     assert.equal(r.windows[0].total ?? 0, 0)
   })
+  it('첫 배치가 일부 작업을 남기고 한도로 끝나도 다른 프로바이더일 수 있는 뒤 배치 1건은 돌고 내준다', () =>
+    yielded(run({ mark: waiting(), code: 5, partial: true }), { status: 5, calls: [A, B] }))
   it('배치 1건짜리 라운드에서 기다리기 시작해도 편성은 1번뿐이고 lock 이 풀린다 · 환불할 것 없음', () => {
     const r = run({ mark: waiting() }, { keys: [A] })
     yielded(r, { why: YIELD_END })
