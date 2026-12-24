@@ -1,7 +1,7 @@
 // gitrunner-now.sh 시험 — 임시 폴더로만(실제 깃러너 폴더를 보지 않는다) · node --test git-runner/scripts/gitrunner-now.test.mjs
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -34,13 +34,13 @@ test('쉼 — 대기열이 비었거나 미리 검사를 통과하고 배포 시
   assert.match(r.out, /대기 · - · 요청없음 · 대기열 0 · 멈춤함 0 · 제목 \[대기\/A\/-\/깃러너\] 요청없음/)
   put('queue/a.json', { commit: 'c1', summary: '비밀값-찍히면-안됨' }); put('precheck/a.ok', 'main1 c1 tree1\n')
   r = await watch(G, '')
-  assert.match(r.out, /배포시간기다림 · 대기열 1/)
+  assert.match(r.out, /미리검사마침 · 대기열 1/)
   assert.doesNotMatch(r.out, /비밀값/)
   put('precheck/a.ok', 'main1 c0 tree1\n') // 커밋을 바꿔 다시 넣은 요청 = 옛 통과 기록을 믿지 않는다
   assert.match((await watch(G, '')).out, /처리차례기다림/)
 })
 
-test('처리 중 — 옛 판(로그)·새 판(phase) 단계 · 옮긴 요청의 시작 시각 · 남은 파일은 작업 아님 · 끝나면 키가 바뀐다', async (t) => {
+test('처리 중 — 일지로 읽는 단계 · 단계 기록 파일은 열지 않음 · 옮긴 요청의 시작 시각 · 남은 파일은 작업 아님 · 끝나면 키가 바뀐다', async (t) => {
   const { G, put } = setup(t)
   put(`queue/${ID}.json`); utimesSync(join(G, `queue/${ID}.json`), new Date(0), new Date(0))
   await sleep(1500)
@@ -57,12 +57,19 @@ test('처리 중 — 옛 판(로그)·새 판(phase) 단계 · 옮긴 요청의 
   assert.match(r.out, /제목 \[작업\/A\/-\/깃러너\] 26\.2배포·검사/)
   put(`queue/${ID}.json`) // 요청서가 대기열에도 있음 = 미리 검사
   assert.match((await watch(G, '')).out, /미리검사 처리 중 — 검사 단계.* · 대기열 0/)
-  put(`running/${ID}.phase.json`, { id: ID, mode: 'real', phase: 'db' })
-  r = await watch(G, '')
-  assert.match(r.out, /배포 처리 중 — 운영 DB 단계/)
+  rmSync(join(G, `queue/${ID}.json`)); rmSync(join(G, 'lock'), { recursive: true })
+  mkdirSync(join(G, `running/${ID}.phase.json`)) // 새 판 — 이름만 보면 된다(폴더라 열어 읽으면 실패한다)
+  const log = (s) => appendFileSync(join(G, 'logs/gitrunner-20261224.log'), `${stamp()} [깃러너] ${s}\n`)
+  for (const [line, want] of [['검사 GREEN — 타입', 'main반영'], ['main = abc123456(실측)', '배포'], ['배포 dd3bed95 · 번들 x', '마무리']]) {
+    log(line); r = await watch(G, ''); assert.match(r.out, new RegExp(`제목 \\[작업/A/-/깃러너\\] 26\\.2배포·${want}\n`))
+  }
+  put(`done/${ID}.json`) // 앞 회차가 남긴 결과 — 아직 처리 중이면 「끝남」이라고 하지 않는다
+  const stale = await watch(G, r.key.replace('마무리', '배포'))
+  assert.match(stale.out, /마무리/); assert.doesNotMatch(stale.out, /✅/)
+  rmSync(join(G, `done/${ID}.json`))
   const w = watch(G, r.key); await sleep(1500)
-  rmSync(join(G, `queue/${ID}.json`)); rmSync(join(G, `running/${ID}.phase.json`)); renameSync(join(G, `running/${ID}.json`), join(G, `done/${ID}.json`))
-  assert.match((await w).out, /대기 · /)
+  rmSync(join(G, `running/${ID}.phase.json`), { recursive: true }); renameSync(join(G, `running/${ID}.json`), join(G, `done/${ID}.json`))
+  assert.match((await w).out, /대기 · .*✅ 끝남/)
 })
 
 test('새 held 가 생기면 끝나고, held 에서 빠진 것만으로는 끝나지 않는다', async (t) => {
