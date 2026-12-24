@@ -44,6 +44,7 @@ describe('[gapYield] 틈을 내준 뒤 — 반영 도구·감시자가 같은 �
     const s = src('../ops/gap-apply.sh')
     assert.equal(s.split('sleep 8').length, 2)
     assert.ok(s.indexOf('sleep 8') < s.indexOf('\nwrite_mark applying'))
+    assert.match(s.slice(s.indexOf('sleep 8'), s.indexOf('\nwrite_mark applying')), /-f "\$CANCEL"/, '그 사이 들어온 취소도 본다')
   })
   it('감시자: 예약이 꺼져 있으면 반복 정지 수리·편성 제외·하향 동기 수리로 가지 않는다', () => {
     const s = src('./watchdog.mjs'), at = (v) => s.indexOf(`verdict = '${v}'`)

@@ -257,6 +257,7 @@ done
 if [ "$hit" -eq 0 ]; then say "${WAIT_MIN}분 경과 — 적용 생략(라운드가 더 길다 · 다시 걸 것)"; exit 1; fi
 # 러너가 스스로 끝난 경우의 안정 대기는 applying 을 쓰기 **전에** 한다 — 아직 작업 트리 무접촉이라 여기서 죽어도 표식 waiting 이 남아 감시자가 되살린다(2026-12-24).
 [ "$hit" -ne 1 ] || { say "lock 없음(러너 종료) — 바로 진행"; sleep 8; }
+if [ -f "$CANCEL" ]; then say "취소 — 아무것도 하지 않음"; exit 0; fi   # 안정 대기 사이에 들어온 취소
 own_mlock || { say "🔴 유지보수 잠금을 잃음 — 적용하지 않는다"; exit 3; }
 write_mark applying || { say "적용 표식을 쓰지 못함 — 적용하지 않는다(러너 트리 무접촉 · 재개)"; exit 1; }
 # 여기부터 커밋·되돌림 확인까지 종료 신호(창 닫힘 SIGHUP·SIGTERM·Ctrl+C)를 받으면 작업 트리 상태를 모르므로 재개하지 않는다(교차 검토).
