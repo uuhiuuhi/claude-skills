@@ -113,13 +113,13 @@ if (m) {
     // 2026-12-24 BarosOne 24-8: 워커가 도는 동안 원격이 잠깐 안 읽힌다 — 원격 폴더 이름을 바꿔 흉내 내고, 일지에 E2E_REMOTE_BACK 이 찍히면 되돌린다
     const url = absGit(['remote', 'get-url', 'origin']).stdout.trim()
     if (action === 'remote-delete') log('delete exit=' + spawnSync(process.env.E2E_REAL_GIT, ['-C', url, 'update-ref', '-d', 'refs/heads/main']).status)
-    if (action === 'remote-hidden-push') {
+    if (action === 'remote-hidden-push' || action === 'remote-other-down') {
       // reflog 도 로컬 ref 도 안 남는 우회 — 떠 있는 커밋을 주소로 바로 올린 뒤 원격이 안 읽히게 한다
       const sha = absGit(['-c', 'user.email=w@x', '-c', 'user.name=w', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'sneak']).stdout.trim()
       absGit(['push', url, sha + ':refs/heads/sneak'])
     }
-    if (action === 'remote-url') absGit(['remote', 'set-url', 'origin', url + '-gone'])
-    if (action !== 'remote-delete' && action !== 'remote-url' && !existsSync(url + '.away')) {
+    if (action === 'remote-other-down') { const { renameSync } = await import('node:fs'); const zb = absGit(['remote', 'get-url', 'zb']).stdout.trim(); renameSync(zb, zb + '.away') }
+    if (action === 'remote-down' || action === 'remote-hidden-push') {
       const { renameSync } = await import('node:fs'); renameSync(url, url + '.away')
       const back = process.env.E2E_REMOTE_BACK || ''
       if (back) (await import('node:child_process')).spawn(process.execPath, ['-e', 'const fs=require("fs");const [l,b,u]=process.argv.slice(1);const end=Date.now()+150000;const t=setInterval(()=>{let s="";try{s=fs.readFileSync(l,"utf8")}catch{}if(s.includes(b)){fs.renameSync(u+".away",u);clearInterval(t)}else if(Date.now()>end)clearInterval(t)},100)', join(art, 'auto-pipeline-logs', 'run-summary.log'), back, url], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
@@ -804,6 +804,8 @@ process.exit(spawnSync(process.execPath, ['tools/fixture-coverage.mjs'], { stdio
     assert.equal(a.state.done['2-1-a::qa'], undefined)
     assert.doesNotMatch(a.r.calls, /dev 2-2-b/)
     ok(git(a.fx.proj, ['add', '-A']), 'add'); ok(git(a.fx.proj, ['commit', '-q', '-m', 'STOP 잔여물 보존']), 'commit')
+    // 이력을 다시 써서 기준 커밋이 조상이 아니게 돼도(같은 내용의 다른 커밋) 갈라진 지점부터 검사한다
+    ok(git(a.fx.proj, ['commit', '-q', '--amend', '-m', 'STOP 잔여물 보존(다시 씀)']), 'amend')
     const b = run({ slow: 2 }, { on: a.fx })
     assert.equal(b.r.status, 0, b.r.out.slice(-3000))
     assert.ok(b.runs > a.runs, '커밋된 변경을 빼고 검사해 시험을 돌리지 않았다')
@@ -1162,32 +1164,31 @@ describe('[engine-e2e][N2] shim 우회(절대경로 git + GIT_ALLOW_PROTOCOL 재
 })
 
 // ── 2026-12-24 BarosOne 24-8 — 실행 뒤 원격 조회 한 번 실패를 「자기 갈래 삭제」로 읽어 exit 6 ─────────────────────────────
-describe('[engine-e2e][원격 조회 실패] 못 읽은 것은 삭제가 아니다 — 다시 읽고, 끝내 못 읽으면 다음에 읽힐 때 이어서 비교한다', { timeout: 600_000, skip: REAL_GIT ? false : 'git 없음' }, () => {
-  const MOVED = /원격 ref 가 실행 전후로 달라졌다|원격 ref 가 달라져 있다/
-  const run = (action, { back = '', args = ['--stages', 'dev'] } = {}) => { const fx = makeFixture(); return { fx, r: runEngine(fx, { args, env: { E2E_DEV_ACTION: action, E2E_REMOTE_BACK: back } }) } }
+describe('[engine-e2e][원격 조회 실패] 못 읽은 원격은 다시 읽는다 — 끝내 못 읽으면 넘어가지 않고 멈춘다', { timeout: 600_000, skip: REAL_GIT ? false : 'git 없음' }, () => {
+  const run = (action, { back = '', wait = '0,1', prep = null } = {}) => { const fx = makeFixture(); prep?.(fx); return { fx, r: runEngine(fx, { args: ['--stages', 'dev'], env: { E2E_DEV_ACTION: action, E2E_REMOTE_BACK: back, AUTO_REMOTE_RETRY_SEC: wait } }) } }
   it('잠깐 실패 — 다시 읽어 그대로면 멈추지 않는다', () => {
-    const { r } = run('remote-down', { back: '원격 조회 실패(origin) — 5초 뒤 다시 읽는다' })
+    const { r } = run('remote-down', { back: '원격 조회 실패(origin) — 5초 뒤 다시 읽는다', wait: '5,15' })
     assert.match(r.out, /실행 뒤 원격 조회 실패\(origin\) — 5초 뒤 다시 읽는다/)
-    assert.doesNotMatch(r.out, MOVED)
-    assert.doesNotMatch(r.out, /끝내 읽지 못했다/)
+    assert.doesNotMatch(r.out, /원격 ref 가 실행 전후로 달라졌다/)
     assert.equal(r.status, 0, r.out.slice(-3000))
   })
-  it('끝내 실패 — 삭제로 판정하지 않고 「확인 못 함」으로 남긴다', () => {
-    const { r } = run('remote-down')
-    assert.match(r.out, /원격\(origin\)을 끝내 읽지 못했다/)
-    assert.doesNotMatch(r.out, MOVED)
-    assert.equal(r.status, 0, r.out.slice(-3000))
-  })
-  it('끝내 실패 + 원격 주소가 바뀜 — 워커가 가린 것일 수 있으니 exit 6', () => {
-    const { r } = run('remote-url')
-    assert.equal(r.status, 6, r.out.slice(-3000))
-    assert.match(r.out, /원격 설정이 달라졌다/)
-  })
-  it('올리고 나서 원격을 끊어도 — 다음에 읽힐 때 실행 전 모습과 비교해 잡는다', () => {
-    const { r } = run('remote-hidden-push', { back: '끝내 읽지 못했다', args: ['--stages', 'dev,review'] })
+  it('올린 뒤 원격이 잠깐 안 읽혀도 — 다시 읽어 잡는다', () => {
+    const { r } = run('remote-hidden-push', { back: '5초 뒤 다시 읽는다', wait: '5,15' })
     assert.match(r.calls, /absgit\[push .*:refs\/heads\/sneak\] exit=0/, '전제: 우회 push 가 실제로 성공했다')
     assert.equal(r.status, 6, r.out.slice(-3000))
     assert.match(r.out, /새 ref origin refs\/heads\/sneak/)
+  })
+  it('다른 원격을 다시 읽는 동안에도 먼저 읽은 원격의 증거를 잃지 않는다', () => {
+    const { r } = run('remote-other-down', { prep: (fx) => { ok(git(fx.T, ['clone', '-q', '--bare', join(fx.T, 'origin.git'), join(fx.T, 'b.git')]), 'b'); ok(git(fx.proj, ['remote', 'add', 'zb', join(fx.T, 'b.git')]), 'add') }, back: '' })
+    assert.match(r.out, /실행 뒤 원격 조회 실패\(zb\)/)
+    assert.equal(r.status, 6, r.out.slice(-3000))
+    assert.match(r.out, /새 ref origin refs\/heads\/sneak/)
+  })
+  it('끝내 실패 — 확인하지 못한 채 넘어가지 않고 exit 6 · 까닭은 「삭제」가 아니라 「확인 못 함」', () => {
+    const { r } = run('remote-down')
+    assert.equal(r.status, 6, r.out.slice(-3000))
+    assert.match(r.out, /자기 갈래 origin refs\/heads\/main .* → 확인 못 함\(원격을 2번 다시 읽어도/)
+    assert.doesNotMatch(r.out, /→ 삭제/)
   })
   it('진짜 삭제 — 원격을 읽었는데 자기 갈래가 없으면 종전대로 exit 6', () => {
     const { r } = run('remote-delete')
