@@ -29,7 +29,7 @@ import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
+import { DOWNSYNC_GATE_KEY, disabledTaskAction, downSyncGateUpdate, ENV_STOP, lockDead, needsHumanFile, NEEDS_HUMAN_VERSION, procStartCommand, provenanceStopFromSlots, stopBlocked, stopWindowId, taskRestored, telegramCurlRequest, telegramSent } from './runner-rules.mjs'
 import { dirtyPaths, parsePorcelainZ, preserveStopLeftovers, unstageNewLogArtifacts } from './worktree-refresh.mjs'
 
 const args = process.argv.slice(2)
@@ -555,7 +555,7 @@ if (verdict === 'repeat' || has('--force-restart')) {
   // 주인 = pid + 프로세스 시작 시각(2026-12-20 4차 교차 검토 · gap-apply 의 proc_start 와 같은 형식). 조회 실패(null)는 산 것으로 — 남의 것을 오판해 지우지 않게.
   const procStart = (pid) => {
     const n = Number(pid); if (!Number.isInteger(n) || n <= 0) return 'none'
-    const r = ps(`$p = Get-Process -Id ${n} -ErrorAction SilentlyContinue; if ($p) { try { $p.StartTime.ToUniversalTime().ToString('yyyyMMddHHmmssfff') } catch { '' } } else { 'none' }`)
+    const r = ps(procStartCommand(n))
     const out = r.status === 0 ? String(r.stdout ?? '').trim() : ''
     return out || null
   }

@@ -55,7 +55,7 @@ import { buildClaudeCommand } from './runtime/providers/claude.mjs'
 import { createGitGuard, stripRemoteCredentials } from './runtime/providers/git-guard.mjs'
 import { countHeldFiles, findMissingHeldFiles, recoverOrphanedHolds } from './runtime/providers/codex.mjs'
 import { buildDag, parseDependsOn, shortKey } from './plan-dag.mjs'
-import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, envOnlyStop, fileListConflicts, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, progressedStoryKeys, providerConfig, recordRound, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
+import { REVIEW_PENDING_EXIT, sequentialPolicyFlags, isReviewPendingExit, isStoryLevelStop, worseExit, LOG_PREFIX, shouldArchiveEvidence, evidenceLogKeep, applyIntegrationToManifest, blockedProviderFromExit, conflictFingerprint, downSyncDecision, downSyncRegenerateMap, downSyncSprintPick, engineFlagsFromConfig, envOnlyStop, fileListConflicts, gapApplyWaiting, inheritPlan, integrationGateDecision, integrationGateInvocation, landingResolution, ledgerDayKey, limitNoWorkKeys, limitRefundKeys, lockAction, notifyChannel, orchestratorLadder, parallelHazards, parallelPlanWithWorkers, parseFileList, pickRunnable, procStartCommand, progressedStoryKeys, providerConfig, recordRound, refreshStall, refundUnrun, resolveSprintStatusConflict, roundDidRealWork, shouldContinueLoop, shouldLadderOn, spendBlockNotice, stopBlocked, stopWindowId, stripConflictMarkers, waitAuthMin } from './runner-rules.mjs'
 
 const ENGINE = fileURLToPath(resolveAsf('auto-story-pipeline.mjs'))
 // mockup 단계가 든 배치는 목업 폴더(config mockupGate.mockupsDir · 기본 mockups)를 스토리 커밋에 함께 싣는다 —
@@ -1859,6 +1859,23 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
   return { code: worst, env: envOnlyStop(stops), metrics: { events, workers, quality, tokens } }
 }
 
+/** 반영(gap-apply)이 라운드 경계를 기다리나 — 판정은 runner-rules.gapApplyWaiting. 배치 사이(runQueue)와 라운드 끝(연속 실행 루프)이 함께 쓴다.
+ *  못 읽거나 주인을 확인하지 못하면 null(계속 돈다 · 다음 자리에서 다시 본다). 설정 `gapYield: false` = 끔. */
+function gapWaiting() {
+  if (CFG.gapYield === false) return null
+  try {
+    return gapApplyWaiting({
+      markText: readFileSync(join(STATE_DIR, 'gap-apply.disabled.json'), 'utf8'),
+      lockText: readFileSync(join(STATE_DIR, 'gap-apply.lock'), 'utf8'),
+      cancelled: existsSync(join(STATE_DIR, 'gap-apply.cancel')),
+      ownerAlive: (pid, start) => {
+        const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', procStartCommand(pid)], { encoding: 'utf8', timeout: 30_000, windowsHide: true })
+        return r.status === 0 && r.stdout.trim() === start
+      },
+    })
+  } catch { return null } // 표식·잠금 없음 = 평소
+}
+
 // ⑤ 큐 1개 실행 = 1라운드 — 엔진 배치를 순차로 돌리고 요약을 남긴다.
 //    roundBaseShaForLedger = 라운드 시작 HEAD(진전 원장 재료 — 이 라운드 커밋이 만진 스토리를 센다).
 async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger = '') {
@@ -1934,7 +1951,18 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
       for (const [mo, t] of Object.entries(models)) metricsTokens[p][mo] = { total: (metricsTokens[p][mo]?.total ?? 0) + (t.total ?? 0) }
     }
   }
-  for (const batch of batches) {
+  let yielded = false // 반영에 틈을 내주고 끝낸 라운드 — 안 돈 배치는 아래에서 환불한다
+  for (const [i, batch] of batches.entries()) {
+    // 앞 배치의 착지·통합 게이트·push·매니페스트·잔여물 보존이 다 끝난 자리다(멈춰야 하는 경로는 이미 break 했다). 한 건은 돌고 나서 본다 — 반영이
+    // 이어져도 라운드가 헛돌지 않게. 수동 큐(autoQueueMeta 없음)는 한 번만 소비되므로 끊지 않는다 — 끊으면 남은 배치가 영영 안 돈다.
+    if (autoPlan && !dryRun && autoQueueMeta && results.length > 0) {
+      const gap = gapWaiting()
+      if (gap) {
+        record(`- 반영(gap-apply)이 ${gap.since} 부터 라운드 경계를 기다린다 — 남은 배치 ${batches.length - i}건은 돌리지 않고 러너를 끝내 lock 을 놓는다(반영 뒤 새 러너가 다시 편성한다)`)
+        yielded = true
+        break
+      }
+    }
     const label = batch.label ?? '(무제)'
     const stories = (batch.stories ?? []).join(',')
     if (stories === '') {
@@ -2109,9 +2137,9 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
 
   const worst = results.find((entry) => entry.code !== 0 && !isReviewPendingExit(entry.code)) // 리뷰 대기(exit 8)는 고장이 아니다
 
-  // 조기 종료(STOP) 시 하루 상한 원장 환불 — 미실행 배치가 기록만 남아 이후 슬롯의
+  // 조기 종료(STOP · 반영에 틈을 내줌) 시 하루 상한 원장 환불 — 미실행 배치가 기록만 남아 이후 슬롯의
   // remaining 을 0 으로 만드는 결함 봉쇄(실사고 2026-08-27). 자동 편성 라운드에만 의미가 있다.
-  if (worst && autoPlan && !dryRun && autoQueueMeta) {
+  if ((worst || yielded) && autoPlan && !dryRun && autoQueueMeta) {
     const unrun = batches.flatMap((b) => b.stories ?? []).filter((k) => !ranStories.has(k))
     // exit 5(한도) 환불 확장: 멈춘 배치의 스토리 중 라운드 커밋이 그 스토리 md 를 한 번도 안 만졌으면
     // 실작업 0 이다 — 한도가 원장·비수렴 상한을 공짜로 소모하지 않게 환불한다.
@@ -2183,6 +2211,7 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
   return {
     worstCode: worst ? worst.code : null,
     ranCount: results.length,
+    yielded,
     // 라운드가 끝난 뒤에도 요약에 한 줄 더 남길 수 있게 열어 둔다(공회전 종료 사유).
     note: (message) => { record(message); writeSummary() },
   }
@@ -2318,6 +2347,8 @@ for (let round = 1; ; round++) {
   const baseSha = headSha() // 라운드 전 HEAD — 끝나고 새 커밋이 만진 스토리를 본다(진전 원장)
   const r = await runQueue(sel.path, sel.meta, round, baseSha)
   lastWorst = r.worstCode
+  // 배치 사이에서 반영(gap-apply)에 틈을 내줬다 — 다음 편성을 **시작하지 않고** 끝낸다. 편성부터 하면 원장에 적힌 뒤 러너가 세워져 그 라운드가 환불 없이 남는다(2026-12-24).
+  if (r.yielded) break
   // 공회전 가드 — 라운드가 만든 커밋이 자기 로그뿐이면(또는 커밋 0) 실작업 0 이다. 엔진이
   // state.json skip 으로 전 단계를 건너뛰고 로그만 커밋한 뒤 exit 0 을 내면, 러너는 그걸 「완주」로
   // 세어 같은 편성을 밤새 반복한다(커밋 오염 + 알림 폭주). 모르면 멈추는 쪽이 싸다 — 다음 정시
@@ -2338,6 +2369,12 @@ for (let round = 1; ; round++) {
     } else if (r.worstCode == null && r.ranCount > 0 && START_DATE !== today()) {
       console.log('자정 경과 — 루프를 끝내고 다음 슬롯에 넘긴다(날짜 고정 가드)')
     }
+    break
+  }
+  // 마지막 배치 도중(또는 배치 1건짜리 라운드에서) 기다리기 시작한 반영은 배치 사이 확인이 못 본다 — 이어 돌 라운드만, 경계 줄을 찍고 편성하기 **전에** 한 번 더 본다.
+  const gap = gapWaiting()
+  if (gap) {
+    r.note(`- 반영(gap-apply)이 ${gap.since} 부터 라운드 경계를 기다린다 — 다음 라운드를 편성하지 않고 러너를 끝내 lock 을 놓는다(반영 뒤 새 러너가 다시 편성한다)`)
     break
   }
   softStopStreak = isStoryLevelStop(r.worstCode) ? softStopStreak + 1 : 0
