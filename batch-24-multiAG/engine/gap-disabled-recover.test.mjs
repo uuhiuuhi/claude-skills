@@ -25,6 +25,9 @@ describe('disabledTaskAction — 예약 꺼짐 판정', () => {
   })
   it('경계 대기 중 죽은 gap-apply(원래 켜짐) → 바로 되살린다', () => {
     assert.equal(disabledTaskAction({ taskState: 'Disabled', marker: m('waiting'), disabledForMin: 0 }).action, 'restore')
+    // 예약을 되살리다 죽은 것(restoring)도 같다 — 원래 꺼져 있었으면 여전히 되살리지 않는다
+    assert.equal(disabledTaskAction({ taskState: 'Disabled', marker: { ...m('waiting'), restoring: true }, disabledForMin: 0 }).action, 'restore')
+    assert.equal(disabledTaskAction({ taskState: 'Disabled', marker: { ...m('waiting', 'False'), restoring: true }, disabledForMin: 60 }).action, 'alert')
   })
   it('적용 중·사람 확인 필요·원래 꺼짐·표식 없음 → 60분 뒤 경보(되살리지 않음)', () => {
     for (const marker of [m('applying'), m('human'), m('waiting', 'False'), null]) {

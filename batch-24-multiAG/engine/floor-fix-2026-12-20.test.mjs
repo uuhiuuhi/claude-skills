@@ -142,6 +142,7 @@ describe('gap-apply 복구 순서·표식 검증(가짜 스케줄러)', { skip: 
     writeFileSync(join(t.root, 'fail-enable'), '')
     const c = t.run()
     await waitFor(() => readFileSync(t.log, 'utf8').includes('예약 끔(확인)'))
+    assert.ok(!('restoring' in JSON.parse(readFileSync(t.mark, 'utf8'))), '경계를 기다리는 표식에는 복구 칸이 없다')
     writeFileSync(join(t.state, 'gap-apply.cancel'), '')
     const code = await new Promise((r) => c.once('exit', r))
     assert.equal(code, 3, '재개를 확인하지 못하면 종료 코드 3')
@@ -149,6 +150,7 @@ describe('gap-apply 복구 순서·표식 검증(가짜 스케줄러)', { skip: 
     assert.equal(readFileSync(t.taskFile, 'utf8').trim(), 'False')
     const mk = JSON.parse(readFileSync(t.mark, 'utf8'))
     assert.equal(mk.phase, 'waiting'); assert.equal(mk.orig, 'True')
+    assert.equal(mk.restoring, true, '복구 중 표식 — 새 러너가 틈을 내주지 않는다(gapApplyWaiting)')
   })
   it('켜기 성공이면 그때 표식을 지운다', { timeout: 60000 }, async () => {
     const t = stubRunner('gap-enable-ok')
