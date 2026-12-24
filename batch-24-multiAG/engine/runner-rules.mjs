@@ -388,6 +388,26 @@ export function disabledTaskAction({ taskState, marker = null, ownerAlive = fals
   return { action: 'alert', reason: `예약이 ${Math.round(disabledForMin)}분째 꺼져 있고 살아 있는 주체가 없음(${why})` }
 }
 
+/** 프로세스 시작 시각을 묻는 PowerShell 글(UTC · yyyyMMddHHmmssfff · gap-apply.sh 의 proc_start 와 같은 형식) — 'none' = 그 pid 없음 · 빈 값 = 조회 실패. */
+export const procStartCommand = (pid) => `$p = Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue; if ($p) { try { $p.StartTime.ToUniversalTime().ToString('yyyyMMddHHmmssfff') } catch { '' } } else { 'none' }`
+
+/** 반영(gap-apply)이 라운드 경계를 기다리는 중인가(2026-12-24 · 한 라운드 7~17배치라 대기 중앙값 2.5~8.5시간 · 최장 20시간) — 참이면 러너가 배치 사이·라운드 끝에서 슬롯을 끝낸다.
+ *  표식(gap-apply.disabled.json)이 waiting · 시한 전 · 잠금(gap-apply.lock)의 주인이 표식과 같음(pid + 시작 시각) · 그 주인이 살아 있음 — 전부일 때만.
+ *  내주지 않는 경우: 취소 파일이 있음(cancelled) · 예약을 되살리는 중(표식 restoring — phase 는 감시자 복구를 위해 waiting 그대로다 · 칸이 없으면 옛 표식 = 대기 중) ·
+ *  예약이 원래 꺼져 있었음(orig ≠ True — gap-apply 가 취소되거나 죽으면 러너를 되살릴 주체가 없다).
+ *  깨졌거나 모르는 모양이면 null = 종전대로 계속 돈다. ownerAlive(pid, start) 는 비싼 조회라 나머지가 다 맞을 때만 한 번 부른다.
+ *  @returns {{since:string}|null} since = 대기 시작 시각(표식의 at) */
+export function gapApplyWaiting({ markText, lockText, cancelled = false, ownerAlive, now = Date.now() } = {}) {
+  try {
+    const m = JSON.parse(markText)
+    if (cancelled || m.phase !== 'waiting' || m.restoring || m.orig !== 'True') return null
+    if (!/^[1-9]\d*$/.test(m.winpid) || !/^\d{17}$/.test(m.start) || !(Date.parse(m.deadline) > now)) return null
+    const lock = String(lockText).trim()
+    if (lock.split(/\s+/)[0] !== String(m.winpid) || /(?:^|\s)st=(\S+)/.exec(lock)?.[1] !== m.start) return null
+    return ownerAlive(m.winpid, m.start) === true ? { since: String(m.at ?? '?') } : null
+  } catch { return null }
+}
+
 /** 되살린 뒤 예약 상태 확인(2026-12-20) — `"<State>|<Settings.Enabled>"` 한 줄을 받는다. 종전엔 `!== 'Disabled'` 라
  *  상태 조회가 빈 값(실패)이어도 「켜짐 확인」으로 보고 표식을 지웠다. 이제 Enabled=True 이고 State 가 Ready/Running 일 때만 ok. */
 export function taskRestored(out) {

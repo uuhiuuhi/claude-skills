@@ -132,9 +132,10 @@ MYSTART="$(proc_start "$MYPID")"
 # 자기 시작 시각을 못 읽으면 잠금·표식에 주인을 정확히 남길 수 없다 — 아무것도 하지 않고 끝낸다(4·5차 교차 검토)
 case "$MYSTART" in ''|none) echo "자기 프로세스 시작 시각을 읽지 못함(pid $MYPID) — 아무것도 하지 않음(잠시 뒤 다시)"; exit 2 ;; esac
 mark_field() { sed -n "s/.*\"$1\":\"\\{0,1\\}\\([^\",}]*\\).*/\\1/p" "$MARK" 2>/dev/null | head -1; }
-write_mark() {   # $1 = 단계(waiting / applying / human / hold)
+# restoring = 경계를 기다리는 것이 아니라 예약을 되살리는 중(2026-12-24) — 단계는 waiting 그대로라 감시자 복구는 종전과 같고, 새로 뜬 러너만 이 칸을 보고 틈을 내주지 않는다.
+write_mark() {   # $1 = 단계(waiting / applying / human / hold) · $2 = restoring(선택)
   local dl; dl="$(date -d "+$((WAIT_MIN + 60)) minutes" '+%FT%T%z' 2>/dev/null || true)"
-  printf '{"winpid":%s,"start":"%s","orig":"%s","phase":"%s","at":"%s","deadline":"%s"}\n' "$MYPID" "$MYSTART" "$ORIG" "$1" "$(date '+%FT%T%z')" "$dl" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
+  printf '{"winpid":%s,"start":"%s","orig":"%s","phase":"%s","at":"%s","deadline":"%s"%s}\n' "$MYPID" "$MYSTART" "$ORIG" "$1" "$(date '+%FT%T%z')" "$dl" "${2:+,\"$2\":true}" > "$MARK.tmp" && mv -f "$MARK.tmp" "$MARK"
 }
 
 # ── 유지보수 잠금: 같은 러너에 둘이 동시에 끼어들지 않는다 ─────────────────────────────────
@@ -202,7 +203,7 @@ restore_task_body() {
   # 여기 오면 작업 트리는 확인된 상태다(무접촉 · 커밋 끝 · 되돌림 확인) — 켜기 전에 표식을 waiting 으로 돌려 둔다.
   # 켜기가 실패해 이 셸이 끝나면 감시자가 다음 회차에 되살린다(종전: applying 이 남아 경보만).
   local handed=1
-  if [ -f "$MARK" ]; then write_mark waiting || write_mark waiting || { handed=0; say "⚠ 표식을 waiting 으로 돌리지 못함(지금 $(mark_field phase)) — 켜기가 실패하면 감시자는 경보만 한다"; }; fi
+  if [ -f "$MARK" ]; then write_mark waiting restoring || write_mark waiting restoring || { handed=0; say "⚠ 표식을 waiting 으로 돌리지 못함(지금 $(mark_field phase)) — 켜기가 실패하면 감시자는 경보만 한다"; }; fi
   local i now
   for i in 1 2 3; do
     psx "Enable-ScheduledTask -TaskName '$TASK' | Out-Null; Start-ScheduledTask -TaskName '$TASK'" >/dev/null 2>&1 || true
@@ -254,6 +255,9 @@ for i in $(seq 1 $((WAIT_MIN * 12))); do
   sleep 5
 done
 if [ "$hit" -eq 0 ]; then say "${WAIT_MIN}분 경과 — 적용 생략(라운드가 더 길다 · 다시 걸 것)"; exit 1; fi
+# 러너가 스스로 끝난 경우의 안정 대기는 applying 을 쓰기 **전에** 한다 — 아직 작업 트리 무접촉이라 여기서 죽어도 표식 waiting 이 남아 감시자가 되살린다(2026-12-24).
+[ "$hit" -ne 1 ] || { say "lock 없음(러너 종료) — 바로 진행"; sleep 8; }
+if [ -f "$CANCEL" ]; then say "취소 — 아무것도 하지 않음"; exit 0; fi   # 안정 대기 사이에 들어온 취소
 own_mlock || { say "🔴 유지보수 잠금을 잃음 — 적용하지 않는다"; exit 3; }
 write_mark applying || { say "적용 표식을 쓰지 못함 — 적용하지 않는다(러너 트리 무접촉 · 재개)"; exit 1; }
 # 여기부터 커밋·되돌림 확인까지 종료 신호(창 닫힘 SIGHUP·SIGTERM·Ctrl+C)를 받으면 작업 트리 상태를 모르므로 재개하지 않는다(교차 검토).
@@ -294,8 +298,7 @@ if [ "$hit" -eq 2 ]; then
   sleep 10; ledger_commit; sleep 5; ledger_commit
   if [ -f "$LOCK" ]; then rm -f "$LOCK"; say "lock 제거"; fi
 else
-  say "lock 없음(러너 종료) — 바로 진행"
-  sleep 8; ledger_commit
+  ledger_commit
 fi
 if [ "$HOLD" -eq 1 ]; then
   RESUME=0
