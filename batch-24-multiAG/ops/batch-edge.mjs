@@ -30,7 +30,7 @@ const msOf = (s) => Date.parse(s.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)
  *  조회 -Parent <run-night pid> → 본체와 직계 자식을 「row pid ppid 시작(UTC) 이름 명령줄base64」 로, 끝에 end.
  *  종료 -Kill <pid> -Start <시작> -MaxAge <초> → 핸들을 쥔 채 마지막 확인을 하고 75 로 끝낸 뒤 자손을 치운다. 첫 줄 = killed(끝냄) · gone(이미 없음) · fail ·
  *    stop cancel/lock/runner/age/worked/deadline(하지 않음) · busy git(깃을 끊으면 index.lock 이 남는다) · busy hold(Codex 단계가 .env 류를 임시 폴더 <자식 pid>-* 로 옮겨 둔 동안 — 죽이면 돌아오지 않는다).
- *    이어서 끝낸 자손마다 「killed pid 이름」 · 끝낸 뒤 옮긴 파일이 보이면 「hold」 · 「left pid:시작,…」. -Check 는 종료 없이 다시 조회한다. */
+ *    끝내기 바로 앞에 「tree pid:시작,…」(그때의 자식과 자손 — 뒤 답을 못 받아도 이것으로 다시 찾는다) · 이어서 끝낸 자손마다 「killed pid 이름」 · 끝낸 뒤 옮긴 파일이 보이면 「hold」 · 「left pid:시작,…」. -Check 는 종료 없이 다시 조회한다. */
 function callPs(state, args, token = '', runner = '') {
   const holds = [...new Set([tmpdir(), join(process.env.LOCALAPPDATA ?? tmpdir(), 'Temp')])].map((t) => join(t, 'auto-story-codex-env-hold'))
   const env = { ...process.env, EDGE_CANCEL: join(state, 'gap-apply.cancel'), EDGE_MLOCK: join(state, 'gap-apply.lock'), EDGE_RUNLOCK: join(state, 'runner.lock'), EDGE_TOKEN: token, EDGE_HOLD: holds.join('|'), EDGE_RUNNER: runner }
@@ -50,11 +50,11 @@ function look(ps, state, pid) {
 }
 const id = (r) => `${r.pid} ${r.start}`
 // 빈 목록도 반드시 "left " 응답이 있어야 한다. 답이 없거나 형식이 다르면 불명(null).
-function leftOf(lines) {
-  const rows = lines.filter((l) => l.startsWith('left '))
+function leftOf(lines, tag = 'left ') {
+  const rows = lines.filter((l) => l.startsWith(tag))
   if (rows.length !== 1) return null
-  if (rows[0] === 'left ') return []
-  const pairs = rows[0].slice(5).split(',')
+  if (rows[0] === tag) return []
+  const pairs = rows[0].slice(tag.length).split(',')
   if (!pairs.every((p) => /^[1-9]\d*:\d{17}$/.test(p))) return null
   return pairs.map((p) => { const [pid, start] = p.split(':'); return { pid: Number(pid), start } })
 }
@@ -149,7 +149,8 @@ export function tick({ state, runner, ps = callPs, clock = Date.now, busy = work
 
     const hit = { phase: 'asking', story, label: batch.label, pid: kid.pid, start: kid.start, before, parent: run.pid, runStart: run.start, left: null }
     put(hitFile(state), [...hits, hit])   // 끝내기 전에 의도를 남긴다 — 답을 받은 것만 확정으로 바꾼다
-    const text = ps(state, ['-Parent', run.pid, '-Kill', kid.pid, '-Start', kid.start, '-MaxAge', FRESH_S], st.token ?? '', runner), got = text.split(/\r?\n/)
+    const text = ps(state, ['-Parent', run.pid, '-Kill', kid.pid, '-Start', kid.start, '-MaxAge', FRESH_S], st.token ?? '', runner), said = text.split(/\r?\n/), got = said.filter((l) => !l.startsWith('tree '))
+    hit.tree = leftOf(said, 'tree ') ?? []   // 이 줄이 없으면 끝내기까지 가지 않은 것
     const discard = () => hits.length ? put(hitFile(state), hits) : rmSync(hitFile(state), { force: true })
     if (/^(gone|fail|stop (cancel|lock|runner|age|worked|deadline)|busy (git|hold))$/.test(got[0])) {
       discard()
@@ -163,6 +164,7 @@ export function tick({ state, runner, ps = callPs, clock = Date.now, busy = work
     if (got[0] !== `killed ${kid.pid} node.exe`) {
       const again = look(ps, state, run.pid)
       if (again?.run && id(again.run) === st.run && again.kids.some((k) => id(k) === id(kid))) return discard()
+      put(hitFile(state), [...hits, hit])
       return out.push(`⚠ 되물리기의 답을 받지 못함(${story} · pid ${kid.pid}) — 러너가 멈추면 남은 프로세스를 다시 확인한다`)
     }
     const left = leftOf(got), rest = got.slice(1).map((l) => /^killed (\d+ \S+)/.exec(l)?.[1]).filter(Boolean)
@@ -242,7 +244,8 @@ function confirm(state, ps) {
     if (!h.parent || !h.runStart || !h.pid || !h.start) return '프로세스 확인 불가'
     const args = ['-Parent', h.parent, '-Check', h.pid, '-Start', h.start]
     if (h.left === null) args.push('-RunStart', h.runStart)
-    else args.push('-LeftIds', h.left.map((p) => `${p.pid}:${p.start}`).join(','))
+    const ids = (h.left ?? h.tree ?? []).map((p) => `${p.pid}:${p.start}`).join(',')
+    if (ids) args.push('-LeftIds', ids)
     const lines = ps(state, args).split(/\r?\n/)
     if (lines.includes('hold')) { h.hold = true; put(path, hits); return '민감 파일 복원 여부를 사람이 확인해야 함' }
     const left = leftOf(lines)

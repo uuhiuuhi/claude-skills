@@ -82,15 +82,19 @@ $child = Open-Exact $Kill $Start
 if (-not $child) { 'gone'; exit 0 }
 Add-Below
 if (-not $script:live[$Kill] -or $script:live[$Kill].P -ne $Parent) { 'gone'; exit 0 }
+function Worked {
+  $dirty = Git-Output 'status --porcelain --untracked-files=no -- . ":(exclude,top)_bmad-output/implementation-artifacts/auto-pipeline-logs/**"'
+  return $dirty -or (Stamp (Get-Item -LiteralPath $head -Force).LastWriteTimeUtc) -ge $Start
+}
 # Last checks, with the handle held. Re-read locks after git has finished.
 try {
   if (!$env:EDGE_RUNNER) { throw 'no runner' }
   $head, $index = (Git-Output 'rev-parse --path-format=absolute --git-path logs/HEAD --git-path index.lock').Trim() -split '\r?\n'
   if (!$index) { throw 'no index path' }
-  $dirty = Git-Output 'status --porcelain --untracked-files=no -- . ":(exclude,top)_bmad-output/implementation-artifacts/auto-pipeline-logs/**"'
-  $worked = $dirty -or (Stamp (Get-Item -LiteralPath $head -Force).LastWriteTimeUtc) -ge $Start
+  $worked = Worked
+  # The child may have started its own git during ours, and may write files during the process query: look at both again.
+  if (!$worked) { Add-Below; $worked = Worked }
 } catch { 'stop worked'; exit 0 }
-Add-Below   # our git calls took time: the child may have started its own git meanwhile
 $lock = try { Get-Content -LiteralPath $env:EDGE_RUNLOCK -Raw | ConvertFrom-Json } catch { $null }
 $line = try { ([string](Get-Content -LiteralPath $env:EDGE_MLOCK -Raw)).Trim() } catch { '' }
 if (Test-Path -LiteralPath $env:EDGE_CANCEL) { 'stop cancel'; exit 0 }
@@ -102,6 +106,7 @@ if ($worked) { 'stop worked'; exit 0 }
 if (((Get-Date).ToUniversalTime() - $child.StartTime.ToUniversalTime()).TotalSeconds -gt $MaxAge) { 'stop age'; exit 0 }
 if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$env:EDGE_DEADLINE) { 'stop deadline'; exit 0 }
 if (Test-Path -LiteralPath $index) { 'busy git'; exit 0 }
+"tree $((Remaining) -join ',')"
 if (-not [BatchEdge.Native]::TerminateProcess($child.Handle, 75)) { 'fail'; exit 0 }
 "killed $Kill node.exe"
 $done = @{ $Kill = $true }

@@ -37,15 +37,15 @@ function sim({ batches = [['A', ['2-1-a']], ['B', ['2-2-b']], ['C', ['2-3-c']]],
     child: (story, { ageMs = 1000, stages = 'dev', dir = runner, flags = '--commit --branch auto/x' } = {}) => { const p = { pid: ++t.pid, ppid: 100, start: stamp(t.now - ageMs), cmd: `"node" ${dir}\\tools\\auto\\runtime\\auto-story-pipeline.mjs --stories ${story} --stages ${stages} ${flags}` }; t.procs.push(p); return p },
     end: (...ps) => { t.procs = t.procs.filter((p) => !ps.includes(p)) },
     ps: (_, args, token) => {
-      if (args.includes('-Check')) return t.check ?? ''
+      if (args.includes('-Check')) { t.checked = args.join(' '); return t.check ?? '' }
       const kill = args.indexOf('-Kill')
       if (kill < 0) { t.lists++; return [...t.procs.map((p) => `row ${p.pid} ${p.ppid} ${p.start} node.exe ${Buffer.from(p.cmd).toString('base64')}`), 'end', ''].join('\r\n') }
       assert.equal(token, 'T'); assert.deepEqual(t.hits().map((h) => h.phase).at(-1), 'asking', '끝내기 전에 의도가 남아 있다')
       const p = t.procs.find((x) => x.pid === args[kill + 1] && x.start === args[args.indexOf('-Start') + 1])
       const said = t.answer ?? (p ? 'killed' : 'gone')
-      if (said !== 'killed') { if (t.lost) t.end(p); return said && `${said}\r\n` }
+      if (said !== 'killed') { if (t.lost) t.end(p); return (t.tree ? `tree ${t.tree}\r\n` : '') + (said && `${said}\r\n`) }
       t.end(p); t.kills.push(p.pid)
-      return `killed ${p.pid} node.exe\r\nkilled 999 claude.exe\r\n` + (t.partial ? '' : `left ${t.left ?? ''}\r\n`)
+      return (t.tree ? `tree ${t.tree}\r\n` : '') + `killed ${p.pid} node.exe\r\nkilled 999 claude.exe\r\n` + (t.partial ? '' : `left ${t.left ?? ''}\r\n`)
     },
     start: () => start({ state, ps: t.ps }).join('\n'),
     tick: () => { t.now += 5000; return tick({ state, runner, ps: t.ps, clock: () => t.now, busy: () => t.worked }).join('\n') },
@@ -160,6 +160,13 @@ describe('[batchEdge] 되물릴지 판단', () => {
     assert.equal(t.alive()[0], 3); assert.equal(t.hits()[0].left, null)
     rmSync(t.at('runner.lock')); t.start(); assert.equal(t.hits()[0].left, null)
     assert.equal(t.alive()[0], 3)
+  })
+  it('답이 끊겨도 끝내기 직전에 본 자손을 기억해 다시 찾는다 — 중간 부모가 죽은 손자를 놓치지 않는다', () => {
+    for (const cut of ['partial', 'lost']) {
+      const t = sim(), kin = `102:${stamp(T0)},999:${stamp(T0)}`; t.tree = kin; t[cut] = true; if (cut === 'lost') t.answer = ''
+      edge(t); assert.match(t.tick(), /남은 프로세스를 다시 확인한다/); assert.equal(t.hits()[0].left, null)
+      t.check = `left 999:${stamp(T0)}\r\n`; assert.equal(t.alive()[0], 3, cut); assert.ok(t.checked.endsWith(`-LeftIds ${kin}`), t.checked)
+    }
   })
   it('사람이 남은 것을 치운 뒤의 재요청은 start 가 다시 조회해 풀고 되물릴 수 있다 — 못 풀면 종전대로 막는다', () => {
     for (const [check, kills] of [['left \r\n', 2], [`left 999:${stamp(T0)}\r\n`, 1]]) {
@@ -447,7 +454,8 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     const check = (...args) => ps('-Check', String(child.pid), '-Start', at, ...args)[0]
     assert.equal(check('-RunStart', parentStart), 'running')
     assert.ok(check().includes(`${child.pid}:${at}`))
-    const kill = (start = at, age = 600) => ps('-Kill', String(child.pid), '-Start', start, '-MaxAge', String(age))[0]
+    let tree
+    const kill = (start = at, age = 600) => { const l = ps('-Kill', String(child.pid), '-Start', start, '-MaxAge', String(age)); tree = l.find((x) => x.startsWith('tree ')); return l.filter((x) => x !== tree)[0] }
     assert.equal(kill('20200101000000000'), 'gone')
     writeFileSync(env.EDGE_CANCEL, ''); assert.equal(kill(), 'stop cancel'); rmSync(env.EDGE_CANCEL)
     writeFileSync(env.EDGE_MLOCK, '9 b st=3\n'); assert.equal(kill(), 'stop lock'); writeFileSync(env.EDGE_MLOCK, '1 a st=2\n')
@@ -455,9 +463,9 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     assert.equal(kill(), 'busy git'); child.stdin.write('x'); await until(() => said.includes('quiet'), '깃 끝')
     const index = join(env.EDGE_RUNNER, '.git', 'index.lock'); writeFileSync(index, ''); assert.equal(kill(), 'busy git'); rmSync(index)
     mkdirSync(join(hold, `${child.pid}-1`)); assert.equal(kill(), 'busy hold'); rmSync(join(hold, `${child.pid}-1`), { recursive: true })
-    assert.equal(kill(at, 1), 'stop age'); assert.equal(child.exitCode, null)
+    assert.equal(kill(at, 1), 'stop age'); assert.equal(child.exitCode, null); assert.equal(tree, undefined, '끝내기로 정하기 전에는 찍지 않는다')
     const end = new Promise((r) => child.on('exit', r))
-    assert.equal(kill(), `killed ${child.pid} node.exe`); assert.equal(await end, 75)
+    assert.equal(kill(), `killed ${child.pid} node.exe`); assert.equal(await end, 75); assert.ok(tree.includes(`${child.pid}:${at}`))
     assert.equal(check('-RunStart', '20200101000000000'), 'left')
     assert.equal(check('-LeftIds', `${process.pid}:20200101000000000`), 'left', '재사용된 pid는 남은 자손이 아니다')
   })
