@@ -79,7 +79,7 @@ export function classifyQaFailure(logText) {
 /** 실패한 시험·단언·커버리지 미달을 알리는 줄(줄 머리에서만 — 통과한 시험의 제목에 든 같은 말은 세지 않는다). */
 const FAILED_LINE = /^[ \t]*(?:FAIL[ \t]|[×✗✖][ \t]|not ok\b|(?:Assertion|Snapshot)Error\b|(?:ℹ|#) fail [1-9]|⎯+[ \t]*Failed\b)|Coverage for .* does not meet/m
 /** 요약·다른 도구의 실패 줄 — Vitest 요약/파일 줄의 N failed · 잡히지 않은 오류·못 뜬 일꾼 · unittest·pytest · TypeScript · ESLint · 빌드 · 던져진 오류. */
-const FAILED_SUMMARY = /^[ \t]*(?:Test Files|Tests)[ \t]+(?:.*\D)?[1-9]\d* failed\b|\|[ \t]*[1-9]\d* failed\)|^[ \t]*(?:FAIL|ERROR|FAILED)(?::| \()|^FAILED[ \t]|⎯[ \t]*Unhandled |\[vitest-pool\]|\berror during build\b|^[ \t]*(?:Uncaught )?(?:Type|Reference|Syntax|Range)Error: |^Traceback \(most recent|\berror TS\d{4}\b|\([1-9]\d* errors?\b/m
+const FAILED_SUMMARY = /^[ \t]*(?:Test Files|Tests)[ \t]+(?:.*\D)?[1-9]\d* failed\b|\|[ \t]*[1-9]\d* failed\)|^[ \t]*(?:FAIL|ERROR|FAILED)(?::| \()|^FAILED[ \t]|⎯[ \t]*Unhandled |\[vitest-pool\]|\berror during build\b|\bbuild failed\b|^[ \t]*(?:Uncaught )?\w*Error: |^Traceback \(most recent|\berror TS\d{4}\b|\([1-9]\d* errors?\b/im
 /** 끊긴 검사의 출력에 이미 실패가 찍혔는가(2026-12-24 BarosOne 12-6) — 애매하면 true(= 종전대로 코드 실패). */
 export const showsFailure = (output) => { const text = norm(output ?? ''); return FAILED_LINE.test(text) || FAILED_SUMMARY.test(text) }
 

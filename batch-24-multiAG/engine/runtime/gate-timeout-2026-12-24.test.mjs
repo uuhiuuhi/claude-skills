@@ -21,7 +21,7 @@ describe('[검사 시간 초과] 끊긴 것뿐일 때만 코드 실패가 아니
   it('실패 — 끊기기 전에 실패가 찍혔으면 코드 실패다(TAP·Vitest·unittest·pytest·TypeScript·ESLint)', () => {
     for (const line of ['not ok 3 - 달력', ' FAIL  tests/a.test.ts > 달력', ' × tests/a.test.ts > 달력 3ms', '\u001b[31m ❯ tests/a.test.ts (5 tests | 1 failed) 3ms\u001b[39m', '      Tests  1 failed | 4 passed (5)', 'FAIL: test_x (test_a.T)',
       'ERROR: test_x (test_a.T)', 'FAILED tests/test_a.py::test_x', 'src/a.ts(3,1): error TS2322: x', '✖ 2 problems (1 error, 1 warning)', 'AssertionError: 1 != 2',
-      '⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯', 'TypeError: x is not a function', 'error during build:', 'Traceback (most recent call last):', 'Error: [vitest-pool]: Failed to start forks worker for test files C:/x/a.test.ts.']) {
+      '⎯⎯⎯⎯ Unhandled Rejection ⎯⎯⎯⎯', 'TypeError: x is not a function', 'error during build:', 'Build failed in 3.2s', 'Error: config load failed', 'Traceback (most recent call last):', 'Error: [vitest-pool]: Failed to start forks worker for test files C:/x/a.test.ts.']) {
       assert.equal(showsFailure(TAP + line + '\n'), true, line)
       assert.equal(timeoutOnlyFailure(policy([unit({ output: TAP + line + '\n' })])), null, line)
     }

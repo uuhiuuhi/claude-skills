@@ -1396,8 +1396,8 @@ function runClaude(stage, story, variant = null) {
   // 판정 정본 = providers/git-guard.mjs isGuardBlocked — shim 종료 코드 + **stderr 의 줄 시작** 프리픽스만 본다.
   // stdout 부분 문자열 검색은 2026-09-21 낮 오탐의 원인이었다(리뷰어가 옛 로그 파일을 읽어 출력하자 exit 0 인데 STOP).
   const guardBlocked = isGuardBlocked({ code, stderr: res.stderr }, guard);
+  const localAfter = localGitFingerprint(); // 원격을 다시 읽는 동안(최대 8분) 다른 창이 낸 커밋이 섞이지 않게 먼저 뜬다
   const remoteAfter = remoteHeadsAfter(remoteBefore);
-  const localAfter = localGitFingerprint();
   const remoteChanged = remoteMoved(remoteBefore, remoteAfter);
   if (guardBlocked || remoteChanged || localBefore !== localAfter) {
     const why = [
