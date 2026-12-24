@@ -155,7 +155,8 @@ describe('gap-queue run — 끝난 요청 판정', SKIP, () => {
     const t = setup([SKIPPED, ok('aaaaaaa'), ok('bbbbbbb'), ok('ccccccc')])
     await t.add('a', '--batch-edge', '--add', 'docs'); await t.add('b')
     assert.equal((await t.q('add', '--id', 'x', '--script', t.at('apply.sh'), '--msg', '--batch-edge', '문구')).code, 2, '값 자리의 글자는 스위치가 아니다')
-    assert.deepEqual(t.items().map((i) => i.batchEdge), [true, false])
+    assert.equal(t.item('a').batchEdge, true)
+    assert.deepEqual(Object.keys(t.item('b')), ['id', 'script', 'msg', 'add', 'waitMin', 'engineCanonical', 'status', 'addedAt'])
     t.write([...t.items(), { ...running(t, 'c'), status: 'waiting' }])
     assert.equal((await t.q('run')).code, 0)
     const s = fwd(t.at('apply.sh')), a = ['--go', s, 'chore: a', '--wait-min', '1440', '--add', 'docs', '--batch-edge']

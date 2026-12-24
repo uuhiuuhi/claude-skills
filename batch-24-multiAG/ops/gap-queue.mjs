@@ -279,7 +279,7 @@ const COMMANDS = {
     let running = false, n = 0
     withQueue((items) => {
       if (items.some((i) => i.id === id)) throw new Stop(2, `같은 id 가 이미 있습니다: ${id}`)
-      n = items.push({ id, script, msg: o.msg, add: o.add ?? null, waitMin: Number(waitMin), engineCanonical, batchEdge: o['batch-edge'] === true, status: 'waiting', addedAt: new Date().toISOString() })
+      n = items.push({ id, script, msg: o.msg, add: o.add ?? null, waitMin: Number(waitMin), engineCanonical, ...(o['batch-edge'] && { batchEdge: true }), status: 'waiting', addedAt: new Date().toISOString() })
       running = existsSync(RUNLOCK) && !lockDead(RUNLOCK, RUN_QUIET_MS)
     })
     console.log(`줄 ${n}번째에 넣음 — ${id} · ${running ? '도는 run 이 차례대로 집어 간다' : 'run 이 돌고 있지 않다 — gap-queue.sh run 을 백그라운드로 띄울 것'}`)

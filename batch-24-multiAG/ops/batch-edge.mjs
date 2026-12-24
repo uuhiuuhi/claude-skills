@@ -29,11 +29,11 @@ const msOf = (s) => Date.parse(s.replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)
 /** batch-edge.ps1 부르기(그 파일은 ASCII 만 — PowerShell 5.1 이 BOM 없는 한글 주석을 잘못 읽어 줄이 깨진다).
  *  조회 -Parent <run-night pid> → 본체와 직계 자식을 「row pid ppid 시작(UTC) 이름 명령줄base64」 로, 끝에 end.
  *  종료 -Kill <pid> -Start <시작> -MaxAge <초> → 핸들을 쥔 채 마지막 확인을 하고 75 로 끝낸 뒤 자손을 치운다. 첫 줄 = killed(끝냄) · gone(이미 없음) · fail ·
- *    stop cancel/lock/runner/age(하지 않음) · busy git(깃을 끊으면 index.lock 이 남는다) · busy hold(Codex 단계가 .env 류를 임시 폴더 <자식 pid>-* 로 옮겨 둔 동안 — 죽이면 돌아오지 않는다).
- *    이어서 끝낸 자손마다 「killed pid 이름」 · 「left 남은 pid,…」 · 끝낸 뒤 옮긴 파일이 보이면 「hold」. */
-function callPs(state, args, token = '') {
+ *    stop cancel/lock/runner/age/worked/deadline(하지 않음) · busy git(깃을 끊으면 index.lock 이 남는다) · busy hold(Codex 단계가 .env 류를 임시 폴더 <자식 pid>-* 로 옮겨 둔 동안 — 죽이면 돌아오지 않는다).
+ *    이어서 끝낸 자손마다 「killed pid 이름」 · 끝낸 뒤 옮긴 파일이 보이면 「hold」 · 「left pid:시작,…」. -Check 는 종료 없이 다시 조회한다. */
+function callPs(state, args, token = '', runner = '') {
   const holds = [...new Set([tmpdir(), join(process.env.LOCALAPPDATA ?? tmpdir(), 'Temp')])].map((t) => join(t, 'auto-story-codex-env-hold'))
-  const env = { ...process.env, EDGE_CANCEL: join(state, 'gap-apply.cancel'), EDGE_MLOCK: join(state, 'gap-apply.lock'), EDGE_RUNLOCK: join(state, 'runner.lock'), EDGE_TOKEN: token, EDGE_HOLD: holds.join('|') }
+  const env = { ...process.env, EDGE_CANCEL: join(state, 'gap-apply.cancel'), EDGE_MLOCK: join(state, 'gap-apply.lock'), EDGE_RUNLOCK: join(state, 'runner.lock'), EDGE_TOKEN: token, EDGE_HOLD: holds.join('|'), EDGE_RUNNER: runner }
   const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', fileURLToPath(new URL('./batch-edge.ps1', import.meta.url)), ...args.map(String)], { encoding: 'utf8', env, timeout: 120_000, windowsHide: true })
   return r.stdout ?? ''
 }
@@ -49,6 +49,17 @@ function look(ps, state, pid) {
   return { run, kids: rows.filter((r) => run && r.ppid === pid && r.start >= run.start && /auto-story-pipeline\.mjs/.test(r.cmd)) }
 }
 const id = (r) => `${r.pid} ${r.start}`
+// 빈 목록도 반드시 "left " 응답이 있어야 한다. 답이 없거나 형식이 다르면 불명(null).
+function leftOf(lines) {
+  const rows = lines.filter((l) => l.startsWith('left '))
+  if (rows.length !== 1) return null
+  if (rows[0] === 'left ') return []
+  const pairs = rows[0].slice(5).split(',')
+  if (!pairs.every((p) => /^[1-9]\d*:\d{17}$/.test(p))) return null
+  return pairs.map((p) => { const [pid, start] = p.split(':'); return { pid: Number(pid), start } })
+}
+// runStart 없는 앞 판은 답을 못 받은 때도 빈 배열을 썼다. 사람이 확인할 때까지 보존한다.
+const pending = (h) => !h.runStart || h.hold || !Array.isArray(h.left) || h.left.length > 0
 
 /** slots.log 에서 지난번 뒤로 늘어난 온전한 줄만 — 새 머리줄의 라벨들(병렬 시도는 빈 라벨) · 라운드 경계 줄이 있었나(그 앞의 머리줄은 버린다). */
 function grow(st, path) {
@@ -84,6 +95,7 @@ function worked(runner, start) {
 }
 
 export function start({ state, ps = callPs }) {
+  if (existsSync(hitFile(state))) confirm(state, ps)   // 사람이 치운 뒤의 재요청 — 풀리지 않으면 refund 가 경고하고 되물리기만 막힌다
   const out = refund({ state })   // 앞 요청이 남긴 되물림 기록 — 러너가 멈춰 있으면 지금 정리하고, 돌고 있으면 이어받는다
   const offset = orNull(() => statSync(join(state, 'slots.log')).size) ?? 0   // 자식 조회보다 먼저 — 그 사이의 머리줄을 놓치지 않게
   const lock = runLock(state), seen = lock ? look(ps, state, Number(lock.pid)) : { kids: [] }
@@ -127,7 +139,7 @@ export function tick({ state, runner, ps = callPs, clock = Date.now, busy = work
     const norm = (s) => s.replace(/\//g, '\\').toLowerCase()
     if (!norm(kid.cmd).includes(`${norm(runner).replace(/\\+$/, '')}\\tools\\auto\\`)) return skip('folder', '이 러너 폴더의 작업이 아님')
     const hits = existsSync(hitFile(state)) ? orNull(() => readJson(hitFile(state))) : []
-    if (!hits || hits.some((h) => h.story === story || h.label === batch.label)) return skip('hits', '이 스토리의 지난 되물림 기록이 아직 정리되지 않음')
+    if (!hits || hits.some((h) => pending(h) || h.story === story || h.label === batch.label)) return skip('hits', '지난 되물림 기록이 아직 정리되지 않음')
     const late = (s) => { once(`late${kid.pid}`, `배치 경계를 늦게 봄 — 다음 배치가 시작한 지 ${s}초가 넘어 되물리지 않고 다음 경계를 기다린다`); settle() }
     const age = Math.floor((clock() - msOf(kid.start)) / 1000)
     if (age > FRESH_S) return late(age)
@@ -135,22 +147,28 @@ export function tick({ state, runner, ps = callPs, clock = Date.now, busy = work
     const before = orNull(() => snapshot(plan, story, batch.label, argOf(kid.cmd, '--stages')))
     if (!before) return skip('plan', '편성 원장의 모양이 다름')
 
-    const hit = { phase: 'asking', story, label: batch.label, pid: kid.pid, start: kid.start, before, left: [] }
+    const hit = { phase: 'asking', story, label: batch.label, pid: kid.pid, start: kid.start, before, parent: run.pid, runStart: run.start, left: null }
     put(hitFile(state), [...hits, hit])   // 끝내기 전에 의도를 남긴다 — 답을 받은 것만 확정으로 바꾼다
-    const text = ps(state, ['-Parent', run.pid, '-Kill', kid.pid, '-Start', kid.start, '-MaxAge', FRESH_S], st.token ?? ''), got = text.split(/\r?\n/)
-    if (got[0] !== '' && !got[0].startsWith('killed')) {   // 끝내지 않았다
-      if (hits.length) put(hitFile(state), hits); else rmSync(hitFile(state), { force: true })
+    const text = ps(state, ['-Parent', run.pid, '-Kill', kid.pid, '-Start', kid.start, '-MaxAge', FRESH_S], st.token ?? '', runner), got = text.split(/\r?\n/)
+    const discard = () => hits.length ? put(hitFile(state), hits) : rmSync(hitFile(state), { force: true })
+    if (/^(gone|fail|stop (cancel|lock|runner|age|worked|deadline)|busy (git|hold))$/.test(got[0])) {
+      discard()
       if (got[0].startsWith('busy')) return once(`busy${kid.pid}`, `배치 경계 — ${got[0] === 'busy git' ? '깃 명령이 도는 중' : 'Codex 단계가 민감 파일을 옮겨 둔 중'}이라 되물리기를 미룸(pid ${kid.pid})`)   // 머리줄을 남겨 다음 바퀴에 다시
-      if (got[0] === 'stop cancel') return   // 대기 고리가 다음 바퀴에 취소를 처리한다
+      if (got[0] === 'stop cancel' || got[0] === 'stop deadline') return
+      if (got[0] === 'stop worked') return skip(`worked${kid.pid}`, `다음 배치가 이미 일을 시작했거나 확인하지 못함(${story})`)
       if (got[0] === 'stop age') return late(FRESH_S)
       return got[0] === 'gone' ? settle() : skip(got[0], { 'stop lock': '유지보수 잠금 주인이 내가 아님', 'stop runner': '러너 잠금이 바뀜' }[got[0]] ?? `다음 배치를 끝내지 못함(pid ${kid.pid})`)
     }
     st.done = true
-    if (got[0] === '') return out.push(`⚠ 되물리기의 답을 받지 못함(${story} · pid ${kid.pid}) — 러너가 멈추면 남은 프로세스를 다시 확인한다`)
-    const left = /^left ([\d,]*)$/m.exec(text.replace(/\r/g, ''))?.[1], rest = got.slice(1).map((l) => /^killed (\d+ \S+)/.exec(l)?.[1]).filter(Boolean)
-    put(hitFile(state), [...hits, { ...hit, phase: 'killed', left: (left ?? '').split(',').filter(Boolean).map(Number) }])
+    if (got[0] !== `killed ${kid.pid} node.exe`) {
+      const again = look(ps, state, run.pid)
+      if (again?.run && id(again.run) === st.run && again.kids.some((k) => id(k) === id(kid))) return discard()
+      return out.push(`⚠ 되물리기의 답을 받지 못함(${story} · pid ${kid.pid}) — 러너가 멈추면 남은 프로세스를 다시 확인한다`)
+    }
+    const left = leftOf(got), rest = got.slice(1).map((l) => /^killed (\d+ \S+)/.exec(l)?.[1]).filter(Boolean)
+    put(hitFile(state), [...hits, { ...hit, phase: 'killed', left, hold: got.includes('hold') }])
     out.push(`배치 경계 — 막 시작한(${age}초) 다음 배치 「${batch.label}」 의 ${story} 를 되물림(pid ${kid.pid}${rest.length ? ` · 자손 ${rest.join(' · ')}` : ''}) — 러너가 라운드를 마감하기를 기다린다`)
-    if (left !== '') out.push('⚠ 되물린 배치의 자손이 남았거나 확인하지 못함 — 러너가 멈추면 남은 프로세스를 다시 확인한다')
+    if (left?.length !== 0) out.push('⚠ 되물린 배치의 자손이 남았거나 확인하지 못함 — 러너가 멈추면 남은 프로세스를 다시 확인한다')
     if (got.includes('hold')) out.push(`⚠ 되물리는 순간 민감 파일(.env 류)이 옮겨져 있었다 — 임시 폴더 auto-story-codex-env-hold 의 ${kid.pid}-* 를 러너 폴더로 되돌릴 것`)
   }
 }
@@ -169,7 +187,8 @@ function snapshot(s, story, label, stages, day) {
 export function refund({ state, read = readText }) {
   const path = hitFile(state)
   if (!existsSync(path)) return []
-  const hits = orNull(() => readJson(path)) ?? [{ story: '?' }]
+  const hits = readJson(path)
+  if (hits.some(pending)) return ['⚠ 앞선 되물림 확인이 끝나지 않음 — 러너가 멈추면 남은 프로세스를 다시 확인한다']
   const todo = hits.filter((h) => h.phase === 'killed'), names = todo.map((h) => h.story).join('·')
   const out = hits.filter((h) => h.phase !== 'killed').map((h) => `⚠ ${h.phase === 'refunding' ? '되물린 스토리의 원장을 고치다 끊긴 기록' : '되물렸는지 확인 못 함'}(${h.story}) — 원장 안 고침`)
   const mayWrite = () => !existsSync(join(state, 'runner.lock')) && orNull(() => readText(join(state, 'gap-apply.lock')).trim()) === process.env.EDGE_LOCKLINE
@@ -207,11 +226,31 @@ function undo(s, hits) {
   return n
 }
 
-/** 되물릴 때 못 치운 자손이 아직 있나(러너를 세운 뒤) — 부모가 죽은 자손은 stop-runner-tree.ps1 의 눈에 안 보인다. pid 가 재사용됐어도 남은 것으로 본다. */
-export function alive({ state }) {
-  const left = (orNull(() => readJson(hitFile(state))) ?? []).flatMap((h) => h.left ?? []).filter((p) => { try { process.kill(p, 0); return true } catch (e) { return e?.code !== 'ESRCH' } })
-  if (left.length) process.exitCode = 3
-  return left.length ? [`🔴 되물린 배치의 자손이 남아 있음(pid ${left.join(' ')}) — lock 을 지우지 않고 멈춘다`] : []
+/** 부모가 죽은 자손은 stop-runner-tree.ps1 에서 놓칠 수 있다. 불명은 원래 러너까지 멈춘 뒤에만 해소한다. */
+export function alive({ state, ps = callPs }) {
+  const why = confirm(state, ps)
+  if (!why) return []
+  process.exitCode = 3
+  return [`🔴 되물린 배치의 ${why} — lock 을 지우지 않고 멈춘다`]
+}
+/** 미확인 기록을 다시 조회해 푼다 — 다 풀리면 '' · 아니면 이유. */
+function confirm(state, ps) {
+  const path = hitFile(state), hits = orNull(() => readJson(path))
+  if (!Array.isArray(hits) || !hits.length) return '기록 확인 불가'
+  for (const h of hits.filter(pending)) {
+    if (h.hold) return '민감 파일 복원 여부를 사람이 확인해야 함'
+    if (!h.parent || !h.runStart || !h.pid || !h.start) return '프로세스 확인 불가'
+    const args = ['-Parent', h.parent, '-Check', h.pid, '-Start', h.start]
+    if (h.left === null) args.push('-RunStart', h.runStart)
+    else args.push('-LeftIds', h.left.map((p) => `${p.pid}:${p.start}`).join(','))
+    const lines = ps(state, args).split(/\r?\n/)
+    if (lines.includes('hold')) { h.hold = true; put(path, hits); return '민감 파일 복원 여부를 사람이 확인해야 함' }
+    const left = leftOf(lines)
+    if (!left) return '프로세스 확인 불가'
+    h.left = left; put(path, hits)
+    if (left.length) return `자손이 남아 있음(pid ${left.map((p) => p.pid).join(' ')})`
+  }
+  return ''
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

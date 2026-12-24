@@ -181,18 +181,22 @@ if [ "$ORIG" = "False" ] && [ -f "$MARK" ] && [ "$(mark_field phase)" = "waiting
 fi
 
 # ── 배치 경계 되물림(--batch-edge) — batch-edge.mjs 가 찍은 줄을 로그로 옮긴다. 오류면 비0(되물림만 접고 종전대로 기다린다) ──
-if [ "$BATCH_EDGE" -eq 1 ] && [ "$ORIG" != "True" ]; then BATCH_EDGE=0; say "예약이 원래 꺼져 있었다 — 배치 경계에서 되물리지 않는다(라운드 경계만 기다린다)"; fi
 [ "$BATCH_EDGE" -eq 0 ] || EDGE=("$(cygpath -ma "$OPS_DIR/batch-edge.mjs")" "$(cygpath -ma "$STATE")" "$(cygpath -ma "$RUNNER")")
 EDGE_LEFT=0   # 되물린 배치의 프로세스가 남았는지 모른다 — 러너가 스스로 끝나도 정지 확인을 거친다
 edge() {   # $1 = start / tick / refund / alive(남은 것이 있으면 3)
   [ "$BATCH_EDGE" -eq 1 ] || return 0
   local out l rc=0
-  out="$(EDGE_LOCKLINE="$LOCKLINE" node "${EDGE[0]}" "$1" "${EDGE[@]:1}" 2>&1)" || rc=$?
+  out="$(EDGE_DEADLINE="${edge_deadline:-0}" EDGE_LOCKLINE="$LOCKLINE" node "${EDGE[0]}" "$1" "${EDGE[@]:1}" 2>&1)" || rc=$?
   case "$rc" in 0|3) ;; *) out="⚠ 배치 경계 되물림($1) 오류 — ${out:0:300}"; [ ! -f "$STATE/gap-apply.batch-edge.hit.json" ] || EDGE_LEFT=1 ;; esac
   [ -z "$out" ] || while IFS= read -r l; do say "$l"; done <<< "$out"
   case "$out" in *"를 되물림(pid"*) poll=1 ;; esac   # 라운드가 곧 마감된다 — 다음 라운드가 시작하기 전에 경계 줄을 보게 촘촘히
   case "$out" in *"남은 프로세스를 다시 확인한다"*) EDGE_LEFT=1; poll=1 ;; esac
   return $rc
+}
+edge_safe() {   # 적용 전과 모든 종료 경로에서 환불·재개보다 먼저 확인한다
+  [ "$BATCH_EDGE" -eq 1 ] && { [ "$EDGE_LEFT" -eq 1 ] || [ -f "$STATE/gap-apply.batch-edge.hit.json" ]; } || return 0
+  edge alive || { SAFE=0; return 1; }
+  EDGE_LEFT=0
 }
 edge_refund() {   # 러너가 멈춰 있고 예약이 꺼져 있고 잠금이 내 것일 때만 원장을 되돌린다(나머지 확인은 batch-edge.mjs) — 아니면 기록을 남겨 다음 요청이 잇는다
   [ "$BATCH_EDGE" -eq 1 ] && [ -f "$STATE/gap-apply.batch-edge.hit.json" ] || return 0
@@ -202,6 +206,11 @@ edge_refund() {   # 러너가 멈춰 있고 예약이 꺼져 있고 잠금이 �
 TOUCHED=0       # 예약 끄기를 시도했는지 — 0 이면(표식 쓰기 전 실패) 끝날 때 예약을 건드리지 않는다
 RESUME=1        # 끝날 때 예약을 원래 상태로 되돌릴지(기본 예) — --hold 가 성공했을 때만 0
 SAFE=1          # 작업 트리·프로세스 상태를 확인했는지 — 0 이면 러너를 재개하지 않는다
+if [ "$BATCH_EDGE" -eq 1 ] && [ "$ORIG" != "True" ]; then
+  # 앞선 되물림 때문에 꺼 둔 예약이면 미확인 기록을 건너뛰어 적용하지 않는다.
+  edge_safe || { write_mark human; drop_mlock; exit 3; }
+  BATCH_EDGE=0; say "예약이 원래 꺼져 있었다 — 배치 경계에서 되물리지 않는다(라운드 경계만 기다린다)"
+fi
 restore_task() {
   local rc=$?
   restore_task_body || rc=3
@@ -214,6 +223,7 @@ restore_task_body() {
     say "🔴 유지보수 잠금을 잃음($(cat "$MLOCK" 2>/dev/null || echo 없음)) — 예약 '$TASK'·끔 표식을 건드리지 않는다. 예약 상태를 사람이 확인할 것"
     return 1
   fi
+  [ "$SAFE" -ne 1 ] || edge_safe
   if [ "$SAFE" -ne 1 ]; then
     [ -f "$MARK" ] && write_mark human   # 감시자가 되살리지 않고 경보만 하게
     say "🔴 상태를 확인하지 못해 러너를 재개하지 않는다 — 예약 '$TASK' 은 꺼진 채다. 러너 폴더의 작업 트리와 남은 프로세스를 사람이 확인한 뒤 Enable/Start-ScheduledTask 할 것"
@@ -268,8 +278,9 @@ count_marks() { tr -d '\000' < "$SLOTS" 2>/dev/null | grep -a -c "$ROUND_DONE_MA
 started_after_mark() { tr -d '\000' < "$SLOTS" 2>/dev/null | awk -v m="$ROUND_DONE_MARK" 'index($0,m){seen=1;late=0;next} seen && /^==== / && !/^==== 야간 배치 종료/{late=1} END{print (late?1:0)}'; }
 base=$(count_marks); hit=0; poll=5
 t0=$SECONDS; note_at=$((SECONDS + 600))   # --batch-edge 는 바퀴 길이가 들쭉날쭉해 경과 시간으로 끝낸다(없으면 종전대로 바퀴 수)
+if [ "$BATCH_EDGE" -eq 1 ]; then edge_deadline=$(( $(date +%s%3N || echo 0) + WAIT_MIN * 60000 )); fi
 edge start; edge_on=$?
-for i in $(seq 1 $((WAIT_MIN * (BATCH_EDGE ? 60 : 12)))); do
+for ((i = 1; BATCH_EDGE || i <= WAIT_MIN * 12; i++)); do
   [ "$BATCH_EDGE" -eq 0 ] || [ $((SECONDS - t0)) -lt $((WAIT_MIN * 60)) ] || break
   if [ -f "$CANCEL" ]; then say "취소 — 아무것도 하지 않음"; exit 0; fi
   if [ ! -f "$LOCK" ]; then hit=1; break; fi
@@ -323,11 +334,12 @@ if [ "$hit" -eq 2 ] || [ "$EDGE_LEFT" -eq 1 ]; then
   echo "$out" >> "$GAPLOG"
   left="$(echo "$out" | sed -n 's/^remaining=//p' | tail -1)"
   if [ "${left:-x}" != "0" ]; then SAFE=0; say "🔴 러너 프로세스가 남아 있음(remaining=${left:-알 수 없음}) — lock 을 지우지 않고 멈춘다"; exit 3; fi
-  [ "$EDGE_LEFT" -eq 0 ] || edge alive || { SAFE=0; exit 3; }
+  edge_safe || exit 3
   say "러너 프로세스 0 확인"
   sleep 10; ledger_commit; sleep 5; ledger_commit
   if [ -f "$LOCK" ]; then rm -f "$LOCK"; say "lock 제거"; fi
 else
+  edge_safe || exit 3
   ledger_commit
 fi
 edge_refund   # 러너가 멈춘 것을 확인한 뒤에만 편성 원장을 되돌린다

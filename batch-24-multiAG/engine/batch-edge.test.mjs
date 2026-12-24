@@ -37,17 +37,22 @@ function sim({ batches = [['A', ['2-1-a']], ['B', ['2-2-b']], ['C', ['2-3-c']]],
     child: (story, { ageMs = 1000, stages = 'dev', dir = runner, flags = '--commit --branch auto/x' } = {}) => { const p = { pid: ++t.pid, ppid: 100, start: stamp(t.now - ageMs), cmd: `"node" ${dir}\\tools\\auto\\runtime\\auto-story-pipeline.mjs --stories ${story} --stages ${stages} ${flags}` }; t.procs.push(p); return p },
     end: (...ps) => { t.procs = t.procs.filter((p) => !ps.includes(p)) },
     ps: (_, args, token) => {
+      if (args.includes('-Check')) return t.check ?? ''
       const kill = args.indexOf('-Kill')
       if (kill < 0) { t.lists++; return [...t.procs.map((p) => `row ${p.pid} ${p.ppid} ${p.start} node.exe ${Buffer.from(p.cmd).toString('base64')}`), 'end', ''].join('\r\n') }
       assert.equal(token, 'T'); assert.deepEqual(t.hits().map((h) => h.phase).at(-1), 'asking', '끝내기 전에 의도가 남아 있다')
       const p = t.procs.find((x) => x.pid === args[kill + 1] && x.start === args[args.indexOf('-Start') + 1])
       const said = t.answer ?? (p ? 'killed' : 'gone')
-      if (said !== 'killed') return said && `${said}\r\n`
+      if (said !== 'killed') { if (t.lost) t.end(p); return said && `${said}\r\n` }
       t.end(p); t.kills.push(p.pid)
-      return `killed ${p.pid} node.exe\r\nkilled 999 claude.exe\r\nleft ${t.left ?? ''}\r\n`
+      return `killed ${p.pid} node.exe\r\nkilled 999 claude.exe\r\n` + (t.partial ? '' : `left ${t.left ?? ''}\r\n`)
     },
     start: () => start({ state, ps: t.ps }).join('\n'),
     tick: () => { t.now += 5000; return tick({ state, runner, ps: t.ps, clock: () => t.now, busy: () => t.worked }).join('\n') },
+    alive: () => {
+      try { const out = leftAlive({ state, ps: t.ps }); return [process.exitCode ?? 0, out.join('')] }
+      finally { process.exitCode = 0 }
+    },
     refund: (o = {}) => { rmSync(at('runner.lock'), { force: true }); return refund({ state, ...o }).join('\n') },
   }
   t.setPlan(s); t.lock(); writeFileSync(at('gap-apply.lock'), `${MINE}\n`); t.log('이전 기록')
@@ -144,10 +149,40 @@ describe('[batchEdge] 되물릴지 판단', () => {
       const late = sim(); edge(late); late.answer = busy; late.tick(); late.now += FRESH_S * 1000; assert.match(late.tick(), /늦게 봄/); assert.deepEqual(late.kills, [])
     }
   })
-  it('자손이 남았으면 ⚠ 로 정지 확인을 부르고, 러너를 세운 뒤에도 살아 있으면 🔴', () => {
-    const t = sim(); t.left = String(process.pid); edge(t); assert.match(t.tick(), /⚠ .*남은 프로세스를 다시 확인한다/)
-    assert.match(leftAlive({ state: t.state }).join(''), /^🔴 .*남아 있음/); assert.equal(process.exitCode, 3); process.exitCode = 0
-    const u = sim(); u.left = String(spawnSync(process.execPath, ['-e', '']).pid); edge(u); u.tick(); assert.deepEqual(leftAlive({ state: u.state }), []); assert.equal(process.exitCode, 0)
+  it('자손은 pid와 시작 시각을 함께 저장하고 재조회한다', () => {
+    const t = sim(); t.left = `999:${stamp(T0)}`; edge(t); assert.match(t.tick(), /⚠ .*남은 프로세스를 다시 확인한다/)
+    assert.deepEqual(t.hits()[0].left, [{ pid: 999, start: stamp(T0) }])
+    t.check = `left ${t.left}\r\n`; assert.equal(t.alive()[0], 3)
+    t.check = 'left \r\n'; assert.deepEqual(t.alive(), [0, ''])
+  })
+  it('left 줄 없음은 불명 — alive 실패 · 다음 요청에서도 기록 보존', () => {
+    const t = sim(); t.partial = true; edge(t); t.tick()
+    assert.equal(t.alive()[0], 3); assert.equal(t.hits()[0].left, null)
+    rmSync(t.at('runner.lock')); t.start(); assert.equal(t.hits()[0].left, null)
+    assert.equal(t.alive()[0], 3)
+  })
+  it('사람이 남은 것을 치운 뒤의 재요청은 start 가 다시 조회해 풀고 되물릴 수 있다 — 못 풀면 종전대로 막는다', () => {
+    for (const [check, kills] of [['left \r\n', 2], [`left 999:${stamp(T0)}\r\n`, 1]]) {
+      const t = sim(); t.left = `999:${stamp(T0)}`; edge(t); t.tick(); assert.equal(t.kills.length, 1)
+      t.left = ''; t.check = check; rmSync(t.at('runner.lock')); t.start(); t.lock(); t.procs.length = 1
+      const a = t.child('2-1-a'); t.start(); t.end(a); t.log('==== C ===='); t.child('2-3-c'); t.tick()
+      assert.equal(t.kills.length, kills, check); assert.equal(process.exitCode ?? 0, 0)
+    }
+  })
+  it('답 없음에도 같은 러너 밑에서 같은 자식이 계속 돌면 기록을 지우고 대기', () => {
+    const t = sim(); edge(t); t.answer = ''
+    t.tick(); assert.deepEqual(t.hits(), []); assert.equal(t.tick(), ''); assert.deepEqual(t.kills, [])
+  })
+  it('앞 판의 asking + 빈 배열은 확인된 결과가 아니다', () => {
+    const t = sim()
+    writeFileSync(t.at('gap-apply.batch-edge.hit.json'), JSON.stringify([{ phase: 'asking', pid: 102, start: stamp(T0), left: [] }]))
+    assert.equal(t.alive()[0], 3); t.start(); assert.equal(t.hits().length, 1)
+  })
+  it('답 없음은 러너 정지 및 자식·자손 없음이 확인돼야 풀린다', () => {
+    const t = sim(); edge(t); t.answer = ''; t.lost = true; t.tick()
+    t.check = 'running\r\n'; assert.equal(t.alive()[0], 3)
+    t.check = 'left \r\n'; assert.deepEqual(t.alive(), [0, ''])
+    assert.deepEqual(t.hits()[0].left, []); assert.equal(t.hits()[0].phase, 'asking')
   })
 })
 
@@ -172,8 +207,8 @@ describe('[batchEdge] 되물린 스토리 보상', () => {
     assert.match(t.refund(), /편성 기록 0 · 차단기 0 · 재계획 0/); assert.deepEqual(t.plan(), s)
   })
   it('답을 받지 못했으면 환불하지 않는다(그 사이 자식이 저절로 끝났어도)', () => {
-    const t = sim(), b = edge(t); t.answer = ''; assert.match(t.tick(), /⚠ .*답을 받지 못함.*남은 프로세스를 다시 확인한다/)
-    t.end(b); assert.equal(t.tick(), ''); const s = t.plan()
+    const t = sim(); edge(t); t.answer = ''; t.lost = true; assert.match(t.tick(), /⚠ .*답을 받지 못함.*남은 프로세스를 다시 확인한다/)
+    t.check = 'left \r\n'; assert.deepEqual(t.alive(), [0, '']); assert.equal(t.tick(), ''); const s = t.plan()
     assert.equal(t.refund(), '⚠ 되물렸는지 확인 못 함(2-2-b) — 원장 안 고침'); assert.deepEqual([t.plan(), t.hits(), t.refund()], [s, [], ''])
   })
   it('환불 중에 끊긴 기록을 다시 만나면 고치지 않는다', () => {
@@ -235,7 +270,7 @@ const S = process.env.E2E_STATE, o = JSON.parse(process.env.E2E_OPT), art = join
 const story = process.argv[process.argv.indexOf('--stories') + 1]
 const kid = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300000)'], { stdio: 'ignore', detached: true, windowsHide: true })
 if (o.dirty === story) appendFileSync(join(art, story + '.md'), '\\n- 벌써 고침\\n')
-appendFileSync(calls, JSON.stringify({ story, pid: process.pid, kid: kid.pid }) + '\\n')
+appendFileSync(calls, JSON.stringify({ story, pid: process.pid, kid: kid.pid, at: Date.now() }) + '\\n')
 const nth = readFileSync(calls, 'utf8').split('\\n').filter(Boolean).length
 if (nth === 1 && o.noise) console.log('\\n==== ' + o.noise + ' ====')
 for (let k = 0; k < 6000 && !existsSync(join(S, 'go-' + nth)); k++) await new Promise((r) => setTimeout(r, 50))
@@ -281,13 +316,16 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     const runner = fx.start(opt), calls = () => text('calls.log').split('\n').filter(Boolean).map((l) => JSON.parse(l))
     spawned.push(runner.child)
     await until(() => calls().length === first, () => `첫 배치 — ${text('slots.log').slice(-1500)}`)
-    const env = { ...process.env, AUTO_RUNNER_DIR: fwd(fx.proj), AUTO_BATCH_STATE_DIR: fwd(fx.state), AUTO_RUNNER_TASK: 'batch-edge-test-no-such-task', FAKE_TASK: fwd(at('task')), BIN: fwd(bin), TEMP: fx.tmp, TMP: fx.tmp }
-    const gap = spawn('bash', ['-c', `PATH="$(cygpath -u "$BIN"):$PATH" exec bash "${fwd(join(ops, 'gap-apply.sh'))}" --go --foreground "$@" > "$AUTO_BATCH_STATE_DIR/gap.out" 2>&1`, 'x', ...args], { env, windowsHide: true, stdio: 'ignore' })
-    spawned.push(gap)
-    const gapDone = new Promise((r) => gap.on('close', r))
+    const env = { ...process.env, AUTO_RUNNER_DIR: fwd(fx.proj), AUTO_BATCH_STATE_DIR: fwd(fx.state), AUTO_RUNNER_TASK: 'batch-edge-test-no-such-task', FAKE_TASK: fwd(at('task')), BIN: fwd(bin), TEMP: fx.tmp, TMP: fx.tmp, LOCALAPPDATA: fx.tmp }
+    const launch = () => {
+      const gap = spawn('bash', ['-c', `PATH="$(cygpath -u "$BIN"):$PATH" exec bash "${fwd(join(ops, 'gap-apply.sh'))}" --go --foreground "$@" > "$AUTO_BATCH_STATE_DIR/gap.out" 2>&1`, 'x', ...args], { env, windowsHide: true, stdio: 'ignore' })
+      spawned.push(gap)
+      return new Promise((r) => gap.on('close', r))
+    }
+    const gapDone = launch()
     await until(() => text('gap-apply.log').includes('예약 끔(확인)'), () => `gap-apply 대기 시작 — ${text('gap.out')}`)
     if (args.includes('--batch-edge') && task === 'True') await until(() => existsSync(at('gap-apply.batch-edge.json')), () => `되물림 준비 — ${text('gap.out')}`)
-    return { at, text, calls, runner, gapDone, state: () => json(at('auto-plan-state.json')), go: (n) => writeFileSync(at(`go-${n}`), ''), log: () => text('gap-apply.log') }
+    return { at, text, calls, runner, gapDone, launch, state: () => json(at('auto-plan-state.json')), go: (n) => writeFileSync(at(`go-${n}`), ''), log: () => text('gap-apply.log') }
   }
   const planned = (s) => Object.values(s.state().days).flatMap((d) => d.planned).sort()
   const sigs = (s) => Object.assign({}, ...Object.values(s.state().windows).map((w) => w.sigs ?? {}))
@@ -302,7 +340,11 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     assert.equal(await s.runner.done, 75, s.text('slots.log').slice(-2500) + s.log())
     assert.equal(await s.gapDone, 0, s.log())
     assert.deepEqual(s.calls().map((c) => c.story), [A, B])
-    for (const c of s.calls()) assert.ok(!alive(c.pid) && !alive(c.kid), '배치와 손자가 남지 않는다')
+    // 둘 다 calls 기록 전에 떴다. 같은 pid가 그 뒤에 새로 떴으면 시험 대상이 아니다.
+    for (const c of s.calls()) for (const pid of [c.pid, c.kid]) if (alive(pid)) {
+      const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop; if ($p) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() } else { 'gone' }`], { encoding: 'utf8' })
+      assert.ok(r.status === 0 && (r.stdout.trim() === 'gone' || Number(r.stdout) > c.at), `배치와 손자가 남지 않는다(pid ${pid}, 기록 ${c.at}, 조회 ${r.stdout})`)
+    }
     assert.match(s.text('slots.log'), /\*\*중단\(exit 75\)\*\*[\s\S]*남은 배치는 실행하지 않았다/)
     assert.match(s.log(), /2-2-b 를 되물림\(pid \d+ · 자손 \d+ node\.exe\)[\s\S]*lock 없음\(러너 종료\)[\s\S]*되물린 스토리\(2-2-b\) 보상 — 편성 기록 1 · 차단기 1 · 재계획 0[\s\S]*정지 완료/)
     assert.deepEqual(planned(s), [A]); assert.deepEqual(sigs(s), {})
@@ -320,16 +362,47 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     assert.deepEqual(Object.keys(sigs(s)).map((k) => k.split('|')[0]), ['1'])
   })
 
-  it('되물린 배치의 자손이 남으면 러너가 스스로 끝났어도 정지 확인을 거치고, 살아 있으면 🔴 로 멈춘다(재개·환불 안 함)', async () => {
-    const ops = join(ROOT, 'ops-left'); cpSync(OPS, ops, { recursive: true })
-    const ps1 = join(ops, 'batch-edge.ps1'), text = readFileSync(ps1, 'utf8'), changed = text.replace(`"left $($left -join ',')"`, `"left ${process.pid}"`)   // 살아 있는 pid(이 시험)를 남은 자손이라고 답한다
+  function injected(name, answer, at = '', action = '') {
+    const ops = join(ROOT, 'ops-' + name); cpSync(OPS, ops, { recursive: true })
+    const ps1 = join(ops, 'batch-edge.ps1'), text = readFileSync(ps1, 'utf8'), changed = text.replace(/^"left .*$/m, answer)
     assert.notEqual(changed, text); writeFileSync(ps1, changed)
+    if (at) {
+      const sh = join(ops, 'gap-apply.sh'), src = readFileSync(sh, 'utf8')
+      assert.ok(src.includes(at)); writeFileSync(sh, src.replace(at, action))
+    }
+    return ops
+  }
+  const survivor = `"left ${process.pid}:$(Stamp (Get-Process -Id ${process.pid}).StartTime)"`
+  it('되물린 배치의 자손이 남으면 러너가 스스로 끝났어도 정지 확인을 거치고, 살아 있으면 🔴 로 멈춘다(재개·환불 안 함)', async () => {
+    const ops = injected('left', survivor)
     const s = await scene({ ops, args: ['--hold', '--batch-edge'] })
     s.go(1); await s.runner.done
     assert.equal(await s.gapDone, 3, s.log())
     assert.match(s.log(), /⚠ 되물린 배치의 자손이 남았거나[\s\S]*lock 없음\(러너 종료\)[\s\S]*remaining=0[\s\S]*🔴 되물린 배치의 자손이 남아 있음[\s\S]*러너를 재개하지 않는다/)
     assert.doesNotMatch(s.log(), /보상|정지 완료/); assert.equal(s.text('task').trim(), 'False'); assert.deepEqual(planned(s), [A, B, C].slice(0, 2))
     assert.equal(json(s.at('gap-apply.batch-edge.hit.json'))[0].phase, 'killed', '기록은 다음 요청이 잇게 남는다')
+  })
+
+  for (const [why, at, action, re] of [
+    ['취소', 'sleep 8', 'sleep 8; touch "$CANCEL"', /취소 —/],
+    ['시한 초과', 'sleep $poll', 'sleep $poll; [ "$EDGE_LEFT" -eq 0 ] || SECONDS=$((t0 + WAIT_MIN * 60))', /분 경과/],
+    ['표식 실패', 'write_mark applying ||', 'false ||', /적용 표식/],
+  ]) it(`자손 남음 + ${why} → 재개하지 않는다`, async () => {
+    const s = await scene({ ops: injected(why, survivor, at, action) })
+    s.go(1); await s.runner.done
+    assert.equal(await s.gapDone, 3, s.log()); assert.match(s.log(), re)
+    assert.equal(s.text('task').trim(), 'False'); assert.equal(json(s.at('gap-apply.disabled.json')).phase, 'human')
+    assert.doesNotMatch(s.log(), /보상|예약 다시 켬/)
+  })
+  it('종료 뒤 hold → 적용·재개·환불 금지', async () => {
+    const ops = injected('hold', '"left "\n"hold"'), script = join(ops, 'apply.sh')
+    writeFileSync(script, 'touch "$AUTO_BATCH_STATE_DIR/applied"\n')
+    const s = await scene({ ops, args: [fwd(script), 'test', '--batch-edge'] })
+    s.go(1); await s.runner.done
+    assert.equal(await s.gapDone, 3, s.log()); assert.equal(existsSync(s.at('applied')), false)
+    assert.equal(await s.launch(), 3, s.log()); assert.equal(existsSync(s.at('applied')), false, '예약이 꺼져 있어도 hold 확인을 건너뛰지 않는다')
+    assert.equal(s.text('task').trim(), 'False'); assert.equal(json(s.at('gap-apply.disabled.json')).phase, 'human')
+    assert.doesNotMatch(s.log(), /보상|예약 다시 켬/)
   })
 
   it('병렬 배치와 이미 파일을 바꾼 배치는 되물리지 않는다 — 이유를 남기고 계속 돈다', async () => {
@@ -343,9 +416,25 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     }
   })
 
+  for (const why of ['종료 직전 추적 파일 변경', '만료 시각 지남', 'git 실패']) it(`batch-edge.ps1 — ${why} → 끝내지 않음`, async () => {
+    const fx = stubRunner({ engineStub: '', stories: {} }), lock = join(fx.state, 'lock'), run = join(fx.state, 'run')
+    writeFileSync(lock, MINE); writeFileSync(run, JSON.stringify({ pid: process.pid, token: 'T' }))
+    const env = { ...process.env, EDGE_CANCEL: join(fx.state, 'cancel'), EDGE_MLOCK: lock, EDGE_LOCKLINE: MINE, EDGE_HOLD: fx.tmp, EDGE_RUNLOCK: run, EDGE_TOKEN: 'T',
+      EDGE_RUNNER: why === 'git 실패' ? fx.state : fx.proj, EDGE_DEADLINE: String(Date.now() + (why === '만료 시각 지남' ? -1 : 60000)) }
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })
+    try {
+      const ps = (...a) => spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(OPS, 'batch-edge.ps1'), '-Parent', String(process.pid), ...a], { env, encoding: 'utf8' }).stdout.trim()
+      const start = ps().split(/\r?\n/).find((l) => l.startsWith(`row ${child.pid} `)).split(' ')[3]
+      if (why === '종료 직전 추적 파일 변경') appendFileSync(join(fx.proj, 'package.json'), '\n')
+      assert.equal(ps('-Kill', String(child.pid), '-Start', start, '-MaxAge', '45'), why === '만료 시각 지남' ? 'stop deadline' : 'stop worked')
+      assert.ok(alive(child.pid))
+    } finally { child.kill() }
+  })
+
   it('batch-edge.ps1 — 취소·남의 잠금·바뀐 러너·깃 명령·옮겨 둔 민감 파일·나이·시작 시각이 걸리면 끝내지 않고 · 끝낼 때는 75 로', async () => {
     const dir = join(ROOT, 'ps'), hold = join(dir, 'hold'); mkdirSync(hold, { recursive: true })
     const env = { ...process.env, EDGE_CANCEL: join(dir, 'cancel'), EDGE_MLOCK: join(dir, 'lock'), EDGE_LOCKLINE: '1 a st=2', EDGE_HOLD: hold, EDGE_RUNLOCK: join(dir, 'runner.lock'), EDGE_TOKEN: 'T' }
+    env.EDGE_RUNNER = stubRunner({ engineStub: '', stories: {} }).proj; env.EDGE_DEADLINE = String(Date.now() + 600_000)
     const runLock = (token) => writeFileSync(env.EDGE_RUNLOCK, JSON.stringify({ pid: process.pid, token }))
     writeFileSync(env.EDGE_MLOCK, '1 a st=2\n'); runLock('T')
     const ps = (...a) => spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(OPS, 'batch-edge.ps1'), '-Parent', String(process.pid), ...a], { env, encoding: 'utf8' }).stdout.trim().split(/\r?\n/)
@@ -353,17 +442,24 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
     const child = spawn(process.execPath, ['-e', `const g = require('child_process').spawn('git', ['cat-file', '--batch'], { stdio: ['pipe', 'ignore', 'ignore'] }); g.on('exit', () => console.log('quiet')); console.log('up'); process.stdin.once('data', () => g.stdin.end()); setTimeout(() => {}, 300000)`], { cwd: HERE, stdio: ['pipe', 'pipe', 'ignore'] })
     spawned.push(child)
     let said = ''; child.stdout.on('data', (d) => { said += d }); await until(() => said.includes('up'), '자식')
-    const at = ps().find((l) => l.startsWith(`row ${child.pid} ${process.pid} `)).split(' ')[3]
+    const rows = ps(), at = rows.find((l) => l.startsWith(`row ${child.pid} ${process.pid} `)).split(' ')[3]
+    const parentStart = rows.find((l) => l.startsWith(`row ${process.pid} `)).split(' ')[3]
+    const check = (...args) => ps('-Check', String(child.pid), '-Start', at, ...args)[0]
+    assert.equal(check('-RunStart', parentStart), 'running')
+    assert.ok(check().includes(`${child.pid}:${at}`))
     const kill = (start = at, age = 600) => ps('-Kill', String(child.pid), '-Start', start, '-MaxAge', String(age))[0]
     assert.equal(kill('20200101000000000'), 'gone')
     writeFileSync(env.EDGE_CANCEL, ''); assert.equal(kill(), 'stop cancel'); rmSync(env.EDGE_CANCEL)
     writeFileSync(env.EDGE_MLOCK, '9 b st=3\n'); assert.equal(kill(), 'stop lock'); writeFileSync(env.EDGE_MLOCK, '1 a st=2\n')
     runLock('U'); assert.equal(kill(), 'stop runner'); runLock('T')
     assert.equal(kill(), 'busy git'); child.stdin.write('x'); await until(() => said.includes('quiet'), '깃 끝')
+    const index = join(env.EDGE_RUNNER, '.git', 'index.lock'); writeFileSync(index, ''); assert.equal(kill(), 'busy git'); rmSync(index)
     mkdirSync(join(hold, `${child.pid}-1`)); assert.equal(kill(), 'busy hold'); rmSync(join(hold, `${child.pid}-1`), { recursive: true })
     assert.equal(kill(at, 1), 'stop age'); assert.equal(child.exitCode, null)
     const end = new Promise((r) => child.on('exit', r))
     assert.equal(kill(), `killed ${child.pid} node.exe`); assert.equal(await end, 75)
+    assert.equal(check('-RunStart', '20200101000000000'), 'left')
+    assert.equal(check('-LeftIds', `${process.pid}:20200101000000000`), 'left', '재사용된 pid는 남은 자손이 아니다')
   })
 
   it('--batch-edge 의 대기 상한은 바퀴 수가 아니라 경과 시간이다', async () => {
@@ -382,7 +478,7 @@ describe('[batchEdge] 옛 엔진 라운드 + gap-apply.sh', { timeout: 1_500_000
   it('취소했으면 · 옵션이 없으면 · 예약이 원래 꺼져 있었으면 다음 배치를 건드리지 않는다', async () => {
     for (const [why, o] of [['취소', {}], ['옵션 없음', { args: ['--hold'] }], ['원래 꺼짐', { task: 'False' }]]) {
       const s = await scene(o)
-      if (why === '취소') { writeFileSync(s.at('gap-apply.cancel'), ''); assert.equal(await s.gapDone, 0) }
+      if (why === '취소') { writeFileSync(s.at('gap-apply.cancel'), ''); assert.equal(await s.gapDone, 0); assert.match(s.log(), /예약 다시 켬/) }
       s.go(1); await until(() => s.calls().length === 2, `${why}: 둘째 배치`)
       await new Promise((r) => setTimeout(r, 5000))
       assert.ok(alive(s.calls()[1].pid), why); assert.doesNotMatch(s.log(), /를 되물림|⚠/, why)
