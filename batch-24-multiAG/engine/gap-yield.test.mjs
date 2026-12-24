@@ -78,7 +78,7 @@ describe('[gapYield] run-night — 배치가 끝난 자리에서 틈을 내준�
     if (before) { writeFileSync(join(fx.state, 'gap-apply.disabled.json'), opt.mark.text); writeFileSync(join(fx.state, 'gap-apply.lock'), opt.mark.lock) }
     return fx.run(opt)
   }
-  const YIELD = /반영\(gap-apply\)이 \S+ 부터 라운드 경계를 기다린다 — 남은 배치 2건은 돌리지 않고 러너를 끝내 lock 을 놓는다/
+  const YIELD = /반영\(gap-apply\)이 \S+ 부터 라운드 경계를 기다린다 — 남은 배치 [12]건은 돌리지 않고 러너를 끝내 lock 을 놓는다/
   const YIELD_END = /반영\(gap-apply\)이 \S+ 부터 라운드 경계를 기다린다 — 다음 라운드를 편성하지 않고 러너를 끝내 lock 을 놓는다/
   const ROUND_END = '남은 일이 있는지 다시 편성한다' // ops/lib.sh ROUND_DONE_MARK
   /** 돌던 배치까지만 → 틈 → 다음 편성 없이 정상 종료(lock 부재) · 원장에는 실제로 돈 것만 */
@@ -96,9 +96,19 @@ describe('[gapYield] run-night — 배치가 끝난 자리에서 틈을 내준�
     const r = run({ mark: waiting() })
     yielded(r)
     assert.match(r.out, /원장 환불: .* 2건을 하루 상한 기록에서 제외\(3 → 1\)/)
+    assert.match(r.notices, /반영에 틈 내줌 — 완주 1배치[\s\S]*남은 2배치는 다음 편성으로/)
   })
   it('첫 배치 전에 이미 기다리고 있어도 1건은 돈다', () => yielded(run({ mark: waiting() }, { before: true })))
-  it('실작업 0 이어도 공회전 경보 없이 끝난다', () => yielded(run({ mark: waiting(), idle: true })))
+  it('실작업이 하나도 없으면 내주지 않는다 — 뒤 배치까지 다 돌고 공회전 경보가 그대로 나온다', () => {
+    const r = run({ mark: waiting(), idle: true })
+    assert.deepEqual([r.status, r.calls, r.plans, r.locked], [0, ALL, 1, false], r.tail)
+    assert.ok(!r.out.includes('반영(gap-apply)이') && r.out.includes('공회전 종료') && r.notices.includes('공회전 종료'), r.tail)
+  })
+  it('첫 배치가 한도(exit 5) 무작업이면 돌 수 있는 뒤 배치 1건까지 돌고 내준다 · 한도 배치와 안 돈 배치만 환불', () => {
+    const r = run({ mark: waiting(), code: 5 })
+    yielded(r, { status: 5, calls: [A, B], planned: [B] })
+    assert.equal(r.windows[0].total ?? 0, 0)
+  })
   it('배치 1건짜리 라운드에서 기다리기 시작해도 편성은 1번뿐이고 lock 이 풀린다 · 환불할 것 없음', () => {
     const r = run({ mark: waiting() }, { keys: [A] })
     yielded(r, { why: YIELD_END })
@@ -133,7 +143,7 @@ describe('[gapYield] run-night — 배치가 끝난 자리에서 틈을 내준�
     assert.match(r.out, YIELD_END)
     assert.ok(!r.out.includes('남은 배치') && !r.out.includes(ROUND_END), r.tail)
   })
-  for (const [code, o] of [[1, { status: 1 }], [8, {}], [5, { status: 5, planned: [] }]]) { // 5 = 한도 무작업 환불(종전 규칙) 1건 + 안 돈 2건
+  for (const [code, o] of [[1, { status: 1 }], [8, {}]]) {
     it(`첫 배치가 exit ${code} 로 끝나도 같은 판정 · 종료 코드는 실제 결과 그대로 · 차단기는 돈 배치만 센다`, () => {
       const r = run({ mark: waiting(), code })
       yielded(r, o)

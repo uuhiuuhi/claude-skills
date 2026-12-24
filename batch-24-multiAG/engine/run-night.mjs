@@ -1863,16 +1863,21 @@ async function runBatchParallel({ batch, defaults, workers, record }) {
  *  못 읽거나 주인을 확인하지 못하면 null(계속 돈다 · 다음 자리에서 다시 본다). 설정 `gapYield: false` = 끔. */
 function gapWaiting() {
   if (CFG.gapYield === false) return null
+  const look = () => ({
+    markText: readFileSync(join(STATE_DIR, 'gap-apply.disabled.json'), 'utf8'),
+    lockText: readFileSync(join(STATE_DIR, 'gap-apply.lock'), 'utf8'),
+    cancelled: existsSync(join(STATE_DIR, 'gap-apply.cancel')),
+  })
   try {
-    return gapApplyWaiting({
-      markText: readFileSync(join(STATE_DIR, 'gap-apply.disabled.json'), 'utf8'),
-      lockText: readFileSync(join(STATE_DIR, 'gap-apply.lock'), 'utf8'),
-      cancelled: existsSync(join(STATE_DIR, 'gap-apply.cancel')),
+    const seen = look()
+    const gap = gapApplyWaiting({
+      ...seen,
       ownerAlive: (pid, start) => {
         const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', procStartCommand(pid)], { encoding: 'utf8', timeout: 30_000, windowsHide: true })
         return r.status === 0 && r.stdout.trim() === start
       },
     })
+    return gap && JSON.stringify(look()) === JSON.stringify(seen) ? gap : null // 주인을 조회하는 몇 초 사이 취소·복구로 넘어갔으면 내주지 않는다
   } catch { return null } // 표식·잠금 없음 = 평소
 }
 
@@ -1953,11 +1958,11 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
   }
   let yielded = false // 반영에 틈을 내주고 끝낸 라운드 — 안 돈 배치는 아래에서 환불한다
   for (const [i, batch] of batches.entries()) {
-    // 앞 배치의 착지·통합 게이트·push·매니페스트·잔여물 보존이 다 끝난 자리다(멈춰야 하는 경로는 이미 break 했다). 한 건은 돌고 나서 본다 — 반영이
-    // 이어져도 라운드가 헛돌지 않게. 수동 큐(autoQueueMeta 없음)는 한 번만 소비되므로 끊지 않는다 — 끊으면 남은 배치가 영영 안 돈다.
+    // 앞 배치의 착지·통합 게이트·push·매니페스트·잔여물 보존이 다 끝난 자리다(멈춰야 하는 경로는 이미 break 했다). 실작업이 한 건이라도 남은 뒤에만 내준다 — 한도·공회전으로
+    // 끝난 앞 배치 뒤에 끊으면 반영이 이어질 때 돌 수 있는 뒤 배치가 계속 밀리고 공회전 경보도 가려진다. 수동 큐(autoQueueMeta 없음)는 한 번만 소비되므로 끊지 않는다 — 끊으면 남은 배치가 영영 안 돈다.
     if (autoPlan && !dryRun && autoQueueMeta && results.length > 0) {
       const gap = gapWaiting()
-      if (gap) {
+      if (gap && roundDidRealWork(roundCommitFileLists(roundBaseShaForLedger))) {
         record(`- 반영(gap-apply)이 ${gap.since} 부터 라운드 경계를 기다린다 — 남은 배치 ${batches.length - i}건은 돌리지 않고 러너를 끝내 lock 을 놓는다(반영 뒤 새 러너가 다시 편성한다)`)
         yielded = true
         break
@@ -2202,8 +2207,8 @@ async function runQueue(queuePath, autoQueueMeta, round, roundBaseShaForLedger =
       writeSummary()
     }
     if (spend.speak) notify(spend.title, spend.body)
-    else if (!spendBlocked) notify(worst ? `슬롯 STOP(exit ${worst.code}) · 라운드 ${round}` : `슬롯 완주 ${done}배치 · 라운드 ${round}`,
-      `${results.map((r) => `${r.code === 0 ? 'OK' : isReviewPendingExit(r.code) ? '리뷰대기' : 'STOP'} ${r.label}`).join('\n')}${blocked ? (fullMode ? `\n사람 몫 ${blocked}건 — 「내가 할 일 뭐야」` : `\n결정 대기가 스토리 ${blocked}개를 막는 중 — DECISIONS-INBOX.md`) : ''}${exhausted ? `\n무인 소진 ${exhausted}건 — 사람 판단 필요(아침 브리핑)` : ''}`,
+    else if (!spendBlocked) notify(worst ? `슬롯 STOP(exit ${worst.code}) · 라운드 ${round}` : `${yielded ? '반영에 틈 내줌 — ' : '슬롯 '}완주 ${done}배치 · 라운드 ${round}`,
+      `${yielded ? `반영이 기다려 남은 ${batches.length - results.length}배치는 다음 편성으로\n` : ''}${results.map((r) => `${r.code === 0 ? 'OK' : isReviewPendingExit(r.code) ? '리뷰대기' : 'STOP'} ${r.label}`).join('\n')}${blocked ? (fullMode ? `\n사람 몫 ${blocked}건 — 「내가 할 일 뭐야」` : `\n결정 대기가 스토리 ${blocked}개를 막는 중 — DECISIONS-INBOX.md`) : ''}${exhausted ? `\n무인 소진 ${exhausted}건 — 사람 판단 필요(아침 브리핑)` : ''}`,
       // 공개 폴백에는 배치 라벨을 싣지 않는다 — 건수·exit 코드까지만.
       `완주 ${done}건${worst ? ` · STOP exit ${worst.code}` : ''}${blocked ? ` · ${fullMode ? '사람 몫' : '결정 대기'} ${blocked}건` : ''}. ${NTFY_BRIEF}`)
   }
