@@ -134,8 +134,9 @@ const WAIT_OTHER = { to: 'again', busy: true, note: '다른 gap-apply 를 기다
 function judgeEnd(item, end, lines) {
   const commit = says(lines, COMMIT)?.[1], tail = tailOf(lines)
   if (end.code === 0) {
-    if (commit) return { to: 'done', commit, note: says(lines, NO_RESTART) ? '⚠ 러너가 바로 다시 뜨지 않음(할 일 없음 또는 기동 실패 — 다음 예약 때 뜨는지 볼 것)' : undefined }
-    if (says(lines, NO_CHANGE)) return { to: 'done', note: '변경 없음' }
+    const warn = says(lines, NO_RESTART) ? '⚠ 러너가 바로 다시 뜨지 않음(할 일 없음 또는 기동 실패 — 다음 예약 때 뜨는지 볼 것)' : ''
+    if (commit) return { to: 'done', commit, note: warn }
+    if (says(lines, NO_CHANGE)) return { to: 'done', note: ['변경 없음', warn].filter(Boolean).join(' · ') }
     if (says(lines, CANCELLED)) return { ...failed('취소됨'), tail }
     return { ...human('끝 코드 0 인데 결과 줄이 없음'), tail }
   }

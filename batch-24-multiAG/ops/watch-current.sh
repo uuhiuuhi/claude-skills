@@ -68,7 +68,7 @@ while :; do
   age=0; [ "$run" = "작동중" ] && [ "$best" -gt 0 ] && age=$(( ($(date +%s) - best) / 60 ))
   if [ $age -ge 40 ]; then
     if working; then best=$(date +%s); warned=0; age=0
-    elif [ $again -eq 0 ]; then again=1; continue   # 확인하는 사이 끝났거나 다시 움직였을 수 있다 — 잠금·일지·폴더를 처음부터 한 번 더 본다
+    elif [ $again -eq 0 ] || [ ! -f "$LOCK" ] || [ "$(date -r "$SLOTS" +%s 2>/dev/null || echo 0)" != "$lm" ]; then again=1; continue   # 확인하는 사이 끝났거나 다시 움직였을 수 있다 — 잠금·일지·폴더를 처음부터 한 번 더 본다
     else
       echo "KEY=$key"
       echo "🔴 $now | 일지와 러너 폴더 파일이 ${age}분째 그대로($mt) — 멈춘 것으로 본다 · 사람 확인 필요"
