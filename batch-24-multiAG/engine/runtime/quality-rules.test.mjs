@@ -132,6 +132,8 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     assert.equal(at('a.mjs', 'abcd'), 'test:a.mjs > health check')
     assert.equal(at('a.mjs', 'abcd'), at('a.mjs', 'efgh'))
     assert.notEqual(at('a.mjs', 'x'), at('b.mjs', 'x'))
+    // 제목 끝의 (100ms) 는 걸린 시간이 아니다
+    assert.equal(classifyQaFailure(' FAIL  tests/a.test.ts > 제한 시간 (100ms)\nError: x\n').signature, 'test:tests/a.test.ts > 제한 시간 (100ms)')
   })
   it('진짜 타입 오류·린트·빌드 실패는 종전과 같은 종류·서명 — 통과 줄이 섞여도, 뒤에 시험 실패가 있어도', () => {
     const pass = ' ✓ tests/a.test.ts > eslint error 를 build failed 로 적는다 1ms\n', fail = '\n FAIL  tests/z.test.ts > k\nAssertionError: x\n'
@@ -146,7 +148,8 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
       assert.deepEqual([`${r.signature}`, r.kind], [signature, signature.split(':')[0]], text)
     }
     assert.ok(classifyQaFailure(cases[1][0] + fail).excerpt.includes('no-unused-vars'))
-    assert.deepEqual(cases.map(([log]) => classifyQaFailure(log).failures.at(-1)), ['src/a.ts(1,1): error TS2322: x', '3:1  error  안 쓰는 값  no-unused-vars', 'RollupError: x', 'RollupError: x'])
+    // 빌드 오류는 코드 조각에 환경값이 섞일 수 있어 싣지 않는다
+    assert.deepEqual(cases.map(([log]) => classifyQaFailure(log).failures.at(-1)), ['src/a.ts(1,1): error TS2322: x', '3:1  error  안 쓰는 값  no-unused-vars', undefined, undefined])
   })
   it('엔진 배선 — 수리 지시문에 진짜 FAIL 이 실린다(다른 칸이 길어도) · 시험이 찍은 값은 싣지 않는다 · 짚을 줄이 없으면 칸도 없다', () => {
     // 엔진은 실행 즉시 배치를 도는 스크립트라 import 하지 않고 실패 기록을 만드는 문장만 떼어 돌린다

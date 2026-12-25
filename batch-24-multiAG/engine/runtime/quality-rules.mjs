@@ -77,7 +77,8 @@ export function classifyQaFailure(logText) {
     const node = /^[ \t]*✖/.test(m?.[0] ?? '') && /^✖ failing tests:\s*?\n\s*test at (.+?):\d+:\d+[ \t]*\n✖[ \t]+(\S.*)$/m.exec(text)
     const title = node ? `${node[1]} > ${node[2]}` : m?.[1]
     const assertion = /(AssertionError[^\n]{0,80}|Error: expect\([^\n]{0,80})/.exec(text)?.[1] ?? ''
-    signature += title ? title.replace(/\s+\(?\d[\d.]*ms\)?\s*$/, '').trim().slice(0, 160) : assertion.slice(0, 120)
+    // 걸린 시간만 뺀다 — node 는 `(1.2ms)` · Vitest 는 ` 3ms`(제목 끝의 `(100ms)` 는 제목이다)
+    signature += title ? title.replace(/^[ \t]*✖/.test(m[0]) ? /\s+\(\d[\d.]*ms\)\s*$/ : /\s+\d+ms\s*$/, '').trim().slice(0, 160) : assertion.slice(0, 120)
   } else if (kind === 'build') {
     signature += (lines.find((l) => /error/i.test(l)) ?? '').trim().slice(0, 120)
   } else {
@@ -88,11 +89,10 @@ export function classifyQaFailure(logText) {
   const at = (kind === 'test' && (/^[ \t]*FAIL[ \t]+\S|^✖ failing tests:/m.exec(text) ?? failed)) || best
   const start = Math.max(0, text.slice(0, at.index).split('\n').length - 3)
   const excerpt = lines.slice(start, start + 80).join('\n').slice(0, 6000)
-  // 수리 지시문용 — 실패한 시험의 이름과 자리(파일:줄), 타입·린트·빌드 도구가 낸 오류 줄만. 시험·스크립트가 찍은 값은 담지 않는다
-  const built = kind === 'build' ? KIND_MARKERS.find(([k]) => k === 'build')[2].exec(text) : null
+  // 수리 지시문용 — 실패한 시험의 이름과 자리(파일:줄), 타입·린트 오류 줄만. 시험·스크립트가 찍은 값과 빌드 오류(코드 조각에 환경값이 섞인다)는 담지 않는다
   const FAILURE_LINE = { test: /^[ \t]*FAIL[ \t]/m.test(text) ? /^[ \t]*(?:FAIL[ \t]|❯[ \t]+\S+:\d+:\d+[ \t]*$)/ : new RegExp(`${FAILED_TEST.source}|^[ \\t]*test at .+:\\d+:\\d+[ \\t]*$`),
     typecheck: /error TS\d{4}/, lint: /^[ \t]*\d+:\d+[ \t]+error\b|^\S.*\.[cm]?[jt]sx?$/ }[kind]
-  const found = FAILURE_LINE ? lines.filter((l) => FAILURE_LINE.test(l)) : built ? text.slice(built.index).split('\n').slice(0, 12) : []
+  const found = FAILURE_LINE ? lines.filter((l) => FAILURE_LINE.test(l)) : []
   const failures = [...new Set(found.map((l) => l.trim().slice(0, 300)).filter(Boolean))].slice(0, 12)
   return { kind, signature, excerpt, failures }
 }
