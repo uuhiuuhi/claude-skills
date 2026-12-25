@@ -127,6 +127,10 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:합')
     assert.equal(classifyQaFailure(spec('12')).signature, 'test:합')
     assert.ok(classifyQaFailure(spec('12')).excerpt.includes('1 !== 2'))
+    // 제목만 같은 다른 실패는 다른 원인이다(node --test 줄에는 파일 이름이 없다)
+    const same = (why) => classifyQaFailure(`✖ health check (1.7ms)\n\n✖ failing tests:\n\n✖ health check (1.7ms)\n  AssertionError [ERR_ASSERTION]: ${why}\n`).signature
+    assert.notEqual(same('missing migration'), same('access denied'))
+    assert.ok(same('missing migration').startsWith('test:health check'))
   })
   it('진짜 타입 오류·린트·빌드 실패는 종전과 같은 종류·서명 — 통과 줄이 섞여도, 뒤에 시험 실패가 있어도', () => {
     const pass = ' ✓ tests/a.test.ts > eslint error 를 build failed 로 적는다 1ms\n', fail = '\n FAIL  tests/z.test.ts > k\nAssertionError: x\n'

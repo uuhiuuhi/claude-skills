@@ -72,9 +72,11 @@ export function classifyQaFailure(logText) {
     signature += `${file.trim()}:${rule}`
   } else if (kind === 'test') {
     // FAIL 줄(파일 > 케이스)을 우선한다 — 그 앞의 `× 케이스` 요약 줄에는 파일이 없다
-    const m = /^[ \t]*FAIL[ \t]+(\S.*)$/m.exec(text) || failed
+    const file = /^[ \t]*FAIL[ \t]+(\S.*)$/m.exec(text)
+    const m = file || failed
     const assertion = /(AssertionError[^\n]{0,80}|Error: expect\([^\n]{0,80})/.exec(text)?.[1] ?? ''
     signature += m ? m[1].replace(/\s+\(?\d[\d.]*ms\)?\s*$/, '').trim().slice(0, 160) : assertion.slice(0, 120)
+    if (!file && failed && assertion && /^[ \t]*(?:✖|not ok)/.test(failed[0]) && !failed[1].includes('::')) signature += ` — ${assertion.trim().slice(0, 80)}` // 파일 이름이 없는 줄(node --test·TAP)은 제목만으로 다른 실패와 섞인다
   } else if (kind === 'build') {
     signature += (lines.find((l) => /error/i.test(l)) ?? '').trim().slice(0, 120)
   } else {
