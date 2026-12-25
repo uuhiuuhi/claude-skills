@@ -1889,14 +1889,14 @@ describe('[engine-e2e][검사 범위 이월] 통과 못 한 코드는 커밋된 
   })
   it('다시 볼 파일과 이름만 같은 다른 파일을 읽은 것은 읽은 것이 아니다', () => {
     const fx = setup()
-    mkdirSync(join(fx.proj, 'src', 'z')); commit(fx, '이웃 파일', { 'src/z/a.ts': 'export const z = 1\n' })
-    const first = runEngine(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--auto-repair', '2'], env: { E2E_REVIEW_EDIT: 'break', E2E_REPAIR_FIX: '1', E2E_REPAIR_EXTRA: 'src/z/a.ts' } })
+    mkdirSync(join(fx.proj, 'src', 'z(1)')); commit(fx, '이웃 파일', { 'src/z(1)/a.ts': 'export const z = 1\n' })
+    const first = runEngine(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--auto-repair', '2'], env: { E2E_REVIEW_EDIT: 'break', E2E_REPAIR_FIX: '1', E2E_REPAIR_EXTRA: 'src/z(1)/a.ts' } })
     assert.equal(first.status, 8, first.out.slice(-3000))
     preserve(fx, '회수 2-1', 8)
     const review = (env = {}) => runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex', '--force'], env })
     const r = review() // 스텁은 목록의 첫 파일(src/a.ts)만 연다
     assert.equal(r.status, 4, r.out.slice(-3000))
-    assert.match(r.out, /읽은 기록 없이[^\n]*src\/z\/a\.ts/)
+    assert.match(r.out, /읽은 기록 없이[^\n]*src\/z\(1\)\/a\.ts/)
     const read = review({ E2E_CODEX_READ_ALL: '1' })
     assert.equal(read.status, 0, read.out.slice(-3000))
   })

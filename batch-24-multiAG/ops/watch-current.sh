@@ -59,7 +59,8 @@ while :; do
   lm=$(date -r "$SLOTS" +%s 2>/dev/null || echo 0)
   [ "$lm" -gt "$best" ] && best=$lm
   if [ "$run" = "작동중" ] && [ $(( $(date +%s) - best )) -ge 300 ]; then
-    wf=$(find "$RU" "${RU%/}"-wt[0-9]* \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
+    dirs=("$RU"); for d in "${RU%/}"-wt*; do [[ "$d" =~ -wt[0-9]+$ ]] && dirs+=("$d"); done
+    wf=$(find "${dirs[@]}" \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
     [ "${wf:-0}" -gt "$best" ] && best=$wf
   fi
   mt=$(date -d "@$best" +%H:%M 2>/dev/null)

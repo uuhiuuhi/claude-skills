@@ -69,8 +69,11 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   const scopes = Array.isArray(files) && older ? pathspecChunks([...files, ...now.map(c => c.path)]) : null;
   let diff = body(revision, scopes ?? [['.']]);
   const changes = list(revision, scopes ?? [[]]);
-  // Every file touched now is also shown against HEAD: a revert plus one comment is not cancelled out, yet reads as a comment-only change against the older base.
-  diff += body('HEAD', pathspecChunks(now.map(c => c.path)));
+  // So is a revert plus one comment: comment-only against the older base, code against HEAD. One body per file — splitDiffByFile keeps the last one,
+  // so showing both would hide the carried-over lines (and tests) of a file this run barely touched.
+  const code = (path, text) => classifyRisk({ files: [path], diff: text }).category !== 'docs';
+  const swap = now.filter(c => !changes.some(x => x.path === c.path) || (implementationFile(c.path) && !code(c.path, body(revision, pathspecChunks([c.path]))) && code(c.path, body('HEAD', pathspecChunks([c.path]))))).map(c => c.path);
+  if (swap.length) diff = diff.split(/(?=^diff --git )/m).filter(part => !swap.includes(/^diff --git a\/.+? b\/(.+)/.exec(part)?.[1])).join('') + body('HEAD', pathspecChunks(swap));
   changes.push(...now.filter(c => !changes.some(x => x.path === c.path)));
   for (const path of git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
     if (generated.test(path)) continue;

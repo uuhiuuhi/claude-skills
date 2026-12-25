@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { splitDiffByFile } from './quality-rules.mjs';
 import { classifyRisk, changedCoverage, gatePlan, authorizationVerdict, runQuality, fingerprint, collectChanges, executeGate, executedTestVerdict, apiAuthorizationVerdict, qualityRunOutcome, qualityFailureKind } from './quality-gates.mjs';
 import { testIntegrityFindings } from './quality-rules.mjs';
 import { readRecord } from './schema-migration.mjs';
@@ -431,6 +432,14 @@ test('collectChanges carry-over failure: a revert to the old base plus one comme
   const c = collectChanges(fx.root, fx.from, ['src/old.ts']);
   assert.deepEqual(c.changes.map(x => `${x.status} ${x.path}`), ['M src/old.ts']);
   assert.notEqual(classifyRisk(c).category, 'docs');
+});
+test('collectChanges carry-over boundary: a comment added now does not hide the carried-over code and tests of that file', t => {
+  const fx = carried(t);
+  for (const p of OWN) fx.put(p, readFileSync(join(fx.root, p), 'utf8') + '// note\n');
+  const before = collectChanges(fx.root, fx.from, OWN), by = splitDiffByFile(before.diff);
+  assert.equal((before.diff.match(/^diff --git /gm) ?? []).length, 2, before.diff);
+  for (const p of OWN) assert.ok(by[p].added.length > 1, p + ' — 앞 회차에 보존된 줄이 사라졌다');
+  assert.notEqual(classifyRisk(before).category, 'docs');
 });
 test('carry-over integrity failure: deleting a test that landed after the base is blocked once', async t => {
   const fx = carried(t);

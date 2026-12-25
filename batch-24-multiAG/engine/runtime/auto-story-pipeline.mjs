@@ -1107,12 +1107,19 @@ const reviewResults = {}; // story → 매니페스트용 요약
 const reviewFingerprints = {}; // story → 그 검토가 끝난 때의 코드 지문
 /** (2026-12-25) 앞 검토가 무효가 될 때 남긴 「다음 검토가 꼭 볼 파일」(state.rereview) 가운데 지금 있는 것 — 다 읽은 유효한 검토가 끝나면 markDone('review') 가 지운다. */
 const rereviewOf = (story) => (state.rereview?.[story] ?? []).filter((f) => statSync(resolve(f), { throwIfNoEntry: false })?.isFile());
-/** 다시 볼 파일을 읽은 흔적인가 — 파일명만 맞는 것은 저장소에 그 이름이 하나뿐일 때만 받는다(`internal/index.ts` 대신 `public/index.ts` 를 읽고 통과하지 않게). */
+/** 다시 볼 파일을 읽은 흔적인가 — 저장소에 같은 이름이 또 있으면 적힌 경로가 이 파일만 가리켜야 한다(`internal/index.ts` 대신 `public/index.ts` 를 읽고 통과하지 않게). */
 function readAgainFor(file, ev) {
-  const p = normPath(file), at = p.lastIndexOf('/'), dir = p.slice(0, Math.max(at, 0)), base = p.slice(at + 1);
-  if ([...ev.commands, ...ev.filePaths].map(normPath).some((h) => h.includes(p) || (dir && h.includes(dir) && h.includes(base)))) return true;
-  const same = git(['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', `:(top,icase,glob)**/${base.replace(/[[\]*?\\]/g, '\\$&')}`]);
-  return same.code === 0 && same.out.split('\0').filter(Boolean).length <= 1 && readEvidenceFor(file, ev);
+  const p = normPath(file), at = p.lastIndexOf('/'), dir = p.slice(0, Math.max(at, 0)), base = p.slice(at + 1), root = normPath(resolve('.')) + '/', roots = [root, root.replace(/^(\w):/, '/$1'), './'];
+  const r = git(['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', `:(top,icase,glob)**/${base.replace(/[[\]*?\\]/g, '\\$&')}`]);
+  if (r.code !== 0) return false;
+  const others = r.out.split('\0').filter(Boolean).map(normPath).filter((q) => q !== p);
+  if (!others.length) return readEvidenceFor(file, ev);
+  const names = (t) => t === p || (p.endsWith(`/${t}`) && !others.some((q) => q === t || q.endsWith(`/${t}`)));
+  return [...ev.commands, ...ev.filePaths].map(normPath).some((h) => {
+    // 괄호는 경로에 쓰인다(`app/(shell)/page.tsx`) — 가르는 글자로 보지 않는다
+    const words = h.split(/[\s'"`|;<>]+/).map((t) => t.slice((roots.find((r) => t.startsWith(r)) ?? '').length));
+    return words.some(names) || (words.includes(base) && dir && words.some((t) => t === dir)); // 뒤쪽 = `cd src/internal; cat index.ts`
+  });
 }
 /** (2026-12-25) 이번 실행의 검토가 지금 코드를 본 것이 아닌가 — 검토 뒤 QA 재검증의 자동 수리가 코드를 바꾸면 고치기 전 코드를 읽은 검토로 완료됐다.
  *  이번 실행이 건너뛴(저장된 기록이 유효했던) 검토도 같다 — 뒤 단계의 수리가 코드를 바꿀 수 있다.
@@ -1947,6 +1954,7 @@ function holdBaseMissing(story) {
   holdForLater(story, BASE_MISSING, "qa", "quality base commit missing");
 }
 /** 품질 루프 — true = 통과 · false = 보류(기준 커밋 없음 · 환경 실패 재시도 소진 — 코드 실패가 아니다 · 호출부가 이 스토리만 남긴다) · 코드 실패는 안에서 STOP(exit 1). */
+const repaired = new Set(); // 이번 실행에서 자동 수리가 돈 스토리
 function runQualityLoop(story) {
   if (dryRun) { note(`[${story}][QUALITY] dry-run — no commands or manifests`); return true; }
   let envTries = 0, timeoutTries = 0;
@@ -1983,8 +1991,6 @@ function runQualityLoop(story) {
       const pending = unstartedOf(story);
       if (pending.files.length) writeFileSync(unstartedFile, JSON.stringify(pending.files));
       gatherScope();
-      // 검토 뒤 수리가 들어왔으면 검사를 돌리기 전에 적어 둔다 — 검사 도중 강제로 끊기면 종료 훅이 돌지 않는다
-      if (staleReview(story)) { keepForRereview(story); saveState(); }
       const scopeFiles = state.unverified?.[story]?.files ?? null;
       if (scopeFiles) writeFileSync(scopeFile, JSON.stringify(scopeFiles));
       const mutex = process.env.AUTO_QA_MUTEX ? acquireQaMutex({ path: process.env.AUTO_QA_MUTEX, log: (m) => note(`[${story}][QUALITY] ${m}`) }) : null;
@@ -2106,6 +2112,9 @@ function runQualityLoop(story) {
     q.attempts++;
     note(`[${story}][REPAIR] ${d.why} — kind=${failure.kind}`);
     runStage("dev", story, { role: "repair", attempt: q.attempts, maxAttempts: autoRepair, failure, integrity: integ });
+    repaired.add(story);
+    // 다시 검사하기 전에 적어 둔다 — 검사 도중 강제로 끊기면 종료 훅이 돌지 않는다
+    if (staleReview(story)) { keepForRereview(story); saveState(); }
   }
 }
 
@@ -2427,8 +2436,8 @@ for (const story of stories) {
     if (final?.quality?.codeFingerprint === codeFingerprint() && recoveryPendingOnly(final?.completion?.criteria, { stages })) {
       note(`⏳ [${story}] 회수 대기(exit ${REVIEW_PENDING_EXIT}) — 마감 재검수가 지적을 남겨 in-progress 로 내려갔다 · 다음 편성이 회수(dev)를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
       recoveryPendingStories.push(story);
-      // 검토 전용 회차에서는 코드가 바뀔 일이 자동 수리뿐이다 — 문서(지적 기록)만 남은 보통의 회수 대기는 종전대로 이어 간다
-      if ((voided || (!stages.includes('dev') && treePaths().some(gatedPath))) && stopHere(story)) break;
+      // 검토 전용 회차에서 자동 수리가 돌았으면 그 코드가 남는다 — 지적 기록만 남은 보통의 회수 대기는 종전대로 이어 간다
+      if ((voided || (!stages.includes('dev') && repaired.has(story))) && stopHere(story)) break;
       continue;
     }
     note(`✖ COMPLETION STOP — [${story}] ${final?.completion?.verdict ?? 'not-verified'} · done/commit/push blocked · ${JSON.stringify(final?.completion?.criteria?.filter(c => c.result !== 'pass'))}`);
