@@ -3,6 +3,7 @@
 # 사용: AUTO_RUNNER_DIR=<러너 폴더> bash gap-queue.sh add --id <id> --script <적용스크립트.sh> --msg "<커밋 메시지>" [--add "<경로 …>"] [--wait-min 1440] [--engine-canonical <폴더>] [--batch-edge]
 #       … gap-queue.sh list | remove --id <id> | retry --id <id>
 #       … gap-queue.sh run [--max-min 2880]      # 백그라운드 칸에 띄우는 유일한 반영 줄 — 전부 끝나거나 사람이 볼 일이 생기면 끝난다
+#       run 이 도는 동안 줄에 있는 건은 한 틈에 이어 들어간다(2026-12-25 · 최대 10건 · --engine-canonical 을 준 건은 자기 틈에서 따로). claim·settle 은 gap-apply.sh 본체 전용이다.
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 AUTO_RUNNER_DIR="$(cygpath -ma "$RUNNER")"; AUTO_BATCH_STATE_DIR="$(cygpath -ma "$STATE")"; AUTO_RUNNER_TASK="$TASK"
 export AUTO_RUNNER_DIR AUTO_BATCH_STATE_DIR AUTO_RUNNER_TASK

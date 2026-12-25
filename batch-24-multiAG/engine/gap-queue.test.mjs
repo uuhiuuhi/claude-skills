@@ -1,9 +1,9 @@
 // 2026-12-24 반영 줄(ops/gap-queue)과 진행 표시기(ops/watch-current.sh) 시험 — 사용자 결정 「지휘 창 칸 = 러너 진행 1줄 + 반영 줄 1줄」.
 // 가짜 gap-apply 가 시나리오대로 유지보수 잠금·로그 줄·끝 줄을 만든다. 진짜 러너·상태 폴더·예약 작업은 만지지 않는다(전부 임시 폴더).
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { after, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -463,6 +463,231 @@ describe('gap-queue run — 도는 중·다시 띄움·사라짐', SKIP, () => {
     const r = await t.q('run', '--max-min', '0.02')
     assert.equal(r.code, 0); assert.match(r.out, /시한 끝[\s\S]*1\. a \[running\]/)
     assert.equal(t.item('a').status, 'running')
+  })
+})
+
+// ── 한 틈에 여러 건(2026-12-25) — 첫 건을 넣은 본체가 같은 멈춤에서 다음 건을 claim 으로 받아 넣고 settle 로 결과를 적는다 ──
+const took = (id, n = 1) => `이어 받음 id=${id} req=${REQ(n)} — 같은 멈춤에서 넣는다(2번째)`
+const chained = (t, id, more = {}) => running(t, id, { chained: REQ(1), ...more })
+describe('gap-queue — 한 틈에 여러 건: 판정', SKIP, () => {
+  /** 산 run(= 이 시험 프로세스)이 있는 것처럼 — chain 을 다르게 주면 이어 받기를 모르는 옛 run 이다 */
+  const liveRun = (t, chain) => { const me = `${process.pid} ${Date.now()}`; writeFileSync(t.at('gap-queue.run.lock'), me); if (chain !== null) writeFileSync(t.at('gap-queue.run.chain'), chain ?? me) }
+  const claim = (t, n = 1) => t.q('claim', '--req', REQ(n))
+  const settle = (t, id, code, ...more) => t.q('settle', '--id', id, '--req', REQ(1), '--exit', String(code), ...more)
+  const waiting = (t, id, more = {}) => ({ ...running(t, id), status: 'waiting', ...more })
+
+  it('첫 건이 「변경 0」이면 뒤에 이어 받은 건의 커밋을 첫 건의 결과로 세지 않는다 · 첫 건이 커밋했으면 자기 커밋', async () => {
+    const t = setup([{ lines: [...BOUNDARY, '변경 0 — 커밋 없음', took('b'), '커밋 bbbbbbb (이전 00000000)', '완료 — 재개'], code: 0 }]); await t.add('a')
+    assert.equal((await t.q('run')).code, 0)
+    assert.deepEqual([t.item('a').status, t.item('a').commit, t.item('a').note], ['done', null, '변경 없음'])
+    const u = setup([{ lines: [...BOUNDARY, '커밋 aaaaaaa (이전 00000000)', took('b'), '변경 0 — 커밋 없음', '완료 — 재개', '재기동 1회 — lock 없음(할 일이 없거나 기동 실패 · 일지 확인)'], code: 0 }]); await u.add('a')
+    assert.equal((await u.q('run')).code, 0)
+    assert.equal(u.item('a').commit, 'aaaaaaa'); assert.match(u.item('a').note, /러너가 바로 다시 뜨지 않음/, '재기동 줄은 구간 전체에서 본다')
+  })
+
+  it('이어 받은 건을 넣던 중 본체가 사라짐 → 첫 건에는 남의 커밋을 적지 않는다', async () => {
+    const t = setup([{ lines: [...BOUNDARY, '변경 0 — 커밋 없음', took('b'), '커밋 bbbbbbb (이전 00000000)'] }]); await t.add('a')
+    assert.equal((await t.q('run')).code, 3)
+    assert.deepEqual([t.item('a').status, t.item('a').commit], ['failed', null])
+  })
+
+  it('claim — 맨 앞의 waiting 1건을 running(chained)으로 바꾸고 JSON 한 줄과 메시지 파일을 준다 · 내 요청의 항목과 done 은 건너뛴다', async () => {
+    const t = setup(), msg = '첫 줄 "따옴표" $HOME\n\n둘째 줄'
+    t.write([{ ...waiting(t, 'z'), status: 'done' }, running(t, 'a', { req: REQ(1) }), waiting(t, 'b', { msg, add: 'docs x/y' }), waiting(t, 'c')]); liveRun(t)
+    const r = await claim(t), o = JSON.parse(r.out)
+    assert.equal(r.code, 0); assert.equal(r.out.trim().split('\n').length, 1)
+    assert.deepEqual([o.id, o.script, o.add], ['b', fwd(t.at('apply.sh')), 'docs x/y'])
+    assert.equal(readFileSync(o.msgFile, 'utf8'), msg)
+    assert.deepEqual(t.items().map((i) => [i.id, i.status, i.chained ?? null]), [['z', 'done', null], ['a', 'running', null], ['b', 'running', REQ(1)], ['c', 'waiting', null]])
+    assert.equal((await claim(t)).out, '', '앞 건의 결과가 적히기 전에는 더 주지 않는다')
+  })
+
+  it('claim 거부 — 이어 받기를 모르는 옛 run · run 없음 · run 죽음 · 앞이 failed·엔진 폴더 지정·남의 running', async () => {
+    const cases = {
+      '옛 run(표시 없음)': (t) => { t.write([waiting(t, 'b')]); liveRun(t, null) },
+      '옛 run(앞선 run 의 표시가 남음)': (t) => { t.write([waiting(t, 'b')]); liveRun(t, `${process.pid} 1`) },
+      'run 없음': (t) => { t.write([waiting(t, 'b')]); writeFileSync(t.at('gap-queue.run.chain'), `${process.pid} 1`) },
+      'run 죽음': (t) => { const pid = deadPid(); t.write([waiting(t, 'b')]); for (const f of ['gap-queue.run.lock', 'gap-queue.run.chain']) writeFileSync(t.at(f), `${pid} 1800000000000`) },
+      '빈 잠금': (t) => { t.write([waiting(t, 'b')]); for (const f of ['gap-queue.run.lock', 'gap-queue.run.chain']) writeFileSync(t.at(f), '') },
+      '앞이 failed': (t) => { t.write([{ ...waiting(t, 'a'), status: 'failed', exit: 1 }, waiting(t, 'b')]); liveRun(t) },
+      '엔진 폴더 지정': (t) => { t.write([waiting(t, 'b', { engineCanonical: 'C:/x' }), waiting(t, 'c')]); liveRun(t) },
+      '남의 running': (t) => { t.write([running(t, 'a', { req: REQ(5) }), waiting(t, 'b')]); liveRun(t) },
+      '줄 파일 없음': (t) => liveRun(t),
+    }
+    for (const [why, make] of Object.entries(cases)) {
+      const t = setup(); make(t)
+      const before = existsSync(t.at('gap-queue.json')) && t.items(), r = await claim(t)
+      assert.deepEqual([r.code, r.out], [0, ''], why)
+      assert.deepEqual(existsSync(t.at('gap-queue.json')) && t.items(), before, why)
+    }
+  })
+
+  it('settle — 성공·변경 0·실패를 적는다 · 늦은 것과 남의 것은 거부', async () => {
+    const t = setup(); t.write([chained(t, 'b'), chained(t, 'c'), chained(t, 'd'), running(t, 'e', { req: REQ(1) }), chained(t, 'f', { chained: REQ(2) })])
+    assert.equal((await settle(t, 'b', 0, '--commit', 'bbbbbbb')).code, 0)
+    assert.equal((await settle(t, 'c', 0)).code, 0)
+    assert.equal((await settle(t, 'd', 3, '--commit', 'ddddddd', '--note', '핀 재기록 실패')).code, 0)
+    assert.deepEqual(t.items().slice(0, 3).map((i) => [i.status, i.commit, i.note, i.exit ?? null]), [['done', 'bbbbbbb', null, null], ['done', null, '변경 없음', null], ['failed', 'ddddddd', '핀 재기록 실패', 3]])
+    const now = t.items()
+    for (const id of ['b', 'd', 'e', 'f', 'none']) assert.equal((await settle(t, id, 0, '--commit', '9999999')).code, 2, id)
+    assert.equal((await settle(t, 'f', 'x')).code, 2)
+    assert.deepEqual(t.items(), now)
+  })
+
+  it('남의 산 유지보수 잠금이 보이면 항목을 waiting 으로 둔 채(부르지 않고) 기다리고 · 그 본체가 이어 받으면 settle 결과로 끝낸다', async () => {
+    const t = setup([ok('ccccccc')]); t.lock(REQ(1)); t.log(`${stamp} ${BOUNDARY[0]}`); await t.add('b')
+    const run = t.start('run')
+    await t.until(() => t.item('b').note, '기다리는 이유')
+    for (let k = 0; k < 20; k++) { assert.equal(t.item('b').status, 'waiting'); await new Promise((r) => setTimeout(r, 25)) }
+    assert.equal(JSON.parse((await claim(t)).out).id, 'b')
+    await new Promise((r) => setTimeout(r, 400))
+    assert.deepEqual([t.item('b').status, t.item('b').chained, t.calls().length], ['running', REQ(1), 0], '본체가 넣는 동안 run 은 건드리지 않는다')
+    await t.add('c'); await settle(t, 'b', 0, '--commit', 'bbbbbbb')
+    rmSync(t.at('gap-apply.lock'))
+    const r = await run.done
+    assert.equal(r.code, 0, r.out); assert.match(r.out, /반영 줄 끝 — 2건[\s\S]*✅ b — 커밋 bbbbbbb · chore: b[\s\S]*✅ c — 커밋 ccccccc/)
+    assert.deepEqual([t.calls().length, t.calls()[0].args[2]], [1, 'chore: c'])
+  })
+
+  it('이어 받은 뒤 settle 전에 본체가 사라짐 → 사람 확인(커밋했으면 기록하고 retry 거부) · 늦은 settle 거부 · retry 하면 보통 항목', async () => {
+    for (const [lines, commit] of [[[took('b')], null], [[took('b'), '커밋 bbbbbbb (이전 00000000)'], 'bbbbbbb']]) {
+      const t = setup([ok('ccccccc')]); t.write([chained(t, 'b')]); t.lock(REQ(1), deadPid()); t.log(...lines.map((l) => `${stamp} ${l}`))
+      const r = await t.q('run')
+      assert.equal(r.code, 3, r.out); assert.match(r.out, /🔴 사람 확인 필요/)
+      assert.deepEqual([t.item('b').status, t.item('b').exit, t.item('b').commit, t.calls().length], ['failed', 3, commit, 0])
+      assert.equal((await settle(t, 'b', 0)).code, 2)
+      assert.equal((await t.q('retry', '--id', 'b')).code, commit ? 2 : 0)
+      if (!commit) { assert.equal((await t.q('run')).code, 0); assert.equal(t.item('b').commit, 'ccccccc') }
+    }
+  })
+})
+
+describe('한 틈에 여러 건 — 진짜 gap-apply.sh(가짜 예약 작업 · 임시 저장소)', { skip: (process.platform !== 'win32' || !HAS_BASH) && 'Windows·bash 에서만', concurrency: 2, timeout: 600_000 }, () => {
+  const bin = join(ROOT, 'bin'), pathKey = Object.keys(process.env).find((k) => /^path$/i.test(k))
+  mkdirSync(bin)
+  // 가짜 powershell — 예약 작업은 파일 하나(task)로 흉내 내고, 분리 실행 등록은 그 실행 스크립트를 바로 띄운다. 프로세스 조회만 진짜로 넘긴다
+  writeFileSync(join(bin, 'powershell'), ['#!/usr/bin/env bash', 'c="${*: -1}"; f="$AUTO_BATCH_STATE_DIR/task"', 'case "$c" in',
+    '  *Register-ScheduledTask*) s="$(printf %s "$c" | grep -o \'[^"]*gap-apply-detached-[^"\\\\]*\\.sh\' | head -1)"; echo "$s" >> "$AUTO_BATCH_STATE_DIR/registered"; nohup bash "$s" > /dev/null 2>&1 < /dev/null & echo REGISTERED ;;',
+    '  *Disable-ScheduledTask*) echo False > "$f" ;;', '  *Enable-ScheduledTask*) echo True > "$f"; echo on >> "$f.on" ;;', '  *Settings.Enabled*) cat "$f" ;;',
+    '  *ScheduledTask*) ;;', '  *) exec powershell.exe "$@" ;;', 'esac', ''].join('\n'))
+  writeFileSync(join(bin, 'sleep'), '#!/usr/bin/env bash\nexec /usr/bin/sleep 0.3\n')
+
+  /** 러너 저장소 + 도는 중인 척하는 runner.lock — free() 하면 본체가 틈을 잡는다 */
+  function real({ apply = fwd(join(OPS, 'gap-apply.sh')) } = {}) {
+    // 살피는 간격 0.5초 — 본체가 잠금을 놓고 끝 줄을 쓰기까지의 짧은 틈을 「사라짐」(3회 연속)으로 보지 않게(실제 30초)
+    const t = setup([], { GAP_QUEUE_POLL_MS: '500', GAP_QUEUE_APPLY: apply, AUTO_RUNNER_TASK: 'gap-chain-test-no-such-task', [pathKey]: `${bin};${process.env[pathKey]}`, AUTO_RUNNER_DIR: fwd(join(ROOT, `s${seq + 1}`, 'runner')) })
+    const repo = join(t.dir, 'runner'), git = (...a) => { const r = spawnSync('git', a, { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim() }
+    for (const d of ['tools/auto', '_bmad-output', 'docs']) { mkdirSync(join(repo, d), { recursive: true }); writeFileSync(join(repo, d, 'base.txt'), 'base\n') }
+    writeFileSync(join(repo, 'tools', 'auto', 'auto.config.json'), JSON.stringify({ project: 'fake', stateDir: fwd(t.dir) }))
+    git('init', '-q'); for (const [k, v] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['core.autocrlf', 'false']]) git('config', k, v)
+    git('add', '-A'); git('commit', '-qm', 'base')
+    writeFileSync(t.at('task'), 'True\n'); writeFileSync(t.at('runner.lock'), '{}')
+    writeFileSync(t.at('runtime-pin.json'), JSON.stringify({ commit: 'old' }))
+    const text = (f) => (existsSync(t.at(f)) ? readFileSync(t.at(f), 'utf8') : '')
+    return {
+      ...t, repo, git, text,
+      put: async (id, body, ...more) => { writeFileSync(t.at(`${id}.sh`), `set -e\n${body}\n`); const r = await t.q('add', '--id', id, '--script', t.at(`${id}.sh`), ...(more.includes('--msg') ? [] : ['--msg', `chore: ${id}`]), ...more); assert.equal(r.code, 0, r.out) },
+      free: () => rmSync(t.at('runner.lock')),
+      subjects: () => git('log', '--format=%s', '--reverse').split('\n').slice(1),
+      gaps: () => text('registered').split('\n').filter(Boolean).length,
+      wait: (cond, what) => long(cond, () => `${what}\n${text('gap-apply.log')}\n${text('gap-apply-detached.out')}`),
+      /** 도구 줄만(시각 뺌) */
+      tool: () => text('gap-apply.log').split('\n').map((l) => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[gap-apply\] (.*)$/.exec(l)?.[1]).filter(Boolean),
+    }
+  }
+  const long = async (cond, what) => { for (const t0 = Date.now(); ;) { try { if (cond()) return } catch { /* 쓰는 중 */ } if (Date.now() - t0 > 120_000) assert.fail(`기다리다 끝남: ${what()}`); await new Promise((r) => setTimeout(r, 100)) } }
+  const doc = (n) => `echo ${n} > _bmad-output/${n}.txt`
+  /** 진짜 ops 사본에서 gap-queue.mjs 만 바꾼 것 — 본체는 그 옆의 것을 부른다(run 은 진짜) */
+  const opsWith = (name, code) => { const d = join(ROOT, name); cpSync(OPS, d, { recursive: true }); writeFileSync(join(d, 'gap-queue.mjs'), code); return fwd(join(d, 'gap-apply.sh')) }
+  const norm = (lines) => lines.map((l) => l.replace(/[0-9a-f]{7,40}/g, 'SHA').replace(/req=\S+/, 'req=R').replace(/취소 = .*\)/, '취소 = X)'))
+
+  it('늦게 줄에 오른 건까지 한 번 세운 김에 차례로 넣는다 · 실패한 건만 되돌리고 멈춘 뒤 러너는 재개한다', async () => {
+    const t = real(), msg = '첫 줄 "따옴표" $HOME * (괄호)\n\n둘째 줄'
+    await t.put('a', 'echo a > docs/a.txt; git add docs; git commit -qm "self a"')   // 스스로 커밋 = 도구에게는 변경 0
+    const run = t.start('run')
+    await t.wait(() => t.item('a').req, 'a 의 요청 번호')
+    await t.put('b', 'echo b > docs/b.txt', '--add', 'docs', '--msg', msg)
+    await t.put('c', 'echo c > tools/auto/c.txt')
+    await t.put('d', 'echo d > docs/d.txt; echo d > _bmad-output/d.txt')   // 앞 건의 --add docs 가 남아 있으면 통과해 버린다
+    await t.put('e', doc('e'))
+    t.free()
+    const r = await run.done
+    assert.equal(r.code, 1, `${r.out}\n${t.text('gap-apply.log')}`)
+    const head = t.git('rev-parse', 'HEAD'), sha = (n) => t.git('rev-parse', '--short', `HEAD~${n}`)
+    assert.deepEqual(t.items().map((i) => [i.id, i.status, i.commit ?? null]), [['a', 'done', null], ['b', 'done', sha(1)], ['c', 'done', sha(0)], ['d', 'failed', null], ['e', 'waiting', null]])
+    assert.deepEqual([t.item('d').exit, /범위/.test(t.item('d').note)], [1, true])
+    assert.deepEqual(t.subjects(), ['self a', '첫 줄 "따옴표" $HOME * (괄호)', 'chore: c']); assert.equal(t.git('log', '-1', '--format=%B', 'HEAD~1'), msg)
+    assert.equal(t.git('status', '--porcelain'), '')
+    assert.deepEqual([t.gaps(), t.text('task.on'), t.text('task').trim()], [1, 'on\n', 'True'], '한 번 세우고 한 번 켠다')
+    assert.equal(JSON.parse(t.text('runtime-pin.json')).commit, head)
+    assert.ok(!existsSync(t.at('gap-apply.disabled.json')) && !existsSync(t.at('gap-apply.lock')))
+    assert.match(r.out, /✅ a — 변경 없음[^\n]*\n✅ b — 커밋 \w+[^\n]*\n✅ c — 커밋/)
+  })
+
+  it('한 틈에 최대 10건 — 나머지는 다음 틈 · 핀 백업은 틈마다 한 번(원본)', async () => {
+    const t = real(), ids = Array.from({ length: 11 }, (_, k) => `i${k}`)
+    for (const id of ids) await t.put(id, `echo ${id} > tools/auto/${id}.txt`)
+    const run = t.start('run')
+    await t.wait(() => t.item('i0').req, '요청 번호'); t.free()
+    const r = await run.done
+    assert.equal(r.code, 0, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.deepEqual(t.subjects(), ids.map((i) => `chore: ${i}`))
+    assert.deepEqual([t.gaps(), t.tool().filter((l) => l.startsWith('이어 받음')).length], [2, 9])
+    const baks = readdirSync(t.dir).filter((f) => f.startsWith('runtime-pin.json.bak-')).sort()
+    assert.equal(JSON.parse(t.text(baks[0])).commit, 'old', '둘째 건이 원본 백업을 덮지 않는다')
+  })
+
+  it('직접 건 gap-apply 가 먼저 기다리고 있어도 줄에 선 건을 같은 틈에 넣는다', async () => {
+    const t = real(); writeFileSync(t.at('direct.sh'), `${doc('direct')}\n`)
+    const env = { ...process.env, AUTO_RUNNER_DIR: fwd(t.repo), AUTO_BATCH_STATE_DIR: fwd(t.dir), AUTO_RUNNER_TASK: 'gap-chain-test-no-such-task', [pathKey]: `${bin};${process.env[pathKey]}` }
+    delete env.ENGINE_CANONICAL
+    const d = spawnSync('bash', [fwd(join(OPS, 'gap-apply.sh')), '--go', fwd(t.at('direct.sh')), 'chore: direct'], { env, encoding: 'utf8' })
+    assert.equal(d.status, 0, d.stdout + d.stderr)
+    await t.put('b', doc('b'))
+    const run = t.start('run')
+    await t.wait(() => t.item('b').note, 'run 이 기다리기 시작'); t.free()
+    const r = await run.done
+    assert.equal(r.code, 0, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.deepEqual([t.subjects(), t.gaps(), t.item('b').commit], [['chore: direct', 'chore: b'], 1, t.git('rev-parse', '--short', 'HEAD')])
+  })
+
+  it('이어 받은 건의 상태를 확인하지 못하면(핀 재기록 실패) 러너를 세워 둔 채 둘 다 사람 확인 · 커밋은 각자 것', async () => {
+    const t = real(); await t.put('a', doc('a')); await t.put('b', 'echo 깨짐 > "$AUTO_BATCH_STATE_DIR/runtime-pin.json"; echo b > tools/auto/b.txt'); await t.put('c', doc('c'))
+    const run = t.start('run'); await t.wait(() => t.item('a').req, '요청 번호'); t.free()
+    const r = await run.done, sha = (n) => t.git('rev-parse', '--short', `HEAD~${n}`)
+    assert.equal(r.code, 3, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.deepEqual(t.items().map((i) => [i.status, i.exit ?? null, i.commit ?? null]), [['failed', 3, sha(1)], ['failed', 3, sha(0)], ['waiting', null, null]])
+    assert.deepEqual([t.text('task').trim(), JSON.parse(t.text('gap-apply.disabled.json')).phase], ['False', 'human'])
+  })
+
+  it('결과를 줄에 적지 못하면(settle 실패) 더 받지 않고 재개 · 첫 건은 done · 그 건만 사람 확인(커밋 기록)', async () => {
+    const apply = opsWith('ops-nosettle', `if (process.argv[2] === 'settle') process.exit(2)\nawait import(${JSON.stringify(pathToFileURL(join(OPS, 'gap-queue.mjs')).href)})\n`)
+    const t = real({ apply }); for (const i of ['a', 'b', 'c']) await t.put(i, doc(i))
+    const run = t.start('run'); await t.wait(() => t.item('a').req, '요청 번호'); t.free()
+    const r = await run.done
+    assert.equal(r.code, 3, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.deepEqual(t.items().map((i) => [i.status, i.commit ?? null]), [['done', t.git('rev-parse', '--short', 'HEAD~1')], ['failed', t.git('rev-parse', '--short', 'HEAD')], ['waiting', null]])
+    assert.equal(t.text('task').trim(), 'True'); assert.ok(t.tool().some((l) => l.startsWith('🔴') && l.includes(' b ')))
+  })
+
+  it('이어 받지 않는 때 — 옛 run · 옛 gap-queue.mjs · 엔진 폴더 지정(앞 건·뒤 건) · 취소 파일 → 종전대로 한 틈에 1건 · 도구 줄도 종전 그대로', async () => {
+    const legacy = ['예약 끔(확인) — 라운드 경계 또는 lock 부재 대기(최대 1440분 · 5초 폴링 · 취소 = X)', 'lock 없음(러너 종료) — 바로 진행', '엔진 장부 파일 없음', '커밋 SHA (이전 SHA)', '완료 — 재개', '예약 다시 켬(확인: Enabled=True)', '재기동 1회 — lock 없음(할 일이 없거나 기동 실패 · 일지 확인)', '분리 실행 본체 끝 req=R exit=0']
+    const canon = ['--engine-canonical', ROOT]
+    const cases = {
+      '옛 run': { before: (t) => rmSync(t.at('gap-queue.run.chain'), { force: true }) },
+      '옛 gap-queue.mjs': { apply: opsWith('ops-old', "console.log('사용: gap-queue.sh add|list|remove|retry|run'); process.exitCode = 2\n") },
+      '앞 건에 엔진 폴더': { a: canon }, '뒤 건에 엔진 폴더': { b: canon },
+      '취소 파일': { body: '; touch "$AUTO_BATCH_STATE_DIR/gap-apply.cancel"' },
+    }
+    const one = async ([why, o]) => {
+      const t = real({ apply: o.apply }); await t.put('a', doc('a') + (o.body ?? ''), ...(o.a ?? [])); await t.put('b', doc('b'), ...(o.b ?? []))
+      const run = t.start('run'); await t.wait(() => t.item('a').req, `${why} 요청 번호`); o.before?.(t); t.free()
+      const r = await run.done
+      assert.equal(r.code, 0, `${why}: ${r.out}\n${t.text('gap-apply.log')}`)
+      assert.deepEqual([t.gaps(), t.subjects()], [2, ['chore: a', 'chore: b']], why)
+      assert.deepEqual(norm(t.tool()), [...legacy, ...legacy], why)
+    }
+    const list = Object.entries(cases); for (let k = 0; k < list.length; k += 3) await Promise.all(list.slice(k, k + 3).map(one))
   })
 })
 

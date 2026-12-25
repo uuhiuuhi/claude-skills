@@ -1,6 +1,7 @@
 // ops/gap-queue.mjs — 반영 줄 본체(껍데기 = gap-queue.sh · 사용법도 그쪽). 러너 틈에 넣을 반영을 앞에서부터 한 건씩 gap-apply.sh 로 건다.
 // 왜(2026-12-24 사용자 결정): 반영마다 대기를 따로 띄우니 백그라운드 칸이 대기로 가득 차 「러너가 지금 하는 일」이 안 보였다 → 반영은 한 줄로.
 // 최우선 = **같은 반영을 두 번 넣지 않는다.** 다시 거는 것은 아무것도 안 바뀐 것이 확실할 때뿐이고, 확실하지 않으면 사람 확인(exit 3)으로 멈춘다.
+// 한 틈에 여러 건(2026-12-25): 첫 건을 넣은 gap-apply 본체가 같은 멈춤에서 다음 건을 `claim` 으로 받아 넣고 결과를 `settle` 로 적는다 — 줄에는 running + chained(그 본체의 요청 번호)로 남고, run 은 그 항목을 로그로 판정하지 않는다.
 // 끝 코드: 0 = 전부 끝남 · 시한 끝   1 = 반영 실패·취소   2 = 인자·환경 오류 · run 이 이미 돎   3 = 사람 확인 필요
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -12,6 +13,8 @@ class Stop extends Error { constructor(code, msg) { super(msg); this.code = code
 const STATE = process.env.AUTO_BATCH_STATE_DIR ?? ''
 const at = (name) => join(STATE, name)
 const QUEUE = at('gap-queue.json'), QLOCK = at('gap-queue.lock'), RUNLOCK = at('gap-queue.run.lock')
+const CHAIN = at('gap-queue.run.chain')   // 이어 받기를 아는 run 이 자기 잠금 내용을 적어 둔다 — run 잠금과 같을 때만 claim 이 준다(메모리에 떠 있는 옛 run 은 chained 항목을 다시 걸어 두 번 넣을 수 있다)
+const CHAIN_MSG = at('gap-queue.chain-msg')
 const GAPLOG = at('gap-apply.log'), OUT = at('gap-apply-detached.out'), MLOCK = at('gap-apply.lock'), MARK = at('gap-apply.disabled.json')
 const APPLY = process.env.GAP_QUEUE_APPLY || join(dirname(fileURLToPath(import.meta.url)), 'gap-apply.sh')
 const POLL_MS = Number(process.env.GAP_QUEUE_POLL_MS) || 30_000
@@ -80,8 +83,8 @@ function withQueue(fn) {
   } finally { release(QLOCK) }
 }
 const readQueue = () => { let all; withQueue((items) => { all = items; return false }); return all }
-/** 도는 항목 고치기(running 은 이 run 만 고친다). */
-const update = (id, patch) => { withQueue((items) => { Object.assign(items.find((x) => x.id === id && x.status === 'running') ?? {}, patch) }) }
+/** 도는 항목 고치기(running 은 이 run 만 고친다 — 본체가 이어 받은 chained 항목은 settle 몫). */
+const update = (id, patch) => { withQueue((items) => { Object.assign(items.find((x) => x.id === id && x.status === 'running' && !x.chained) ?? {}, patch) }) }
 
 // ── gap-apply 기록 읽기 ──────────────────────────────────────────────────────────────
 function readFrom(path, from) {
@@ -106,6 +109,8 @@ function ownSection(lines, req) {
   const other = upto.findLastIndex((l) => { const x = endOf(l); return x && x.req !== req })
   return { end: e < 0 ? null : endOf(lines[e]), lines: upto.slice(other + 1) }
 }
+/** 이 요청이 직접 건 반영의 줄 — 본체가 이어 받은 건(「이어 받음 id=… req=<이 요청>」 뒤)의 커밋·변경 0 을 첫 건의 결과로 세지 않게. */
+const firstOnly = (lines, req) => { const k = lines.findIndex((l) => /^이어 받음 id=\S+ req=(\S+)/.exec(toolText(l))?.[1] === req); return k < 0 ? lines : lines.slice(0, k) }
 const COMMIT = /^커밋 ([0-9a-f]{4,40})\b/, NO_CHANGE = /^변경 0/, CANCELLED = /^취소/, SKIPPED = /^\d+분 경과 — 적용 생략/, TOUCHED = /^(라운드 경계 도달|lock 없음\(러너 종료\))/
 const NO_RESTART = /^재기동 1회 — lock 없음/
 const BUSY = /이미 대기 중|띄우는 중|잠금을 쥐고/
@@ -125,6 +130,8 @@ function ownerGone({ pid, st }) {
   const now = procStart(pid)
   return now !== '' && now !== st
 }
+/** 산 것이 확실한 유지보수 잠금 — 애매하면(못 읽음 · st 없는 옛 줄) 아니라고 보고 종전대로 불러서 gap-apply 가 가리게 한다. */
+const heldByOther = () => { const l = gapLock(); return Boolean(l?.st && !ownerGone(l)) }
 
 // ── 판정: { to: 'done'|'again'|'failed', … } 또는 null(아직) ─────────────────────────────
 const human = (note) => ({ to: 'failed', exit: 3, note })
@@ -132,12 +139,12 @@ const failed = (note) => ({ to: 'failed', exit: 1, note })
 const WAIT_OTHER = { to: 'again', busy: true, note: '다른 gap-apply 를 기다리는 중' }
 
 function judgeEnd(item, end, lines) {
-  const commit = says(lines, COMMIT)?.[1], tail = tailOf(lines)
+  const first = firstOnly(lines, item.req), commit = says(first, COMMIT)?.[1], tail = tailOf(lines)
   if (end.code === 0) {
     const warn = says(lines, NO_RESTART) ? '⚠ 러너가 바로 다시 뜨지 않음(할 일 없음 또는 기동 실패 — 다음 예약 때 뜨는지 볼 것)' : ''
     if (commit) return { to: 'done', commit, note: warn }
-    if (says(lines, NO_CHANGE)) return { to: 'done', note: ['변경 없음', warn].filter(Boolean).join(' · ') }
-    if (says(lines, CANCELLED)) return { ...failed('취소됨'), tail }
+    if (says(first, NO_CHANGE)) return { to: 'done', note: ['변경 없음', warn].filter(Boolean).join(' · ') }
+    if (says(first, CANCELLED)) return { ...failed('취소됨'), tail }
     return { ...human('끝 코드 0 인데 결과 줄이 없음'), tail }
   }
   if (end.code === 1) return says(lines, SKIPPED) && !says(lines, TOUCHED) ? { to: 'again', note: '대기 시간 초과(적용 생략)' } : { ...failed('적용 실패'), tail }
@@ -150,7 +157,7 @@ function judgeEnd(item, end, lines) {
 
 /** 끝 줄 없이 본체가 사라졌다. */
 function judgeGone(item, lines) {
-  const own = ownSection(lines, item.req).lines, tail = tailOf(lines), commit = says(lines, COMMIT)?.[1]   // 뒤이어 끝난 다른 요청이 있어도 커밋 기록을 놓치지 않게 전체를 본다
+  const own = ownSection(lines, item.req).lines, tail = tailOf(lines), commit = says(firstOnly(lines, item.req), COMMIT)?.[1]   // 뒤이어 끝난 다른 요청이 있어도 커밋 기록을 놓치지 않게 전체를 본다
   if (commit) return { ...human('커밋 뒤 본체가 끝 줄 없이 사라짐(러너 재개를 확인하지 못함)'), commit, tail }
   let phase = null
   if (existsSync(MARK)) { try { phase = JSON.parse(readFileSync(MARK, 'utf8')).phase ?? '?' } catch { phase = '?' } }
@@ -166,7 +173,13 @@ const launchTrace = (item, lines, lock) => lock?.unknown || [...lines.map((l) =>
 // ── run ─────────────────────────────────────────────────────────────────────────
 async function run(maxMin) {
   if (![0, 1, 2, 3].some(() => { if (tryLock(RUNLOCK, RUN_QUIET_MS)) return true; sleepSync(50); return false })) throw new Stop(2, `run 이 이미 돌고 있습니다(${RUNLOCK}) — 하나만 띄운다. 새 반영은 add 로 넣으면 도는 run 이 집어 간다`)
+  try { writeFileSync(CHAIN, TOKEN) } catch { /* 못 적으면 이어 받기만 안 된다(한 틈에 1건) */ }
   const deadline = Date.now() + maxMin * 60_000, ended = []
+  let told = null   // 이어 받아 끝난 항목 가운데 알린 것(이 run 이 뜨기 전에 끝난 것은 알리지 않는다)
+  const report = (item, v) => {
+    const line = `✅ ${item.id} — ${v.commit ? `커밋 ${v.commit}` : ''}${v.commit && v.note ? ' · ' : ''}${v.note ?? ''} · ${firstLine(item.msg)}`
+    ended.push(line); console.log(line)
+  }
   const mustOwn = () => { if (![TOKEN, undefined].includes(holder(RUNLOCK))) throw new Stop(2, '다른 run 이 줄을 이어받음 — 이 run 은 끝낸다') }
   const beat = () => {
     mustOwn()
@@ -212,21 +225,44 @@ async function run(maxMin) {
     }
   }
 
+  /** 본체가 이어 받은 항목 — settle 이 적은 결과로만 끝난다. 그 본체가 사라졌는데 아직 running 이면 사람 확인(다시 걸지 않는다). */
+  const followChained = async ({ id, chained }) => {
+    for (let gone = 0; ;) {
+      const lock = gapLock()   // 잠금을 먼저 읽고 줄을 읽는다(그 사이 끝나면 settle 결과로 잡힌다)
+      if (readQueue().find((i) => i.id === id)?.status !== 'running') return
+      gone = lock?.unknown || (lock?.req === chained && !ownerGone(lock)) ? 0 : gone + 1
+      if (gone >= GONE_POLLS) break
+      await pause()
+    }
+    withQueue((items) => {
+      const i = items.find((x) => x.id === id && x.status === 'running' && x.chained === chained)
+      return Boolean(i) && Object.assign(i, { status: 'failed', exit: 3, commit: says(logLines(i), COMMIT)?.[1] ?? null, note: '이어 받은 본체가 결과를 적지 않고 끝남', endedAt: new Date().toISOString() })
+    })
+  }
+
   const advice = (commit) => commit ? '러너 예약이 켜졌는지·런타임 핀을 확인한 뒤 remove 하면 다음으로 넘어감' : `이미 들어갔는지 ${GAPLOG} 와 러너 폴더를 먼저 본 뒤 retry 또는 remove`
   try {
     for (;;) {
       beat()
-      let item = null, total = 0, fresh = false
+      const other = heldByOther()
+      let item = null, total = 0, fresh = false, byChain = []
       withQueue((items) => {
         total = items.length; item = items.find((i) => i.status !== 'done') ?? null
+        byChain = items.filter((i) => i.chained && i.status === 'done')
         // 「더 없음」 판정과 run 잠금 해제를 줄 잠금 안에서 함께 한다 — 그 사이 들어온 add 가 아무도 집지 않는 채 남지 않게
         if (!item) release(RUNLOCK)
         fresh = item?.status === 'waiting'
+        // 직접 건 gap-apply 가 기다리는 중이면 running 으로 바꾸지 않는다(2026-12-25) — 부르고 BUSY 를 받는 몇 초에 그 본체의 claim 이 걸리면 이어 받지 못한다
+        if (fresh && other) return item.note !== WAIT_OTHER.note && Object.assign(item, { note: WAIT_OTHER.note })
         // 고르기와 running 표시도 한 번에(그 사이 바뀐 옛 내용을 부르지 않게) · 부르기 **전에** 저장해야 부르는 사이 죽어도 다음 run 이 모르고 새로 걸지 않는다
         return fresh && Object.assign(item, { status: 'running', req: null, logFrom: sizeOf(GAPLOG), outFrom: sizeOf(OUT), foreignReq: gapLock()?.req ?? null, calledAt: Date.now(), note: null })
       })
+      told ??= new Set(byChain.map((i) => i.id))
+      for (const i of byChain) if (!told.has(i.id)) { told.add(i.id); report(i, i) }
       if (!item) { console.log(ended.length ? `=== 반영 줄 끝 — ${ended.length}건 ===\n${ended.join('\n')}` : `넣을 반영이 없습니다(줄 ${total}건 전부 끝남)`); return 0 }
       if (item.status === 'failed') throw new Stop(item.exit ?? 1, `${item.exit === 3 ? '🔴 사람 확인 필요 —' : '⚠'} 앞 항목 ${item.id} 이 실패한 채라 뒤로 넘어가지 않음(${item.note ?? '?'}) — ${advice(item.commit)}`)
+      if (fresh && other) { await pause(); continue }
+      if (item.status === 'running' && item.chained) { await followChained(item); continue }
       const v = (fresh ? launch(item) : null) ?? await follow(item)
       if (v.to === 'again') {
         update(item.id, { status: 'waiting', req: null, note: v.note, retries: (item.retries ?? 0) + (v.busy ? 0 : 1) })
@@ -236,8 +272,7 @@ async function run(maxMin) {
       const endedAt = new Date().toISOString()
       if (v.to === 'done') {
         update(item.id, { status: 'done', commit: v.commit ?? null, note: v.note ?? null, endedAt })
-        const line = `✅ ${item.id} — ${v.commit ? `커밋 ${v.commit}` : ''}${v.commit && v.note ? ' · ' : ''}${v.note ?? ''} · ${firstLine(item.msg)}`
-        ended.push(line); console.log(line)
+        report(item, v)
         continue
       }
       update(item.id, { status: 'failed', exit: v.exit, commit: v.commit ?? null, note: v.note, endedAt })
@@ -301,9 +336,33 @@ const COMMANDS = {
       const i = pick(items, id)
       if (i.status !== 'failed') throw new Stop(2, `${id} 은 failed 가 아닙니다(${i.status})`)
       if (i.commit) throw new Stop(2, `${id} 은 커밋 ${i.commit} 으로 이미 들어갔습니다 — 다시 걸면 두 번 들어간다. 정리했으면 remove 할 것`)
-      Object.assign(i, { status: 'waiting', req: null, note: null, exit: null, endedAt: null })
+      Object.assign(i, { status: 'waiting', req: null, note: null, exit: null, endedAt: null, chained: null })
     })
     console.log(`다시 줄에 섬 — ${id}`)
+  },
+  /** gap-apply 본체 전용 — 줄 맨 앞의 waiting 1건을 이 본체 몫으로 바꾸고 JSON 한 줄로 준다. 줄 것이 없으면 아무것도 찍지 않는다. */
+  claim(argv) {
+    const { req } = options(argv, ['--req'])
+    if (!req) throw new Stop(2, '--req 가 필요합니다')
+    const got = withQueue((items) => {
+      const owner = holder(RUNLOCK)
+      if (!owner || owner !== holder(CHAIN) || lockDead(RUNLOCK, RUN_QUIET_MS)) return false
+      const i = items.find((x) => x.status !== 'done' && !(x.status === 'running' && x.req === req))
+      if (i?.status !== 'waiting' || i.engineCanonical) return false   // 엔진 폴더 지정은 부를 때의 환경이라 자기 틈에서 넣는다
+      writeFileSync(CHAIN_MSG, i.msg)
+      return Object.assign(i, { status: 'running', req: null, chained: req, logFrom: sizeOf(GAPLOG), calledAt: Date.now(), note: null })
+    })
+    if (got) console.log(JSON.stringify({ id: got.id, script: got.script, msgFile: pathOf(CHAIN_MSG), add: got.add ?? null }))
+  },
+  /** gap-apply 본체 전용 — 이어 받은 건의 결과. 아직 그 본체 몫으로 도는 항목에만 적는다(run 이 이미 사람 확인으로 돌린 뒤의 늦은 결과는 거부). */
+  settle(argv) {
+    const o = options(argv, ['--id', '--req', '--exit', '--commit', '--note']), id = needId(o)
+    if (!/^[0-3]$/.test(o.exit ?? '')) throw new Stop(2, `--exit 는 0~3 입니다: '${o.exit ?? ''}'`)
+    withQueue((items) => {
+      const i = pick(items, id), done = o.exit === '0'
+      if (i.status !== 'running' || !i.chained || i.chained !== o.req) throw new Stop(2, `${id} 은 요청 ${o.req} 이 넣는 중인 항목이 아닙니다(${i.status})`)
+      Object.assign(i, { status: done ? 'done' : 'failed', commit: o.commit ?? null, note: o.note ?? (done && !o.commit ? '변경 없음' : null), endedAt: new Date().toISOString() }, done ? {} : { exit: Number(o.exit) })
+    })
   },
   run(argv) {
     const o = options(argv, ['--max-min']), max = Number(o['max-min'] ?? 2880)

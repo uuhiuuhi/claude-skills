@@ -9,6 +9,8 @@
 #       AUTO_RUNNER_DIR=<러너 폴더> bash gap-apply.sh --go --hold            # 경계에서 세우기만(재개 안 함 · 릴리스 준비용)
 #       … --batch-edge = 배치 하나가 끝나고 다음 배치가 막 시작한 순간에 그 배치를 되물려 러너가 라운드를 스스로 마감하게 한다(판단·보상 = batch-edge.mjs).
 #         옛 엔진 러너의 첫 틈용 — 새 엔진은 배치 사이에서 스스로 비켜 주므로 필요 없다. 사람 승인 뒤에만 쓴다.
+# 한 틈에 여러 건(2026-12-25): 넣은 뒤 예약을 켜기 전에 반영 줄(gap-queue)의 다음 건을 같은 멈춤에서 이어 넣는다 — 도는 `gap-queue.sh run` 이 있을 때만 · 첫 건까지 최대 10건.
+#   이어 받은 건이 실패하면 그 건만 되돌리고 멈춘 뒤 재개한다(이 도구의 끝 번호는 첫 건의 결과 · 3 만은 어느 건에서든).
 # 취소: <상태 폴더>/gap-apply.cancel 파일을 만든다.
 # 분리 실행(기본 · 2026-12-20): 부른 셸은 1회성 예약 작업 `<예약작업>-gap-apply` 에 본체를 넘기고 바로 끝난다 — 본체는 작업 스케줄러가
 #   띄우므로 대화 창·그 셸이 닫혀도 같이 죽지 않는다(12-18 사고 근본 원인). 진행은 <상태 폴더>/gap-apply.log 로 본다.
@@ -28,7 +30,7 @@ set -o pipefail
 shift
 # 대기 상한 기본 300분(2026-12-20) — 세 러너 gap-apply.log 실측: 경계 도달 대부분 170분 안 · 최장 266분(lock 없음 512·518분 2건 제외).
 #   종전 180분은 넘치는 라운드가 잦아 지휘 창이 600~720분을 손으로 줬고, 그만큼 표식 시한(=대기+60분)도 길어졌다.
-HOLD=0; APPLY=""; MSG=""; WAIT_MIN=300; ADD="_bmad-output tools/auto"; FOREGROUND=0; BATCH_EDGE=0
+HOLD=0; APPLY=""; MSG=""; WAIT_MIN=300; ADD0="_bmad-output tools/auto"; ADD="$ADD0"; FOREGROUND=0; BATCH_EDGE=0
 PASS=("$@"); APPLY_IDX=-1   # 분리 실행 본체에 그대로 넘길 인자 · 적용 스크립트 인자의 자리(절대 경로로 바꿀 곳)
 k=0
 while [ $k -lt ${#PASS[@]} ]; do
@@ -369,34 +371,67 @@ if [ -n "$(git status --porcelain)" ]; then
     say "🔴 잔여물 보존 실패 — 적용하지 않는다(작업 트리 무변경 · 러너는 재개한다)"; exit 1
   fi
 fi
-before=$(git rev-parse HEAD)
 # 여기부터 작업 트리는 깨끗하다 = 아래에서 생기는 변경은 전부 적용 스크립트가 만든 것이다.
-rollback() {
+rollback() {   # 0 = 되돌림 확인 · 1 = 확인하지 못함(SAFE=0)
   git reset -q --hard "$before" >>"$GAPLOG" 2>&1
   git clean -q -fd >>"$GAPLOG" 2>&1 || true   # 무시 목록(.gitignore)의 파일은 건드리지 않는다(-x 없음) · 잠긴 폴더는 남을 수 있다
   now_untracked="$(git status --porcelain | grep '^?? ' | cut -c4- || true)"
   extra="$(comm -13 <(echo "${LEFT_UNTRACKED:-}" | sort) <(echo "$now_untracked" | sort) | grep -v '^$' || true)"
-  if [ -n "$(git status --porcelain --untracked-files=no)" ] || [ -n "$extra" ] || [ "$(git rev-parse HEAD)" != "$before" ]; then SAFE=0; say "🔴 되돌림을 확인하지 못함"; exit 3; fi
+  if [ -n "$(git status --porcelain --untracked-files=no)" ] || [ -n "$extra" ] || [ "$(git rev-parse HEAD)" != "$before" ]; then SAFE=0; NOTE="$NOTE · 되돌림을 확인하지 못함"; say "🔴 되돌림을 확인하지 못함"; return 1; fi
   say "되돌림 확인 — HEAD ${before:0:8} · 작업 트리 깨끗함${STASH:+ · 잔여물은 stash $STASH 에 그대로}"
 }
-bash "$APPLY" 2>&1 | tee -a "$GAPLOG"; rc=${PIPESTATUS[0]}
-if [ "$rc" -ne 0 ]; then say "적용 스크립트 실패 exit=$rc — 되돌림"; rollback; exit 1; fi
-changed_now="$(git status --porcelain | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)"
-[ -n "$changed_now" ] || { say "변경 0 — 커밋 없음"; exit 0; }
-# shellcheck disable=SC2086
-git add -A -- $ADD >>"$GAPLOG" 2>&1
-outside="$(git status --porcelain | grep -v '^[AMDR]  ' | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)"
-if [ -n "$outside" ]; then say "적용 스크립트가 커밋 범위($ADD) 밖을 바꿈 — 되돌림: $(echo "$outside" | head -3 | tr '\n' ' ')"; rollback; exit 1; fi
-if git -c core.editor=true commit -q -m "$MSG" >>"$GAPLOG" 2>&1; then
-  say "커밋 $(git rev-parse --short HEAD) (이전 ${before:0:8})"
-else
-  say "커밋 실패 — 되돌림"; rollback; exit 1
-fi
-# tools/auto(엔진·설정)가 바뀌었으면 런타임 핀을 새 커밋으로 — 안 하면 다음 슬롯이 「핀 불일치」로 선다.
-if [ -f "$PIN" ] && git show --name-only --format= HEAD | grep -q "^tools/auto/"; then
-  after=$(git rev-parse HEAD)
-  cp "$PIN" "$PIN.bak-$(date +%Y%m%d-%H%M)"
-  if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else SAFE=0; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; exit 3; fi
-fi
+PIN_BAK=""
+# 반영 1건 — 첫 건과 이어 받은 건이 같은 절차를 밟는다. 0 = 커밋(SHA) 또는 변경 0(SHA 빈 값) · 1 = 되돌림 확인(NOTE = 까닭) · 3 = 상태를 확인하지 못함(SAFE=0)
+apply_one() {   # $1 = 적용 스크립트 · $2… = git commit 의 메시지 인자
+  local script="$1" rc changed_now outside after; shift
+  before=$(git rev-parse HEAD); SHA=""; NOTE=""
+  bash "$script" 2>&1 | tee -a "$GAPLOG"; rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ]; then NOTE="적용 스크립트 실패 exit=$rc"; say "적용 스크립트 실패 exit=$rc — 되돌림"; rollback || return 3; return 1; fi
+  changed_now="$(git status --porcelain | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)"
+  [ -n "$changed_now" ] || { say "변경 0 — 커밋 없음"; return 0; }
+  # shellcheck disable=SC2086
+  git add -A -- $ADD >>"$GAPLOG" 2>&1
+  outside="$(git status --porcelain | grep -v '^[AMDR]  ' | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)"
+  if [ -n "$outside" ]; then NOTE="커밋 범위($ADD) 밖을 바꿈"; say "적용 스크립트가 커밋 범위($ADD) 밖을 바꿈 — 되돌림: $(echo "$outside" | head -3 | tr '\n' ' ')"; rollback || return 3; return 1; fi
+  if git -c core.editor=true commit -q "$@" >>"$GAPLOG" 2>&1; then
+    SHA="$(git rev-parse --short HEAD)"; say "커밋 $SHA (이전 ${before:0:8})"
+  else
+    NOTE="커밋 실패"; say "커밋 실패 — 되돌림"; rollback || return 3; return 1
+  fi
+  # tools/auto(엔진·설정)가 바뀌었으면 런타임 핀을 새 커밋으로 — 안 하면 다음 슬롯이 「핀 불일치」로 선다.
+  if [ -f "$PIN" ] && git show --name-only --format= HEAD | grep -q "^tools/auto/"; then
+    after=$(git rev-parse HEAD)
+    [ -n "$PIN_BAK" ] || { PIN_BAK="$PIN.bak-$(date +%Y%m%d-%H%M)"; cp "$PIN" "$PIN_BAK"; }   # 한 번만 — 이름이 분 단위라 같은 분의 둘째 건이 원본 백업을 덮는다
+    if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else SAFE=0; NOTE="핀 재기록 실패"; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; return 3; fi
+  fi
+}
+
+# ── 한 틈에 여러 건(2026-12-25 · Baroos 12-25: 줄에 여럿이 있어도 몇 시간에 한 번인 틈마다 1건만 들어갔다) ──
+# 줄 도구를 못 부르거나(교체 중인 옛 판 · 줄 잠금) 받을 것이 없으면 말없이 종전대로 재개한다.
+queue() { AUTO_BATCH_STATE_DIR="$(cygpath -ma "$STATE")" MSYS2_ARG_CONV_EXCL='*' node "$(cygpath -ma "$OPS_DIR/gap-queue.mjs")" "$@" 2>/dev/null; }
+settle() { queue settle --id "$1" --req "$GAP_REQ_ID" --exit "$2" ${SHA:+--commit "$SHA"} ${NOTE:+--note "$NOTE"} >/dev/null; }
+apply_chain() {   # 0 = 재개해도 된다 · 3 = 상태를 확인하지 못함(SAFE=0)
+  # 엔진 폴더(ENGINE_CANONICAL)는 첫 건의 환경이라 뒤 건에 새지 않게 아예 이어 받지 않는다
+  [ -n "${GAP_REQ_ID:-}" ] && [ -z "${ENGINE_CANONICAL:-}" ] || return 0
+  local n got rc item   # item = id · 적용 스크립트 · 메시지 파일 · --add
+  for n in 2 3 4 5 6 7 8 9 10; do
+    [ ! -f "$CANCEL" ] && own_mlock || return 0
+    got="$(queue claim --req "$GAP_REQ_ID")" && [ -n "$got" ] || return 0
+    mapfile -t item < <(printf '%s' "$got" | node -e 'const o = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log([o.id, o.script, o.msgFile, (o.add ?? "").replace(/\s+/g, " ")].join("\n"))' 2>/dev/null)
+    [ "${#item[@]}" -eq 4 ] || return 0
+    say "이어 받음 id=${item[0]} req=$GAP_REQ_ID — 같은 멈춤에서 넣는다(${n}번째)"   # gap-queue 가 이 줄로 첫 건의 결과와 가른다
+    ADD="$ADD0${item[3]:+ ${item[3]}}"; rc=0; n_chain=$((n_chain + 1))
+    if write_mark applying; then apply_one "${item[1]}" -F "${item[2]}" || rc=$?   # 표식을 다시 써 시한을 이 건부터 잰다
+    else rc=1; SHA=""; NOTE="적용 표식을 쓰지 못함"; say "적용 표식을 쓰지 못함 — 이어 받은 건은 적용하지 않는다"; fi
+    settle "${item[0]}" "$rc" || settle "${item[0]}" "$rc" || { say "🔴 이어 받은 건 ${item[0]} 의 결과를 반영 줄에 적지 못함(${SHA:+커밋 $SHA · }${NOTE:-성공}) — 더 받지 않는다"; [ "$rc" -eq 3 ] || rc=1; }
+    [ "$rc" -ne 3 ] || return 3
+    [ "$rc" -eq 0 ] || return 0
+  done
+}
+apply_one "$APPLY" -m "$MSG"; rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+committed="$SHA"; n_chain=0
+apply_chain || exit 3
+[ -n "$committed" ] || [ "$n_chain" -gt 0 ] || exit 0   # 변경 0 으로 끝
 trap - TERM INT HUP   # 커밋·핀 재기록까지 끝났다 — 여기부터는 재개해도 안전
 say "완료 — 재개"
