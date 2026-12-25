@@ -124,16 +124,14 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     const tap = "# Subtest: 묶음\n    # Subtest: vite build\n    ok 1 - vite build\n    # Subtest: 합\n    not ok 2 - 합\n      ---\n      duration_ms: 0.6\n      error: '1 !== 2'\n      name: 'AssertionError'\n      ...\n    1..2\nnot ok 1 - 묶음\n"
     assert.equal(classifyQaFailure(tap).signature, 'test:합')
     const spec = (ms) => `▶ 묶음 build failed\n  ✔ error 를 던진다 (1.1ms)\n  ✖ 합 (${ms}ms)\n${'  ✖ 다른 실패 (1ms)\n'.repeat(100)}✖ 묶음 build failed (2.4ms)\nℹ fail 1\n\n✖ failing tests:\n\ntest at a.test.mjs:6:3\n✖ 합 (${ms}ms)\n  AssertionError [ERR_ASSERTION]: 1 !== 2\n`
-    assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:합 — # !== #')
-    assert.equal(classifyQaFailure(spec('12')).signature, 'test:합 — # !== #')
+    assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:a.test.mjs > 합')
+    assert.equal(classifyQaFailure(spec('12')).signature, 'test:a.test.mjs > 합')
     assert.ok(classifyQaFailure(spec('12')).excerpt.includes('1 !== 2'))
-    // 제목만 같은 다른 실패는 다른 원인이다(node --test 줄에는 파일 이름이 없다)
-    const same = (why) => classifyQaFailure(`✖ health check (1.7ms)\n\n✖ failing tests:\n\n✖ health check (1.7ms)\n  AssertionError [ERR_ASSERTION]: ${why}\n`).signature
-    assert.notEqual(same('missing migration'), same('access denied'))
-    assert.ok(same('missing migration').startsWith('test:health check'))
-    // 둘째 시험의 단언이 흔들려도 첫 실패의 서명은 그대로다
-    const two = (id) => classifyQaFailure(`✖ 첫째 (1ms)\n✖ 둘째 (1ms)\n\n✖ failing tests:\n\ntest at a.mjs:1:1\n✖ 첫째 (1ms)\n  TypeError: x is not a function\n\ntest at a.mjs:2:1\n✖ 둘째 (1ms)\n  AssertionError [ERR_ASSERTION]: ${id}\n`).signature
-    assert.equal(two('abcd'), two('efgh'))
+    // 제목이 같아도 파일이 다르면 다른 원인 · 뒤에 실패한 시험이나 단언의 값이 바뀌어도 같은 원인
+    const at = (file, why) => classifyQaFailure(`✖ health check (1.7ms)\n✖ 둘째 (1ms)\n\n✖ failing tests:\n\ntest at ${file}:1:1\n✖ health check (1.7ms)\n  TypeError: x\n\ntest at z.mjs:2:1\n✖ 둘째 (1ms)\n  AssertionError [ERR_ASSERTION]: ${why}\n`).signature
+    assert.equal(at('a.mjs', 'abcd'), 'test:a.mjs > health check')
+    assert.equal(at('a.mjs', 'abcd'), at('a.mjs', 'efgh'))
+    assert.notEqual(at('a.mjs', 'x'), at('b.mjs', 'x'))
   })
   it('진짜 타입 오류·린트·빌드 실패는 종전과 같은 종류·서명 — 통과 줄이 섞여도, 뒤에 시험 실패가 있어도', () => {
     const pass = ' ✓ tests/a.test.ts > eslint error 를 build failed 로 적는다 1ms\n', fail = '\n FAIL  tests/z.test.ts > k\nAssertionError: x\n'
@@ -148,8 +146,9 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
       assert.deepEqual([`${r.signature}`, r.kind], [signature, signature.split(':')[0]], text)
     }
     assert.ok(classifyQaFailure(cases[1][0] + fail).excerpt.includes('no-unused-vars'))
+    assert.deepEqual(cases.map(([log]) => classifyQaFailure(log).failures.at(-1)), ['src/a.ts(1,1): error TS2322: x', '3:1  error  안 쓰는 값  no-unused-vars', 'RollupError: x', 'RollupError: x'])
   })
-  it('엔진 배선 — 수리 지시문에 진짜 FAIL 이 실린다(다른 칸이 길어도) · 비밀값은 가린다 · 관문 출력이 없으면 칸도 없다', () => {
+  it('엔진 배선 — 수리 지시문에 진짜 FAIL 이 실린다(다른 칸이 길어도) · 시험이 찍은 값은 싣지 않는다 · 짚을 줄이 없으면 칸도 없다', () => {
     // 엔진은 실행 즉시 배치를 도는 스크립트라 import 하지 않고 실패 기록을 만드는 문장만 떼어 돌린다
     const src = readFileSync(new URL('./auto-story-pipeline.mjs', import.meta.url), 'utf8')
     const stmt = /^ +failure = (\{ kind, signature: .+\});\r?$/m.exec(src)?.[1]
@@ -162,10 +161,11 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     const failure = build(security())
     assert.equal(failure.signature, `security:test:security:test:${FILE} > ${T1}`)
     const prompt = codexRepairPrompt({ story: '7-1', storyFile: 's.md', failure })
-    for (const want of [`FAIL  ${FILE} > ${T1}`, 'expected 1 to be +0', `FAIL  ${FILE} > ${T2}`]) assert.ok(prompt.includes(want), want)
-    assert.ok(!build(security(), (t) => t.replaceAll('expected', '***')).excerpt.includes('expected'))
-    assert.ok(JSON.parse(build('ok 1 - a\n'.repeat(900) + '# 바뀐 줄 90% 미달').excerpt).output.endsWith('# 바뀐 줄 90% 미달'))
-    assert.equal(build(undefined).excerpt.includes('"output"'), false)
+    for (const want of [`FAIL  ${FILE} > ${T1}`, `FAIL  ${FILE} > ${T2}`]) assert.ok(prompt.includes(want), want)
+    // 시험이 찍은 값은 이름·모양과 상관없이 싣지 않는다 — 수리 워커(Codex)에게는 .env 를 못 보게 막아 두었다
+    const leak = build(`${security()}\n FAIL  tests/k.test.ts > 키\nAssertionError: expected 'opaquefake' to be ''\n+ Received\n+ opaquefake\n`).excerpt
+    assert.ok(leak.includes('tests/k.test.ts > 키') && !leak.includes('opaquefake'), leak)
+    for (const none of ['node check.mjs\nDB_PASS opaquefake 가 비었다', undefined]) assert.equal(build(none).excerpt.includes('failures'), false)
   })
 })
 

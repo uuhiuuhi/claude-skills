@@ -81,7 +81,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { parseModelSpec, formatModelSpec, shownSpec, detectProviders, providersLine, resolveWorkerSpec, nextWorkerDown, enforceCrossSpec } from "./providers/index.mjs";
 import { buildClaudeCommand, runClaudeWorker } from "./providers/claude.mjs";
-import { buildCodexCommand, loadCodexModelVersions, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, maskSensitiveFileValues, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
+import { buildCodexCommand, loadCodexModelVersions, runCodexWorker, classifyCodexFailure, codexFailureText, inspectCwdForCodex, codexReviewPrompt, codexDevPrompt, codexRepairPrompt, GATES_BRIEF, renderReviewFindings, parseReviewJson, validateReviewRun, redactSecrets, isSensitivePath, stripSensitiveFileSections, hideSensitiveFiles, restoreEnvFiles, withCodexSlot, slotStaleMsFor } from "./providers/codex.mjs";
 import { createGitGuard, findCredentialRemotes, stripRemoteCredentials, localGitFingerprintFor, isGuardBlocked } from "./providers/git-guard.mjs";
 import { assertSafeModel, assertSafePath, normalizeCommand, spawnSafe } from "./providers/spawn-safe.mjs";
 import { safeGitPush } from "./push-guard.mjs";
@@ -1919,10 +1919,10 @@ function runQualityLoop(story) {
         q.failureKind = failure.kind;
       } else {
         const failedGate = q.policy?.gates?.find(g => g.result === 'required-missing') ?? q.policy?.gates?.find(g => g.result !== 'pass');
-        const classified = classifyQaFailure(maskSensitiveFileValues(failedGate?.output ?? qa.out, process.cwd()));
-        // output = 실패한 자리의 관문 출력(2026-12-25 BarosBid 7-1 — 종전엔 수리 워커가 진짜 FAIL 을 못 받았다). 수리 지시문이 발췌를 6000자에서 자르므로 까닭(why) 다음 · 긴 칸(execution)보다 앞에 둔다.
+        const classified = classifyQaFailure(failedGate?.output ?? qa.out);
+        // failures = 실패한 시험의 이름과 자리만(2026-12-25 BarosBid 7-1 — 종전엔 수리 워커가 진짜 FAIL 을 못 받았다). 출력에 찍힌 값은 싣지 않는다 — .env 를 못 보게 막은 Codex 로 새지 않게(값은 워커가 그 시험을 돌려 본다). 지시문이 6000자에서 자르므로 긴 칸(execution)보다 앞에 둔다.
         const kind = qualityFailureKind(q.policy, failedGate);
-        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), why: q.policy?.why, ...(failedGate?.output ? { output: scrubLog(classified.excerpt).slice(...(classified.kind === 'unknown' ? [-3000] : [0, 3000])) } : {}), coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
+        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), why: q.policy?.why, ...(classified.failures?.length ? { failures: classified.failures.map(scrubLog) } : {}), coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
         q.failureKind = failure.kind;
       }
     } else {
