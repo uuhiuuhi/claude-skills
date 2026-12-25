@@ -552,3 +552,23 @@ test('claudeEffortByRisk 경로 근거 (👤 2026-12-10 「절감안 모두 적�
   assert.equal(claudeEffortFor({ role: 'review', risk: 2, ...fEv }), '');
   assert.equal(claudeEffortFor({ role: 'dev', risk: 9, ...fEv, policy: false }), '');
 });
+
+test('transientFreeAt (2026-12-25 Baroos 1-282): 고를 모델이 0 인 까닭이 짧은 통신 장애 차단뿐일 때만 풀리는 시각을 준다', () => {
+  const now = 1_000_000;
+  const setup = (events, opts = {}) => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'routing-transient-'));
+    for (const [model, kind, retryAt] of events) recordModelEvent(stateDir, { model, kind, now: now - 1000, retryAt });
+    return new StageRouter({ stateDir, providers: { ...providers, codex: { enabled: false } }, now: () => now, ...opts });
+  };
+  const dev = { role: 'dev', risk: 7, difficulty: 8 }; // 후보 = fable · opus
+  const free = (events, request = dev, opts) => { const r = setup(events, opts); assert.equal(r.choose(request), null); return r.transientFreeAt(request); };
+  assert.equal(free([['sonnet', 'transient', now + 59_000]]), now + 59_000);
+  assert.equal(free([['sonnet', 'transient', now + 120_000]]), now + 120_000);
+  assert.equal(free([['sonnet', 'transient', now + 120_001]]), null, '2분 밖');
+  for (const kind of ['auth', 'spend']) assert.equal(free([['fable', kind, now + 5000]]), null, kind);
+  assert.equal(free([['fable', 'limit', now + 5000], ['opus', 'limit', now + 5000]]), null, 'limit');
+  assert.equal(free([['fable', 'limit', now + 5000], ['opus', 'limit', now + 5000], ['sonnet', 'transient', now + 5000]]), null, '한도가 겹치면 기다려도 못 고른다');
+  assert.equal(free([['fable', 'limit', now + 5000], ['sonnet', 'transient', now + 6000]]), now + 6000, 'opus 는 통신 장애만 풀리면 된다');
+  assert.equal(free([['sonnet', 'transient', now + 5000]], { ...dev, attempted: ['fable', 'opus'] }), null, '이 스토리에서 이미 실패한 모델 · 품질 하한(sonnet)');
+  assert.equal(free([['sonnet', 'transient', now + 5000]], dev, { exhausted: ['claude'] }), null, '설정으로 막은 제공자');
+});

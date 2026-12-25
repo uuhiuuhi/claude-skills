@@ -1506,8 +1506,11 @@ function runClaude(stage, story, variant = null) {
   }
   // code !== 0 && !postOk
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
-  {
-    const kind = routingEnabled ? (timedOut ? 'transient' : failureKind(w.provider === 'codex' ? codexFailureText(res) : combined)) : w.classify(combined, res);
+  // (2026-12-25 Baroos 1-282) 작업자 시간 상한 초과는 모델 장애·한도가 아니다 — 끊긴 작업 기록 속 글자로 분류하지 않고 그 스토리만의 일로 끝낸다.
+  // 종전엔 transient 로 적어 제공자 전체를 1분 막았고, 그 사이 시작한 뒤 스토리 5건이 모델을 못 골라 바로 멈췄다.
+  if (timedOut && routingEnabled) return "timeout";
+  if (!timedOut) {
+    const kind = routingEnabled ? failureKind(w.provider === 'codex' ? codexFailureText(res) : combined) : w.classify(combined, res);
     // 한도면 CLI 가 알려 준 풀림 시각까지 그 모델을 보류한다(기본 15분마다 헛호출 대신) — 2026-12-14
     const retryAt = kind === 'limit' ? limitResetAt(combined) : null;
     if (routingEnabled) lastRoutingFailure = { detail: redactSecrets(w.provider === 'codex' ? codexFailureText(res) : combined).slice(-1500), ...(retryAt ? { retryAt } : {}) };
@@ -1516,6 +1519,7 @@ function runClaude(stage, story, variant = null) {
   }
   if (timedOut) {
     note(`✖ STOP — [${story}] ${stage} 타임아웃(${stageTimeoutMs / 60000}분 초과). 배치 중단. log=${logFile}`);
+    writeExitInfo({ code: 1, kind: "worker-timeout", provider: w.provider, story, stage, why: workerTimeoutWhy });
   } else {
     note(`✖ STOP — [${story}] ${stage} 실패(exit=${code}). 배치 중단. log=${logFile}`);
   }
@@ -1536,6 +1540,7 @@ function runClaude(stage, story, variant = null) {
   process.exit(1);
 }
 
+const workerTimeoutWhy = `작업자 시간 초과(${stageTimeoutMs / 60000}분)`; // exit-info 의 why — kind 는 worker-timeout
 /** 단계 실행 + 인증·한도 오류 시 (U7/U8) 대기·자동 재시도. 성공 외에는 내부에서 exit. */
 const MAX_AUTH_RETRY_PER_STAGE = 5; // 프로브만 통과하고 단계는 계속 실패하는 병리 케이스의 무한루프 방지
 
@@ -1666,9 +1671,26 @@ function runRoutedStage(stage, story, variant) {
   const preferProvider = stage === 'dev' ? (codexDevHere ? 'codex' : preferredDevProvider(story)) : stage === 'review' && providerOf(avoid) === 'claude' ? 'codex' : 'claude';
   let preferred = flag('policy-assigned') ? models[stage] :
     stage === 'dev' && profile.risk >= 4 && !codexDevHere ? 'fable' : ['create', 'mockup', 'replan'].includes(stage) ? (models[stage] || 'fable') : '';
+  let waited = false, timedOutProvider = '';
   for (;;) {
-    const selected = router.choose({ role: stage, ...profile, preferred, preferProvider, avoid, attempted, limitRelief });
+    const request = { role: stage, ...profile, preferred, preferProvider, avoid, attempted, limitRelief };
+    const selected = router.choose(request);
     if (!selected) {
+      if (timedOutProvider) {
+        // 종료 번호는 종전 그대로 5(뒤 배치 계속 · 무작업이면 원장 환불 · 차단기에 안 셈) — 까닭만 구별되게 적는다.
+        note(`⏸ [${story}] ${stage}: ${workerTimeoutWhy} — 이 작업만 보류(모델 차단 없음)`);
+        writeExitInfo({ code: 5, kind: 'worker-timeout', provider: timedOutProvider, story, stage, models: attempted, why: workerTimeoutWhy });
+        process.exit(5);
+      }
+      // 통신 장애의 짧은 차단뿐이면 풀릴 때까지 단계마다 한 번만 기다린다(2026-12-25)
+      const freeAt = dryRun || waited ? null : router.transientFreeAt(request);
+      if (freeAt) {
+        waited = true;
+        const waitMs = Math.max(0, freeAt - Date.now());
+        note(`⏳ [${story}] ${stage}: 통신 장애로 모델이 잠깐 막힘 — ${Math.ceil(waitMs / 1000)}초 기다렸다 다시 고른다(1회)`);
+        sleepSync(waitMs + 100);
+        continue;
+      }
       note(`⏸ [${story}] ${stage}: 품질·교차검증 기준을 만족하는 가용 모델 없음 — 대기 점유 없이 이 작업 보류`);
       writeExitInfo({ code: 5, kind: 'routing-blocked', story, stage, models: attempted, why: 'no eligible model; shared cooldown applies' });
       process.exit(5);
@@ -1699,6 +1721,15 @@ function runRoutedStage(stage, story, variant) {
   writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
       }
       return;
+    }
+    if (result === 'timeout') {
+      // 공유 모델 상태에는 적지 않고 이 단계에서만 그 제공자를 뺀다 — 같은 제공자의 다른 모델로 또 상한까지 돌리지 않게.
+      // 다른 제공자로 한 번 넘기는 종전 길은 둔다(스토리당 전환 1회 상한 · 한쪽 CLI 가 멈춰 있을 때 그 스토리가 나아갈 유일한 길).
+      providers[selected.provider].available = false;
+      timedOutProvider = selected.provider;
+      attempted.push(selected.model);
+      preferred = '';
+      continue;
     }
     // 「spend limit」 문구 ≠ 크레딧 지갑(2026-09-09 실측: Fable 주간 모델별 한도 100% 를 CLI 가 이 문구로 냈다). 슬롯 시작 스냅샷이
     // 그 모델의 플랜 한도를 증언하면 limit(모델 스코프 · 리셋 시각)로 기록해 사다리를 탄다 — spend 는 프로바이더 전체를 30분 막아 opus 까지 세운다.

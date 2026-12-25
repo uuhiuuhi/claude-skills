@@ -13,7 +13,7 @@ export class StageRouter {
     this.claudeCross = claudeCross; // 👤 2026-11-18 modelPolicy.claudeCross — Claude 구현분을 다른 Claude 모델(fable)이 검토하는 좁은 예외(없으면 종전)
     this.now = now;
   }
-  choose({ role, risk, difficulty, preferred = '', avoid = '', attempted = [], preferProvider = 'claude', limitRelief = false }) {
+  choose({ role, risk, difficulty, preferred = '', avoid = '', attempted = [], preferProvider = 'claude', limitRelief = false, transientUntil = 0 }) {
     const health = readModelHealth(this.stateDir, this.now());
     // BMad planning and mockups currently require the Claude skill adapter.
     // claudeCross.review 로 **명시 지정한 검토 모델**은 환경값 사다리(AUTO_MODEL_LADDER · PC 공용)에 없어도 review 역할에 한해 쓴다 —
@@ -23,10 +23,17 @@ export class StageRouter {
     const candidates = modelCandidates({ role, risk, difficulty, preferProvider, limitRelief, codexDev: this.codexDev, avoid, reviewMinTier: this.reviewMinTier, claudeCross: this.claudeCross })
       .filter((m) => ['dev', 'review'].includes(role) || providerOf(m) === 'claude');
     return selectModel({ role, risk, difficulty, preferred, avoid, providers: this.providers,
-      blocked: (model) => this.exhaustedProviders.includes(providerOf(model)) || health.blocked(model) ||
+      blocked: (model) => this.exhaustedProviders.includes(providerOf(model)) || health.blocked(model, transientUntil) ||
         (providerOf(model) === 'claude' && this.claudeLadder && !this.claudeLadder.includes(model) && !ladderExempt(model)),
       exclude: [...this.exhausted, ...attempted], candidates, limitRelief, codexDev: this.codexDev, reviewMinTier: this.reviewMinTier, claudeCross: this.claudeCross,
       crossProvider: true });
+  }
+  /** 고를 모델이 0 인 까닭이 withinMs 안에 풀리는 통신 장애 차단뿐이면 풀리는 시각, 아니면 null(한도·인증·지출·품질 하한·이미 실패한 모델은 기다려도 소용없다 · 2026-12-25 Baroos). */
+  transientFreeAt(request, withinMs = 120_000) {
+    const now = this.now();
+    const selected = this.choose({ ...request, transientUntil: now + withinMs });
+    if (!selected) return null;
+    return readModelHealth(this.stateDir, now).events.find((e) => e.kind === 'transient' && e.scope === selected.provider)?.retryAt ?? now;
   }
   record(model, kind, extra = {}) {
     return recordModelEvent(this.stateDir, { ...extra, model, kind, now: this.now() });

@@ -175,7 +175,7 @@ log(`진단 — task=${taskState || '?'}(${taskInfo || '-'}) lock=${lock}${lockD
 // 09-12 00:20 실사고: 주간 한도 중 9-4 create 「no eligible model; shared cooldown applies」 반복 2회를 「플레이북 밖」으로 판정해 헛 Claude 진단(exit 1) + 오경보.
 const WEATHER_RE = /rate limit|429|limit reached|한도|spend|usage|no eligible model|shared cooldown|cooldown applies/i
 // 환경 정지(시험 일꾼이 못 뜸)도 고칠 것이 없다 — 되풀이의 상한은 러너 차단기(BREAKER_ENV_TOTAL)가 맡는다(차단기 서명 breaker| 는 여기 걸리지 않는다).
-const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || sig.split('|')[2] === ENV_STOP || Number(exitInfo?.code) === 5 && /routing-blocked/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
+const isWeather = (sig) => Boolean(sig) && (WEATHER_RE.test(sig) || sig.split('|')[2] === ENV_STOP || Number(exitInfo?.code) === 5 && /routing-blocked|worker-timeout/.test(sig) && !/missing implementation provenance|구현자 모델 기록/.test(sig))
 const triedRecently = (sig) => { const t = wd.fixed[sig]; return Boolean(t && !t.done && t.at && (Date.now() - Date.parse(t.at)) < RETRY_AFTER_MIN * 60000) }
 // 하향 동기 충돌은 ✖ STOP 이 아니라 「이 라운드 휴면」 + 정상 종료로 보인다(2026-09-22 실사고) —
 // 러너가 일을 한 건도 못 받고 30분마다 잠만 자는 상태를 따로 잡는다.

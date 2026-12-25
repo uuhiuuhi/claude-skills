@@ -50,9 +50,10 @@ export function readModelHealth(stateDir, now = Date.now()) {
   }
   return {
     events: [...latest.values()],
-    blocked(model) {
+    // transientUntil(2026-12-25): 그 시각까지 풀리는 통신 장애(transient) 차단은 없는 셈 친다 — 「잠깐 기다리면 고를 수 있나」를 보는 자리만 쓴다.
+    blocked(model, transientUntil = 0) {
       const spec = canonicalModel(model);
-      return [latest.get(spec), latest.get(providerOf(spec))].some((e) => e && !isOk(e.kind) && e.retryAt > now);
+      return [latest.get(spec), latest.get(providerOf(spec))].some((e) => e && !isOk(e.kind) && e.retryAt > now && !(e.kind === 'transient' && e.retryAt <= transientUntil));
     },
   };
 }

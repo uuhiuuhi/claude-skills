@@ -116,6 +116,20 @@ describe('[구현자 기록] 같은 스토리만 보류 · 반복을 센다 · �
     assert.deepEqual(JSON.parse(read('auto-plan-state.json')).windows, windows, log)
     assert.doesNotMatch(log, /러너 기동|자동 수리|차단기 리셋/)
   })
+  it('감시자 — 작업자 시간 초과(exit 5 · worker-timeout)가 되풀이돼도 종전 exit 5 처럼 weather 로 본다(진단 세션·편성 제외 없음 · 2026-12-25)', { skip: process.platform !== 'win32' && '감시자는 Windows 예약작업 전용' }, () => {
+    const root = mkdtempSync(join(tmpdir(), 'wd-worker-timeout-')); temps.push(root)
+    const runner = join(root, 'runner'), state = join(root, 'state'), logs = join(runner, '_bmad-output', 'implementation-artifacts', 'auto-pipeline-logs')
+    for (const d of [join(runner, 'tools', 'auto'), logs, state]) mkdirSync(d, { recursive: true })
+    writeFileSync(join(runner, 'tools', 'auto', 'auto.config.json'), JSON.stringify({ project: 'wdtest', stateDir: state }))
+    writeFileSync(join(logs, 'exit-info.json'), JSON.stringify({ code: 5, kind: 'worker-timeout', provider: 'claude', story: K, stage: 'dev', why: '작업자 시간 초과(150분)', at: new Date().toISOString() }))
+    writeFileSync(join(state, 'watchdog-state.json'), JSON.stringify({ repeats: { [`${K}|dev|worker-timeout|작업자 시간 초과(150분)`]: 3 }, fixed: {}, gated: {}, lastTick: '앞 슬롯' }))
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL('./watchdog.mjs', import.meta.url)), '--no-claude'], {
+      encoding: 'utf8', timeout: 120_000,
+      env: { ...process.env, AUTO_RUNNER_DIR: runner, AUTO_BATCH_STATE_DIR: state, AUTO_RUNNER_TASK: 'wd-worker-timeout-test-no-such-task', BAROOS_RUNNER_DIR: '', BAROOS_STATE_DIR: '' },
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(readFileSync(join(state, 'watchdog.log'), 'utf8'), /판정 — weather$/m)
+  })
 })
 
 describe('[차단기·환불] 전부 환경 정지인 배치만 따로 세고 환불한다 — 하나라도 섞이면 종전 계산 그대로', () => {

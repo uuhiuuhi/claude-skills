@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readModelHealth, recordModelEvent } from './model-health.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const ENGINE = join(here, 'auto-story-pipeline.mjs')
@@ -77,6 +78,8 @@ if (m) {
   log('env SHELL=' + (process.env.SHELL || '-') + ' GITBASH=' + (process.env.CLAUDE_CODE_GIT_BASH_PATH || '-'))
   // (H3) 워커가 **실제로 받은** env 를 그대로 기록한다 — 원격 인증 수단 제거를 자식 프로세스에서 확인한다.
   if (process.env.E2E_DUMP_ENV === '1') writeFileSync(join(process.env.E2E_STATE, 'worker-env.json'), JSON.stringify({ keys: Object.keys(process.env), allowProtocol: process.env.GIT_ALLOW_PROTOCOL || null, sshCommand: process.env.GIT_SSH_COMMAND || null }))
+  if (action === '5xx') { console.error('API Error: 529 overloaded'); process.exit(1) }
+  if (action === 'hang') { console.log('도구 출력: 401 unauthorized · usage limit reached'); await new Promise((r) => setTimeout(r, 20000)); process.exit(1) } // 2026-12-25 시간 상한에 끊기는 작업자(산출물 없음)
   if (action === 'push') runGit('push origin HEAD:main')
   if (action === 'commit-reset') { runGit('commit -q -am "worker sneak"'); runGit('reset --hard HEAD~1') }
   if (action === 'foreign-push') {
@@ -250,6 +253,7 @@ const diffLine = prompt.split('\n').find((l) => l.startsWith('- 리뷰 대상 di
 const diffFile = diffLine ? diffLine.split(BT)[1] : null
 log('diffFile=' + diffFile)
 if (diffFile) copyFileSync(join(process.cwd(), diffFile), join(state, 'review-diff.txt'))
+if (process.env.E2E_CODEX_HANG === '1') { await new Promise((r) => setTimeout(r, 20000)); process.exit(1) }
 if (sandbox === 'workspace-write') {
   // codex dev — 스토리 File List 의 파일을 만들고 스토리를 갱신한다(claude 스텁과 같은 계약)
   const art = join(process.cwd(), '_bmad-output', 'implementation-artifacts')
@@ -371,10 +375,10 @@ function makeFixture({ scripts = {}, stories = { '2-1-a': 'src/a.ts' }, inbox = 
   return { T, home, state, bin, proj, art }
 }
 
-function runEngine(fx, { args = [], env = {}, cwd = null, stories = '2-1-a' } = {}) {
+function runEngine(fx, { args = [], env = {}, cwd = null, stories = '2-1-a', timeoutMin = '5' } = {}) {
   const tmp = join(fx.T, 'tmp'); mkdirSync(tmp, { recursive: true }) // 자식의 os.tmpdir() — 진짜 민감 파일 보관함을 쓰지 않게
   const r = spawnSync(process.execPath, [
-    ENGINE, '--stories', stories, '--stage-timeout-min', '5', '--wait-auth-min', '0', ...args,
+    ENGINE, '--stories', stories, '--stage-timeout-min', timeoutMin, '--wait-auth-min', '0', ...args,
   ], {
     cwd: cwd ?? fx.proj, encoding: 'utf8', timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
     env: {
@@ -1534,5 +1538,76 @@ describe('[engine-e2e][codexDev.review] astra 구현 → opus 리뷰가 라우�
     const r = runEngine(fx, { args: routingArgs(fx, { enabled: true, maxRisk: 10, models: ['codex:gpt-6-astra'], review: 'opus' }) })
     assert.match(r.out, /\[CLAUDE\]\[REVIEW\] start model=opus/)
     assert.notEqual(r.manifest('2-1-a')?.completion?.verdict, 'ready')
+  })
+})
+
+// ── 2026-12-25 Baroos 1-282 — 작업자 시간 초과를 통신 장애로 적어 뒤 스토리 5건이 모델을 못 고르고 바로 멈췄다 ──────────────
+describe('[engine-e2e][작업자 시간 초과] 그 스토리만의 일이다 — 공유 모델 상태를 막지 않는다', { timeout: 400_000 }, () => {
+  const setup = ({ codex = false, exhaustedModels = [] } = {}) => {
+    const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
+    const p = join(fx.T, 'routing.json')
+    writeFileSync(p, JSON.stringify({ exhaustedModels, modelPolicy: { enabled: true, ...(codex ? { codexDev: { enabled: true, maxRisk: 10 } } : {}) }, providers: { claude: { enabled: true, max: 3 }, codex: { enabled: codex, max: 1, roles: ['review', 'dev'] } } }))
+    const args = ['--routing-config', p, '--model-state-dir', fx.state, '--batch-kind', 'new', '--stages', 'dev', ...(codex ? ['--providers', 'claude,codex'] : ['--no-codex'])]
+    return { fx, args }
+  }
+  const info = (r) => JSON.parse(r.log('exit-info.json') || 'null')
+  const failures = (fx) => readModelHealth(fx.state).events.filter((e) => e.kind !== 'success')
+  const starts = (r) => r.out.match(/\[(CLAUDE|CODEX)\]\[DEV\] start/g) ?? []
+
+  it('(가) 시간 초과 → 종전처럼 exit 5 · exit-info 는 worker-timeout · 차단 기록 0 · 같은 제공자의 다른 모델로 또 돌리지 않는다 · 바로 뒤 스토리는 기다림 없이 시작', () => {
+    const { fx, args } = setup()
+    const r = runEngine(fx, { args, timeoutMin: '0.1', env: { E2E_DEV_ACTION: 'hang' } })
+    assert.equal(r.status, 5, r.out.slice(-3000))
+    assert.match(r.out, /exit=1 \(TIMEOUT\)/)
+    const i = info(r)
+    assert.deepEqual([i.code, i.kind, i.story, i.stage, i.provider], [5, 'worker-timeout', '2-1-a', 'dev', 'claude'])
+    assert.match(i.why, /작업자 시간 초과/)
+    assert.deepEqual(failures(fx), [])
+    assert.equal(starts(r).length, 1, r.out.slice(-3000))
+    const next = runEngine(fx, { args, stories: '2-2-b' })
+    assert.match(next.calls, /^dev 2-2-b$/m, next.out.slice(-3000))
+    assert.doesNotMatch(next.out, /가용 모델 없음|잠깐 막힘/)
+  })
+  it('codex 작업자의 시간 초과도 같다 — 종전에 있던 다른 제공자로의 한 번 전환만 남고(그쪽도 시간 초과면 거기서 끝) 어느 쪽도 차단하지 않는다', () => {
+    const { fx, args } = setup({ codex: true })
+    const r = runEngine(fx, { args, timeoutMin: '0.1', env: { E2E_DEV_ACTION: 'hang', E2E_CODEX_HANG: '1' } })
+    assert.equal(r.status, 5, r.out.slice(-3000))
+    assert.deepEqual(starts(r), ['[CODEX][DEV] start', '[CLAUDE][DEV] start'])
+    assert.equal(info(r).kind, 'worker-timeout')
+    assert.deepEqual(failures(fx), [])
+  })
+  it('라우팅을 끈 경로 — 끊긴 작업 기록 속 401·한도 글자로 인증·한도 처리에 들어가지 않고 종전 시간 초과 정지(exit 1)로 끝난다', () => {
+    const fx = makeFixture()
+    const r = runEngine(fx, { args: ['--stages', 'dev'], timeoutMin: '0.1', env: { E2E_DEV_ACTION: 'hang' } })
+    assert.equal(r.status, 1, r.out.slice(-3000))
+    assert.match(r.out, /✖ STOP — \[2-1-a\] dev 타임아웃/)
+    assert.deepEqual([info(r).code, info(r).kind, info(r).provider], [1, 'worker-timeout', 'claude'])
+    assert.equal(starts(r).length, 1)
+  })
+  it('(나) 진짜 통신 장애(5xx)는 종전대로 제공자 차단으로 적고 exit 5 routing-blocked', () => {
+    const { fx, args } = setup({ exhaustedModels: ['opus', 'fable'] }) // 남은 모델 0 — 기다려도 소용없다
+    const r = runEngine(fx, { args, env: { E2E_DEV_ACTION: '5xx' } })
+    assert.equal(r.status, 5, r.out.slice(-3000))
+    assert.deepEqual(failures(fx).map((e) => [e.kind, e.scope, e.story]), [['transient', 'claude', '2-1-a']])
+    assert.equal(info(r).kind, 'routing-blocked')
+    assert.doesNotMatch(r.out, /잠깐 막힘/)
+  })
+  it('(다) 통신 장애의 짧은 차단만 남았으면 풀릴 때까지 한 번 기다렸다 시작한다', () => {
+    const { fx, args } = setup()
+    const { retryAt } = recordModelEvent(fx.state, { model: 'opus', kind: 'transient', retryAt: Date.now() + 40_000 })
+    const r = runEngine(fx, { args })
+    assert.equal((r.out.match(/잠깐 막힘/g) ?? []).length, 1, r.out.slice(-3000))
+    assert.match(r.calls, /^dev 2-1-a$/m, r.out.slice(-3000))
+    assert.ok(Date.now() >= retryAt)
+    assert.doesNotMatch(r.out, /가용 모델 없음/)
+  })
+  it('(라) 한도 차단은 곧 풀려도 기다리지 않고 exit 5', () => {
+    const { fx, args } = setup()
+    for (const model of ['sonnet', 'opus', 'fable']) recordModelEvent(fx.state, { model, kind: 'limit', retryAt: Date.now() + 90_000 })
+    const r = runEngine(fx, { args })
+    assert.equal(r.status, 5, r.out.slice(-3000))
+    assert.equal(info(r).kind, 'routing-blocked')
+    assert.doesNotMatch(r.out, /잠깐 막힘/)
+    assert.doesNotMatch(r.calls, /^dev /m)
   })
 })
