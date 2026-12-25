@@ -1788,6 +1788,9 @@ describe('[engine-e2e][검사 범위 이월] 통과 못 한 코드는 커밋된 
     assert.equal(r.status, 1, r.out.slice(-3000))
     assert.deepEqual(source(r), ['src/a.ts'])
     assert.equal(stateOf(fx).unverified[K].base, base)
+    const apart = git(fx.proj, ['commit-tree', '-m', 'apart', 'HEAD^{tree}']).stdout.trim() // 있지만 이 갈래와 이어지지 않는 커밋
+    assert.equal(info(run(apart)).kind, 'quality-base-missing')
+    assert.equal(stateOf(fx).unverified[K].base, base, '못 쓰는 기준으로 덮어썼다')
   })
 
   it('보조 파일을 못 쓰는 고장이 qa 잠금을 쥔 채 끝나지 않는다', () => {
@@ -1884,6 +1887,28 @@ describe('[engine-e2e][검사 범위 이월] 통과 못 한 코드는 커밋된 
     assert.match(readFileSync(join(fx.art, K + '.md'), 'utf8'), /^Status: done$/m)
     assert.deepEqual(stateOf(fx).rereview, {})
   })
+  it('다시 볼 파일과 이름만 같은 다른 파일을 읽은 것은 읽은 것이 아니다', () => {
+    const fx = setup()
+    mkdirSync(join(fx.proj, 'src', 'z')); commit(fx, '이웃 파일', { 'src/z/a.ts': 'export const z = 1\n' })
+    const first = runEngine(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--auto-repair', '2'], env: { E2E_REVIEW_EDIT: 'break', E2E_REPAIR_FIX: '1', E2E_REPAIR_EXTRA: 'src/z/a.ts' } })
+    assert.equal(first.status, 8, first.out.slice(-3000))
+    preserve(fx, '회수 2-1', 8)
+    const review = (env = {}) => runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex', '--force'], env })
+    const r = review() // 스텁은 목록의 첫 파일(src/a.ts)만 연다
+    assert.equal(r.status, 4, r.out.slice(-3000))
+    assert.match(r.out, /읽은 기록 없이[^\n]*src\/z\/a\.ts/)
+    const read = review({ E2E_CODEX_READ_ALL: '1' })
+    assert.equal(read.status, 0, read.out.slice(-3000))
+  })
+  it('검토 뒤 수리한 파일은 다시 검사하기 전에 적어 둔다 — 검사 도중 강제로 끊겨도 남는다', async () => {
+    const fx = setup(), file = join(fx.art, 'auto-pipeline-logs', 'state.json')
+    let before = false // 아직 통과 못 한 범위가 남아 있는 동안(= 검사 전) 적혔는가
+    const run = spawn(...engineCall(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--auto-repair', '2'], env: { E2E_REVIEW_EDIT: 'break', E2E_REPAIR_FIX: '1', E2E_REPAIR_EXTRA: 'src/helper.ts' } }))
+    run.stdout.resume(); run.stderr.resume()
+    const timer = setInterval(() => { try { const s = JSON.parse(readFileSync(file, 'utf8')); if (s.unverified?.[K] && s.rereview?.[K]?.includes('src/helper.ts')) before = true } catch { /* 쓰는 중 */ } }, 50)
+    await new Promise((r) => run.on('exit', r)); clearInterval(timer)
+    assert.ok(before)
+  })
   it('검토 뒤 수리가 끝내 실패(exit 1)해도 수리한 파일을 다음 검토가 볼 목록에 남긴다', () => {
     const fx = setup()
     const r = runEngine(fx, { args: ['--stages', 'dev,review', '--review-model', 'codex', '--auto-repair', '1'], env: { E2E_REVIEW_EDIT: 'break', E2E_REPAIR_FIX: 'extra-only', E2E_REPAIR_EXTRA: 'src/helper.ts' } })
@@ -1934,6 +1959,17 @@ describe('[engine-e2e][옛 코드를 본 리뷰] 리뷰 뒤에 코드가 바뀌�
     assert.deepEqual(commitsAhead(fx.proj), [])
     assert.match(r.out, /배치를 여기서 멈춘다[^\n]*2-2-b/)
     assert.equal(JSON.parse(r.log('exit-info.json')).story, '2-1-a')
+  })
+  it('검토 전용 배치에서 지적이 남은 스토리의 수리 코드도 다음 스토리 커밋에 섞이지 않는다', () => {
+    const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
+    assert.equal(runEngine(fx, { args: ['--stages', 'dev'], stories: '2-1-a,2-2-b' }).status, 0)
+    const base = git(fx.proj, ['rev-parse', 'HEAD']).stdout.trim()
+    for (const k of ['2-1-a', '2-2-b']) { const md = join(fx.art, `${k}.md`); writeFileSync(md, readFileSync(md, 'utf8').replace(`# Story ${k}`, `# Story ${k}\nbaseline_commit: ${base}`)) }
+    ok(git(fx.proj, ['switch', '-q', '-c', 'auto/x']), 'switch'); ok(git(fx.proj, ['add', '-A']), 'add'); ok(git(fx.proj, ['commit', '-qm', 'dev']), 'commit')
+    const r = runEngine(fx, { args: ['--stages', 'review', '--review-model', 'codex', '--auto-repair', '2', '--commit', '--branch', 'auto/x'], stories: '2-1-a,2-2-b', env: { E2E_REVIEW_EDIT: 'break', E2E_CODEX_PATCH: '1', E2E_REPAIR_FIX: '1', E2E_REPAIR_EXTRA: 'src/helper.ts' } })
+    assert.equal(r.status, 8, r.out.slice(-3000))
+    assert.equal(JSON.parse(r.log('exit-info.json')).kind, 'recovery-pending')
+    assert.doesNotMatch(r.calls, /^codex read-only 2-2-b$/m)
   })
   it('검토만 다시 도는 회차 — 검토 기록이 유효해도 통과 못 한 범위가 남아 있으면 건너뛰지 않고 QA 를 다시 연다', () => {
     const fx = makeFixture()

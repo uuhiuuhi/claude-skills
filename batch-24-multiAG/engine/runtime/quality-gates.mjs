@@ -69,8 +69,9 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   const scopes = Array.isArray(files) && older ? pathspecChunks([...files, ...now.map(c => c.path)]) : null;
   let diff = body(revision, scopes ?? [['.']]);
   const changes = list(revision, scopes ?? [[]]);
-  const cancelled = now.filter(c => !changes.some(x => x.path === c.path));
-  diff += body('HEAD', pathspecChunks(cancelled.map(c => c.path))); changes.push(...cancelled);
+  // Every file touched now is also shown against HEAD: a revert plus one comment is not cancelled out, yet reads as a comment-only change against the older base.
+  diff += body('HEAD', pathspecChunks(now.map(c => c.path)));
+  changes.push(...now.filter(c => !changes.some(x => x.path === c.path)));
   for (const path of git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
     if (generated.test(path)) continue;
     changes.push({ status: 'A', path });

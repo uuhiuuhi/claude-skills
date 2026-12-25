@@ -33,7 +33,7 @@ working() {
   local pid; pid=$(grep -aoE '"pid": *[0-9]+' "$LOCK" 2>/dev/null | grep -oE '[0-9]+' | head -1); [ -n "$pid" ] || return 1
   [ "$(RUNNER_W="$(cygpath -w "${RU%/}")" powershell -NoProfile -NonInteractive -Command "
     function Read-Tree { \$a = Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,KernelModeTime,UserModeTime,Name,CommandLine; \$h = @{}
-      \$r = [regex]::Escape(\$env:RUNNER_W).Replace('\\\\','[\\\\/]') + '(-wt[0-9]+)?([^\w-]|\$)'
+      \$r = [regex]::Escape(\$env:RUNNER_W).Replace('\\\\','[\\\\/]') + '(-wt[0-9]+)?([\\\\/\s\x22\x27]|\$)'
       \$o = @(\$a | Where-Object { \$_.Name -match '^(node|python)' -and \$_.CommandLine -match \$r }); foreach (\$x in \$o) { \$h[\$x.ProcessId] = (\$x.KernelModeTime + \$x.UserModeTime) / 1e7 }
       \$q = @($pid) + @(\$o | ForEach-Object { \$_.ProcessId })
       while (\$q) { \$k = @(\$a | Where-Object { \$q -contains \$_.ParentProcessId -and -not \$h.ContainsKey(\$_.ProcessId) }); foreach (\$x in \$k) { \$h[\$x.ProcessId] = (\$x.KernelModeTime + \$x.UserModeTime) / 1e7 }; \$q = @(\$k | ForEach-Object { \$_.ProcessId }) }; \$h }
@@ -59,7 +59,7 @@ while :; do
   lm=$(date -r "$SLOTS" +%s 2>/dev/null || echo 0)
   [ "$lm" -gt "$best" ] && best=$lm
   if [ "$run" = "작동중" ] && [ $(( $(date +%s) - best )) -ge 300 ]; then
-    wf=$(find "$RU" "${RU%/}"-wt* \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
+    wf=$(find "$RU" "${RU%/}"-wt[0-9]* \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
     [ "${wf:-0}" -gt "$best" ] && best=$wf
   fi
   mt=$(date -d "@$best" +%H:%M 2>/dev/null)

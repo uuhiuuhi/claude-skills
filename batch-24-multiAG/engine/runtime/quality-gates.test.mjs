@@ -425,6 +425,13 @@ test('collectChanges carry-over failure: a revert to the old base and a deleted 
   assert.match(c.diff, /^-export const old = 2$/m); assert.match(c.diff, /^\+export const old = 1$/m); assert.match(c.diff, /^-test\("b"/m);
   assert.equal((c.diff.match(/^diff --git /gm) ?? []).length, 4, '같은 파일이 두 번 실렸다');
 });
+test('collectChanges carry-over failure: a revert to the old base plus one comment is still a code change against HEAD, not a comment-only one', t => {
+  const fx = carried(t);
+  fx.put('src/old.ts', 'export const old = 1\n// note\n');
+  const c = collectChanges(fx.root, fx.from, ['src/old.ts']);
+  assert.deepEqual(c.changes.map(x => `${x.status} ${x.path}`), ['M src/old.ts']);
+  assert.notEqual(classifyRisk(c).category, 'docs');
+});
 test('carry-over integrity failure: deleting a test that landed after the base is blocked once', async t => {
   const fx = carried(t);
   rmSync(join(fx.root, 'tests/b.test.ts'));

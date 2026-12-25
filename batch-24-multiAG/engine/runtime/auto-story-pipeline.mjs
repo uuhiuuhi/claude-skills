@@ -90,7 +90,7 @@ import { StageRouter, preferredDevProvider } from './stage-router.mjs';
 import { readUsageSnapshot, reclassifySpend } from './usage-probe.mjs';
 import { policyRelief, MODEL_CATALOG, failureKind, providerOf, limitDowngradeMode, codexDevPolicy, codexDevAllowed, codexPairCross, claudeCrossPolicy, claudePairCross, claudeEffortFor, effortEvidence, planLimitKind, limitResetAt } from './model-policy.mjs';
 import { storyRisk, storyDifficulty } from '../assign.mjs';
-import { readEvidenceFor } from './providers/codex.mjs';
+import { readEvidenceFor, normPath } from './providers/codex.mjs';
 import { deepRedact } from './providers/redact.mjs';
 import { ENV_STOP, implementerRecord, parseFileList, REVIEW_PENDING_EXIT } from '../runner-rules.mjs';
 import { unstageNewLogArtifacts } from '../worktree-refresh.mjs';
@@ -1106,7 +1106,14 @@ const INBOX_TEMPLATE = () => [
 const reviewResults = {}; // story → 매니페스트용 요약
 const reviewFingerprints = {}; // story → 그 검토가 끝난 때의 코드 지문
 /** (2026-12-25) 앞 검토가 무효가 될 때 남긴 「다음 검토가 꼭 볼 파일」(state.rereview) 가운데 지금 있는 것 — 다 읽은 유효한 검토가 끝나면 markDone('review') 가 지운다. */
-const rereviewOf = (story) => (state.rereview?.[story] ?? []).filter((f) => existsSync(resolve(f)));
+const rereviewOf = (story) => (state.rereview?.[story] ?? []).filter((f) => statSync(resolve(f), { throwIfNoEntry: false })?.isFile());
+/** 다시 볼 파일을 읽은 흔적인가 — 파일명만 맞는 것은 저장소에 그 이름이 하나뿐일 때만 받는다(`internal/index.ts` 대신 `public/index.ts` 를 읽고 통과하지 않게). */
+function readAgainFor(file, ev) {
+  const p = normPath(file), at = p.lastIndexOf('/'), dir = p.slice(0, Math.max(at, 0)), base = p.slice(at + 1);
+  if ([...ev.commands, ...ev.filePaths].map(normPath).some((h) => h.includes(p) || (dir && h.includes(dir) && h.includes(base)))) return true;
+  const same = git(['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', `:(top,icase,glob)**/${base.replace(/[[\]*?\\]/g, '\\$&')}`]);
+  return same.code === 0 && same.out.split('\0').filter(Boolean).length <= 1 && readEvidenceFor(file, ev);
+}
 /** (2026-12-25) 이번 실행의 검토가 지금 코드를 본 것이 아닌가 — 검토 뒤 QA 재검증의 자동 수리가 코드를 바꾸면 고치기 전 코드를 읽은 검토로 완료됐다.
  *  이번 실행이 건너뛴(저장된 기록이 유효했던) 검토도 같다 — 뒤 단계의 수리가 코드를 바꿀 수 있다.
  *  열린 지적이 남았거나 열람 근거가 없는 검토는 어차피 완료가 못 되니 종전 흐름(회수 대기 · STOP)에 그대로 쓴다. */
@@ -1156,7 +1163,8 @@ function applyCodexReview(story, res, w) {
     note(`[${story}][CODEX][REVIEW] 꼬리 이월 뒤 열린 findings 0 ⇒ done(완주 게이트가 최종 판정)`);
   }
   // (2026-12-25) 앞 검토 뒤에 고쳐진 파일을 하나라도 안 읽은 「문제 없음」은 받지 않는다 — 구현 파일 미열람 clean 거부와 같은 자리(파일은 하나도 안 바뀐다)
-  const unread = newStatus === "in-progress" ? [] : rereviewOf(story).filter((f) => !readEvidenceFor(f, { commands: res.events?.commandList ?? [], filePaths: res.events?.filePaths ?? [] }));
+  const ev = { commands: res.events?.commandList ?? [], filePaths: res.events?.filePaths ?? [] }, again = rereviewOf(story);
+  const unread = newStatus === "in-progress" ? [] : again.filter((f) => !readAgainFor(f, ev));
   if (unread.length) return { ok: false, why: `앞 검토 뒤에 고쳐진 파일 ${unread.length}건을 읽은 기록 없이 「문제 없음」을 냈다 — 리뷰 무효(${unread.join(", ")})` };
   const st = setStoryStatus(next, newStatus);
   next = st.text;
@@ -1219,7 +1227,7 @@ function applyCodexReview(story, res, w) {
   if (inboxCreated) note(`[${story}][CODEX][REVIEW] DECISIONS-INBOX.md 가 없어 기본 형식으로 생성했다: ${rel(decisionsInboxFile)}`);
   if (r.decisions.length) note(`[${story}][CODEX][REVIEW] 결정 대기 ${r.decisions.length}건 인박스 등재(단일 창구)`);
   const readEvidence = [...new Set([ri.storyFile, ri.diffFile, ...(ri.changedFiles ?? [])].filter(Boolean))]
-    .filter((path) => readEvidenceFor(path, { commands: res.events?.commandList ?? [], filePaths: res.events?.filePaths ?? [] }));
+    .filter((path) => (again.includes(path) ? readAgainFor : readEvidenceFor)(path, ev));
   reviewResults[story] = { provider: "codex", model: w.spec.model || "default", result: newStatus === "done" ? "clean" : "findings", counts: r.counts, status: newStatus, warnings: v.warnings, readEvidence };
   note(`[${story}][CODEX][REVIEW] 기재 완료 — decision ${r.counts.decision} · patch ${r.counts.patch}(high ${r.counts.high}${r.counts.promoted ? ` · 5범주 승격 ${r.counts.promoted}` : ""}) · defer ${r.counts.defer} · optional ${r.counts.optional} → status=${newStatus} · ${sprintNote}${st.changed ? "" : " · ⚠ 스토리 Status 줄 없음"}`);
   return { ok: true };
@@ -1890,8 +1898,8 @@ function firstScope(story, head, given) {
 function openScope(story) {
   const head = headSha();
   if (!head) return { base: "HEAD", files: null }; // 커밋이 없는 저장소 — 종전대로 검사기가 멈춘다
-  const asked = opt("quality-base", ""), given = asked && git(["rev-parse", "--verify", "-q", `${asked}^{commit}`]).out.trim();
-  if (asked && !given) return null; // 없는 커밋 — 저장하면 다음 회차까지 고착된다
+  const asked = opt("quality-base", ""), given = asked && git(["merge-base", asked, "HEAD"]).out.trim() && git(["rev-parse", "--verify", "-q", `${asked}^{commit}`]).out.trim();
+  if (asked && !given) return null; // 없거나 지금 갈래와 이어지지 않는 커밋 — 저장하면 다음 회차까지 고착된다
   state.unverified ??= {};
   const rec = (state.unverified[story] ??= firstScope(story, head, given));
   if (given) rec.base = given; // 사람이 명시한 기준이 남은 기록보다 앞선다
@@ -1975,6 +1983,8 @@ function runQualityLoop(story) {
       const pending = unstartedOf(story);
       if (pending.files.length) writeFileSync(unstartedFile, JSON.stringify(pending.files));
       gatherScope();
+      // 검토 뒤 수리가 들어왔으면 검사를 돌리기 전에 적어 둔다 — 검사 도중 강제로 끊기면 종료 훅이 돌지 않는다
+      if (staleReview(story)) { keepForRereview(story); saveState(); }
       const scopeFiles = state.unverified?.[story]?.files ?? null;
       if (scopeFiles) writeFileSync(scopeFile, JSON.stringify(scopeFiles));
       const mutex = process.env.AUTO_QA_MUTEX ? acquireQaMutex({ path: process.env.AUTO_QA_MUTEX, log: (m) => note(`[${story}][QUALITY] ${m}`) }) : null;
@@ -2417,7 +2427,8 @@ for (const story of stories) {
     if (final?.quality?.codeFingerprint === codeFingerprint() && recoveryPendingOnly(final?.completion?.criteria, { stages })) {
       note(`⏳ [${story}] 회수 대기(exit ${REVIEW_PENDING_EXIT}) — 마감 재검수가 지적을 남겨 in-progress 로 내려갔다 · 다음 편성이 회수(dev)를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
       recoveryPendingStories.push(story);
-      if (voided && stopHere(story)) break;
+      // 검토 전용 회차에서는 코드가 바뀔 일이 자동 수리뿐이다 — 문서(지적 기록)만 남은 보통의 회수 대기는 종전대로 이어 간다
+      if ((voided || (!stages.includes('dev') && treePaths().some(gatedPath))) && stopHere(story)) break;
       continue;
     }
     note(`✖ COMPLETION STOP — [${story}] ${final?.completion?.verdict ?? 'not-verified'} · done/commit/push blocked · ${JSON.stringify(final?.completion?.criteria?.filter(c => c.result !== 'pass'))}`);
