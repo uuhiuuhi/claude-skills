@@ -742,8 +742,8 @@ describe('한 틈에 여러 건 — 진짜 gap-apply.sh(가짜 예약 작업 · 
 
 describe('watch-current — 슬롯 번호·종류·멈춤', SKIP, () => {
   const ROUND = '- 실행 대상 배치: 7건'
-  /** logMin·fileMin = 일지·러너 폴더 파일을 고친 지 몇 분 됐나 · inside = 상태 폴더가 러너 폴더 안 · later = 10초 뒤 일지에 붙일 줄 · WATCH_MAX_MIN=0 이라 한 번 보고 끝난다. */
-  function watch(lines, { key = '', logMin = 0, fileMin = 0, lock = false, inside = false, later = '' } = {}) {
+  /** logMin·fileMin = 일지·러너 폴더 파일을 고친 지 몇 분 됐나 · inside = 상태 폴더가 러너 폴더 안 · later = 10초 뒤 일지에 붙일 줄 · near = 러너 폴더 경로를 받아 시험이 더 꾸밀 것 · WATCH_MAX_MIN=0 이라 한 번 보고 끝난다. */
+  function watch(lines, { key = '', logMin = 0, fileMin = 0, lock = false, inside = false, later = '', near = null } = {}) {
     const root = join(ROOT, `w${++seq}`), runner = join(root, 'runner'), dir = inside ? join(runner, 'state') : root, slots = join(dir, 'slots.log')
     mkdirSync(join(runner, 'tools', 'auto'), { recursive: true }); mkdirSync(dir, { recursive: true })
     writeFileSync(join(runner, 'tools', 'auto', 'auto.config.json'), JSON.stringify({ project: 'fake', stateDir: fwd(dir) }))
@@ -752,6 +752,7 @@ describe('watch-current — 슬롯 번호·종류·멈춤', SKIP, () => {
     if (later) setTimeout(() => appendFileSync(slots, `${later}\n`), 10_000)
     if (lock) writeFileSync(join(dir, 'runner.lock'), JSON.stringify(lock === true ? {} : { pid: lock }))
     for (const [f, min] of [[slots, logMin], [join(runner, 'tools', 'auto', 'auto.config.json'), fileMin]]) { const d = new Date(Date.now() - min * 60_000); utimesSync(f, d, d) }
+    near?.(runner)
     const e = { ...process.env, AUTO_RUNNER_DIR: fwd(runner), MODEL_VERSIONS_JSON: fwd(join(dir, 'none.json')), WATCH_MAX_MIN: '0' }
     delete e.AUTO_BATCH_STATE_DIR
     return new Promise((res) => {
@@ -802,5 +803,23 @@ describe('watch-current — 슬롯 번호·종류·멈춤', SKIP, () => {
     assert.match(warn, /^⚠[^\n]*25분째[^\n]*\nKEY=[^\n]*\n[^\n]*변화 없음/)
     assert.match(q, /🔴/)
     for (const out of [b, moved, worker, fresh, idle]) { assert.doesNotMatch(out, /⚠|🔴/); assert.match(out, /변화 없음/) }
+  })
+  it('병렬 배치 — 옆 작업 폴더(<러너>-wt0)에서 쓰거나 일하면 멈춤이 아니다(2026-12-25 BarosOne 헛경보)', async () => {
+    const lines = [ROUND, '==== 회수 12-10 + 22-4 (병렬 2폭 시도) ====']
+    const key = /^KEY=(.*)$/m.exec((await watch(lines, { lock: true })).out)[1]
+    const quiet = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' }), kids = [quiet]
+    const see = async (near) => (await watch(lines, { key, lock: quiet.pid, logMin: 50, fileMin: 60, near })).out
+    // 러너의 자식이 아닌(중간 bash 가 먼저 끝난) 시험 프로그램 — 명령줄에만 작업 폴더가 남는다
+    const cutOff = (dir) => { kids.push(spawn(process.execPath, ['-e', 'const t = Date.now(); while (Date.now() - t < 60000);', dir], { stdio: 'ignore' })) }
+    try {
+      const [wrote, works, other, old] = await Promise.all([
+        see((ru) => { mkdirSync(`${ru}-wt0`); writeFileSync(join(`${ru}-wt0`, 'a.py'), 'x') }),
+        see((ru) => cutOff(join(`${ru}-wt1`, 'tools', 'run_tests.py'))),
+        see((ru) => cutOff(join(`${ru}-other`, 'tools', 'run_tests.py'))),
+        see((ru) => { mkdirSync(`${ru}-wt0`); const f = join(`${ru}-wt0`, 'a.py'), d = new Date(Date.now() - 55 * 60_000); writeFileSync(f, 'x'); utimesSync(f, d, d) }),
+      ])
+      for (const out of [wrote, works]) { assert.doesNotMatch(out, /⚠|🔴/); assert.match(out, /변화 없음/) }
+      for (const out of [other, old]) assert.match(out, /🔴/, '이름이 비슷한 남의 폴더 · 오래 그대로인 병렬 폴더는 증거가 아니다')
+    } finally { for (const c of kids) spawnSync('taskkill', ['/PID', String(c.pid), '/T', '/F']) }
   })
 })

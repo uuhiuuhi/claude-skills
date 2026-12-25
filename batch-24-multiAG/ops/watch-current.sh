@@ -27,11 +27,15 @@ slot_pos() { tr -d '\000\r' < "$SLOTS" 2>/dev/null | LC_ALL=C awk '
   }
   END { printf "%s|%s|%s\n", (seen?n:"?"), (seen?total:"?"), (kind==""?"?":kind) }'; }
 # 40분이 돼도 바로 멈춤으로 보지 않는다 — 긴 품질 검사(QA)는 40분 넘게 아무 파일도 안 쓴다(2026-12-24 Baroos 실측). 러너 아래 프로그램이
-# 15초 동안 CPU 를 0.5초 넘게 썼거나 새로 떴으면 일하는 중. 확인하지 못하면 1(= 멈춤으로 알린다 — 조용히 넘기지 않는다).
+# 15초 동안 CPU 를 0.5초 넘게 썼거나 새로 떴으면 일하는 중. 워커가 Git Bash 로 띄운 시험은 중간 bash 가 먼저 끝나 러너와 끊긴다(2026-12-25 실측) —
+# 명령줄에 러너 폴더(병렬 폴더 포함)가 적힌 node·python 도 함께 센다(감시 셸 자신은 bash 라 안 걸린다). 확인하지 못하면 1(= 멈춤으로 알린다 — 조용히 넘기지 않는다).
 working() {
   local pid; pid=$(grep -aoE '"pid": *[0-9]+' "$LOCK" 2>/dev/null | grep -oE '[0-9]+' | head -1); [ -n "$pid" ] || return 1
-  [ "$(powershell -NoProfile -NonInteractive -Command "
-    function Read-Tree { \$a = Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,KernelModeTime,UserModeTime; \$h = @{}; \$q = @($pid)
+  [ "$(RUNNER_W="$(cygpath -w "${RU%/}")" powershell -NoProfile -NonInteractive -Command "
+    function Read-Tree { \$a = Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,KernelModeTime,UserModeTime,Name,CommandLine; \$h = @{}
+      \$r = [regex]::Escape(\$env:RUNNER_W).Replace('\\\\','[\\\\/]') + '(-wt[0-9]+)?([^\w-]|\$)'
+      \$o = @(\$a | Where-Object { \$_.Name -match '^(node|python)' -and \$_.CommandLine -match \$r }); foreach (\$x in \$o) { \$h[\$x.ProcessId] = (\$x.KernelModeTime + \$x.UserModeTime) / 1e7 }
+      \$q = @($pid) + @(\$o | ForEach-Object { \$_.ProcessId })
       while (\$q) { \$k = @(\$a | Where-Object { \$q -contains \$_.ParentProcessId -and -not \$h.ContainsKey(\$_.ProcessId) }); foreach (\$x in \$k) { \$h[\$x.ProcessId] = (\$x.KernelModeTime + \$x.UserModeTime) / 1e7 }; \$q = @(\$k | ForEach-Object { \$_.ProcessId }) }; \$h }
     \$b = Read-Tree; Start-Sleep 15; \$n = Read-Tree; \$d = 0; foreach (\$i in \$n.Keys) { if (-not \$b.ContainsKey(\$i)) { \$d += 1 } else { \$d += \$n[\$i] - \$b[\$i] } }; if (\$d -gt 0.5) { 'busy' }" 2>/dev/null | tr -d '\r')" = busy ]
 }
@@ -50,11 +54,12 @@ while :; do
   shown="$stage"; [ -n "$model" ] && shown="${stage%%·*}·$mlabel"
   # 살아 있다는 증거(best) = 배치 일지 + 러너 폴더에서 워커가 방금 고친 파일(구현 단계는 일지가 오래 조용하다).
   # 폴더 훑기는 큰 저장소에서 40초 걸린다(실측) — 5분 안의 증거가 이미 있거나 쉬는중이면 건너뛴다.
+  # 병렬 배치의 워커는 옆 폴더 <러너>-wt0·-wt1… 에서 쓴다 — 거기도 본다(2026-12-25 BarosOne 병렬 2 헛경보).
   # 상태 폴더가 러너 폴더 안에 있으면 뺀다 — 감시자·틈 도구의 로그는 러너가 살아 있다는 증거가 아니다.
   lm=$(date -r "$SLOTS" +%s 2>/dev/null || echo 0)
   [ "$lm" -gt "$best" ] && best=$lm
   if [ "$run" = "작동중" ] && [ $(( $(date +%s) - best )) -ge 300 ]; then
-    wf=$(find "$RU" \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
+    wf=$(find "$RU" "${RU%/}"-wt* \( -name node_modules -o -name .git -o -ipath "${SU%/}" \) -prune -o -type f -newermt "-45 minutes" -printf "%T@\n" 2>/dev/null | sort -n | tail -1); wf="${wf%.*}"
     [ "${wf:-0}" -gt "$best" ] && best=$wf
   fi
   mt=$(date -d "@$best" +%H:%M 2>/dev/null)
