@@ -417,6 +417,8 @@ apply_chain() {   # 0 = 재개해도 된다 · 3 = 상태를 확인하지 못함
   local n got rc item   # item = id · 적용 스크립트 · 메시지 파일 · --add
   for n in 2 3 4 5 6 7 8 9 10; do
     [ ! -f "$CANCEL" ] && own_mlock || return 0
+    # 앞 건 뒤에 남은 변경이 있으면(커밋 훅 등) 이어 받지 않는다 — 뒤 건의 커밋에 섞이거나 되돌림에 지워진다. 다음 틈의 잔여물 보존이 맡는다
+    [ -z "$(git status --porcelain | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)" ] || return 0
     got="$(queue claim --req "$GAP_REQ_ID")" && [ -n "$got" ] || return 0
     mapfile -t item < <(printf '%s' "$got" | node -e 'const o = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log([o.id, o.script, o.msgFile, (o.add ?? "").replace(/\s+/g, " ")].join("\n"))' 2>/dev/null)
     [ "${#item[@]}" -eq 4 ] || return 0

@@ -177,7 +177,6 @@ async function run(maxMin) {
   if (![0, 1, 2, 3].some(() => { if (tryLock(RUNLOCK, RUN_QUIET_MS)) return true; sleepSync(50); return false })) throw new Stop(2, `run 이 이미 돌고 있습니다(${RUNLOCK}) — 하나만 띄운다. 새 반영은 add 로 넣으면 도는 run 이 집어 간다`)
   try { writeFileSync(CHAIN, TOKEN) } catch { /* 못 적으면 이어 받기만 안 된다(한 틈에 1건) */ }
   const deadline = Date.now() + maxMin * 60_000, ended = []
-  let told = null   // 이어 받아 끝난 항목 가운데 알린 것(이 run 이 뜨기 전에 끝난 것은 알리지 않는다)
   const report = (item, v) => {
     const line = `✅ ${item.id} — ${v.commit ? `커밋 ${v.commit}` : ''}${v.commit && v.note ? ' · ' : ''}${v.note ?? ''} · ${firstLine(item.msg)}`
     ended.push(line); console.log(line)
@@ -262,8 +261,8 @@ async function run(maxMin) {
       let item = null, total = 0, fresh = false, byChain = [], direct = null
       withQueue((items) => {
         total = items.length; item = items.find((i) => i.status !== 'done') ?? null
-        byChain = items.filter((i) => i.chained && i.status === 'done')
-        direct = (told && byChain.find((i) => !told.has(i.id) && !items.some((x) => x.req === i.chained))) ?? null
+        byChain = items.filter((i) => i.chained && i.status === 'done' && !i.seen)   // seen = 알리고 본체의 끝까지 본 것(줄에 남겨 run 이 죽었다 떠도 재개 실패를 놓치지 않게)
+        direct = byChain.find((i) => !i.seen && !items.some((x) => x.req === i.chained)) ?? null
         if (direct) return false   // 직접 건 본체의 끝을 먼저 본다(run 잠금을 쥔 채)
         // 「더 없음」 판정과 run 잠금 해제를 줄 잠금 안에서 함께 한다 — 그 사이 들어온 add 가 아무도 집지 않는 채 남지 않게
         if (!item) release(RUNLOCK)
@@ -273,10 +272,11 @@ async function run(maxMin) {
         // 고르기와 running 표시도 한 번에(그 사이 바뀐 옛 내용을 부르지 않게) · 부르기 **전에** 저장해야 부르는 사이 죽어도 다음 run 이 모르고 새로 걸지 않는다
         return fresh && Object.assign(item, { status: 'running', req: null, logFrom: sizeOf(GAPLOG), outFrom: sizeOf(OUT), foreignReq: gapLock()?.req ?? null, calledAt: Date.now(), note: null })
       })
-      told ??= new Set(byChain.map((i) => i.id))
-      for (const i of byChain) if (!told.has(i.id)) { told.add(i.id); report(i, i) }
+      const seen = () => withQueue((items) => { for (const b of byChain) Object.assign(items.find((x) => x.id === b.id) ?? {}, { seen: true }) })
+      if (byChain.length && !direct) { seen(); for (const i of byChain) report(i, i) }
       if (direct) {
         const code = await bodyEnd(direct)
+        seen(); for (const i of byChain) report(i, i)
         if (code !== 0) throw new Stop(3, `🔴 사람 확인 필요 — 이어 받은 ${direct.id} 은 들어갔지만 그 본체(요청 ${direct.chained})가 러너 재개를 확인하지 못하고 끝남(끝 번호 ${code ?? '없음'}) — 예약이 켜졌는지·런타임 핀을 확인한 뒤 run 을 다시 띄울 것`)
         continue
       }

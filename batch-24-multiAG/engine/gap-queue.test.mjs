@@ -564,6 +564,12 @@ describe('gap-queue — 한 틈에 여러 건: 판정', SKIP, () => {
     }
   })
 
+  it('이어 받은 건이 끝난 뒤 run 이 죽었다 다시 떠도 직접 건 본체의 재개 실패를 놓치지 않는다 · 한 번 알린 것은 다시 묻지 않는다', async () => {
+    const t = setup([ok('ccccccc')]); t.write([{ ...chained(t, 'b'), status: 'done', commit: 'bbbbbbb' }, waiting(t, 'c')]); t.log(...[took('b'), `분리 실행 본체 끝 req=${REQ(1)} exit=3`].map((l) => `${stamp} ${l}`))
+    const r = await t.q('run'); assert.equal(r.code, 3, r.out); assert.match(r.out, /재개를 확인하지 못/); assert.equal(t.calls().length, 0)
+    assert.equal((await t.q('run')).code, 0); assert.equal(t.item('c').commit, 'ccccccc')
+  })
+
   it('본체가 사라진 뒤 따로 들어간 남의 커밋을 이어 받은 건의 것으로 적지 않는다(retry 가 막히지 않는다) · claim 은 옛 판이 남긴 foreignReq 를 비운다', async () => {
     const t = setup([ok('ccccccc')]); t.write([chained(t, 'b')]); t.log(...[took('b'), '예약 끔(확인) — 라운드 경계', '커밋 9999999 (이전 00000000)', `분리 실행 본체 끝 req=${REQ(7)} exit=0`].map((l) => `${stamp} ${l}`))
     assert.equal((await t.q('run')).code, 3); assert.equal(t.item('b').commit, null); assert.equal((await t.q('retry', '--id', 'b')).code, 0)
@@ -699,6 +705,18 @@ describe('한 틈에 여러 건 — 진짜 gap-apply.sh(가짜 예약 작업 · 
     assert.equal(r.code, 3, `${r.out}\n${t.text('gap-apply.log')}`)
     assert.deepEqual(t.items().map((i) => [i.status, i.commit ?? null]), [['done', t.git('rev-parse', '--short', 'HEAD~1')], ['failed', t.git('rev-parse', '--short', 'HEAD')], ['waiting', null]])
     assert.equal(t.text('task').trim(), 'True'); assert.ok(t.tool().some((l) => l.startsWith('🔴') && l.includes(' b ')))
+  })
+
+  it('앞 건의 커밋 훅이 추적 파일을 바꿔 두면 이어 받지 않는다 — 뒤 건은 다음 틈에 · 남은 변경은 잔여물로 보존되고 뒤 건의 커밋에 섞이지 않는다', async () => {
+    const t = real(), hook = join(t.repo, '.git', 'hooks', 'post-commit')
+    mkdirSync(join(t.repo, '.git', 'hooks'), { recursive: true }); writeFileSync(hook, '#!/bin/sh\necho hook > _bmad-output/base.txt\nrm -f "$0"\n', { mode: 0o755 })
+    await t.put('a', doc('a')); await t.put('b', doc('b'))
+    const run = t.start('run'); await t.wait(() => t.item('a').req, '요청 번호'); t.free()
+    const r = await run.done
+    assert.equal(r.code, 0, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.ok(!existsSync(hook), '훅이 돌지 않음')
+    assert.deepEqual([t.gaps(), t.subjects(), t.git('show', '--name-only', '--format=', 'HEAD')], [2, ['chore: a', 'chore: b'], '_bmad-output/b.txt'])
+    assert.match(t.git('stash', 'list'), /잔여물/)
   })
 
   it('이어 받지 않는 때 — 옛 run · 옛 gap-queue.mjs · 엔진 폴더 지정(앞 건·뒤 건) · 취소 파일 → 종전대로 한 틈에 1건 · 도구 줄도 종전 그대로', async () => {
