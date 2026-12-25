@@ -90,7 +90,7 @@ export function classifyQaFailure(logText) {
   const start = Math.max(0, text.slice(0, at.index).split('\n').length - 3)
   const excerpt = lines.slice(start, start + 80).join('\n').slice(0, 6000)
   // 수리 지시문용 — 실패한 시험의 자리(파일 · 파일:줄), 타입·린트 오류 줄만. 시험 제목(매개변수 시험은 값이 들어간다)·찍은 값·빌드 오류(코드 조각에 환경값이 섞인다)는 담지 않는다
-  const place = { test: (l) => /^[ \t]*(?:FAIL|×)[ \t]+(?:\|[^|]+\|[ \t]+)?(\S+\.[cm]?[jt]sx?)(?=[ \t]|$)/.exec(l)?.[1] ?? /^[ \t]*(?:❯|test at)[ \t]+(\S.*:\d+:\d+)[ \t]*$/.exec(l)?.[1],
+  const place = { test: (l) => /^[ \t]*FAIL[ \t]+(?:\|[^|]+\|[ \t]+)?(\S+\.[cm]?[jt]sx?)(?=[ \t]|$)/.exec(l)?.[1] ?? /^[ \t]*(?:❯|test at)[ \t]+(\S.*:\d+:\d+)[ \t]*$/.exec(l)?.[1],
     typecheck: (l) => /error TS\d{4}/.test(l) && l, lint: (l) => /^[ \t]*\d+:\d+[ \t]+error\b|^\S.*\.[cm]?[jt]sx?$/.test(l) && l }[kind]
   const failures = place ? [...new Set(lines.map(place).filter(Boolean).map((l) => l.trim().slice(0, 300)))].slice(0, 12) : []
   return { kind, signature, excerpt, failures }

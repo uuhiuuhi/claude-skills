@@ -403,7 +403,7 @@ apply_one() {   # $1 = 적용 스크립트 · $2… = git commit 의 메시지 �
   if [ -f "$PIN" ] && git show --name-only --format= HEAD | grep -q "^tools/auto/"; then
     after=$(git rev-parse HEAD)
     [ -n "$PIN_BAK" ] || { PIN_BAK="$PIN.bak-$(date +%Y%m%d-%H%M%S)"; cp "$PIN" "$PIN_BAK"; }   # 틈마다 한 번만(원본) — 이름은 초까지(분 단위면 같은 분에 열린 다음 틈이 덮는다)
-    if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else SAFE=0; NOTE="핀 재기록 실패"; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; return 3; fi
+    if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else NOTE="핀 재기록 실패"; SAFE=0; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; return 3; fi
   fi
 }
 
@@ -417,8 +417,8 @@ apply_chain() {   # 0 = 재개해도 된다 · 3 = 상태를 확인하지 못함
   local n got rc item   # item = id · 적용 스크립트 · 메시지 파일 · --add
   for n in 2 3 4 5 6 7 8 9 10; do
     [ ! -f "$CANCEL" ] && own_mlock || return 0
-    # 앞 건 뒤에 남은 변경이 있으면(커밋 훅 등) 이어 받지 않는다 — 뒤 건의 커밋에 섞이거나 되돌림에 지워진다. 다음 틈의 잔여물 보존이 맡는다
-    [ -z "$(git status --porcelain | grep -v -x -F -f <(echo "${LEFT_UNTRACKED:-}" | sed 's/^/?? /' | grep -v '^?? $' || true) || true)" ] || return 0
+    # 작업 트리가 아주 깨끗할 때만 이어 받는다 — 앞 건이 남긴 변경(커밋 훅)이나 잠겨서 못 치운 잔여물이 뒤 건의 커밋에 섞이거나 되돌림에 지워지지 않게. 아니면 종전대로 다음 틈에
+    [ -z "$(git status --porcelain)" ] || return 0
     got="$(queue claim --req "$GAP_REQ_ID")" && [ -n "$got" ] || return 0
     mapfile -t item < <(printf '%s' "$got" | node -e 'const o = JSON.parse(require("fs").readFileSync(0, "utf8")); console.log([o.id, o.script, o.msgFile, (o.add ?? "").replace(/\s+/g, " ")].join("\n"))' 2>/dev/null)
     [ "${#item[@]}" -eq 4 ] || return 0
