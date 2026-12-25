@@ -164,3 +164,11 @@ it('[못 돈 시험] 병렬 병합 — 그 스토리 자신의 작업 폴더 값
   assert.deepEqual(merge({ done: {} }, u('2-1-a'), '2-2-b'), [])
   assert.deepEqual(merge(u('2-1-a', '2-2-b'), u('2-1-a'), '2-2-b'), ['2-1-a'], 'B 가 통과해 지운 것은 지워지고 A 것은 남는다')
 })
+
+it('[통과 못 한 범위] 병렬 병합 — unverified 도 착지 스토리 것만 받는다: 남의 옛 사본이 이미 통과해 지운 기록을 되살리지 않는다(2026-12-25)', () => {
+  const u = (...k) => ({ done: {}, unverified: Object.fromEntries(k.map((x) => [x, { base: 'a'.repeat(40), files: ['src/a.ts'], live: null }])) })
+  const merge = (ours, theirs, story) => Object.keys(JSON.parse(mergeStateJson(JSON.stringify(ours), JSON.stringify(theirs), { preferKeys: [story] })).unverified ?? {})
+  assert.deepEqual(merge(u(), u('2-1-a', '2-2-b'), '2-2-b'), ['2-2-b'], 'A 의 옛 기록이 되살아났다')
+  assert.deepEqual(merge({ done: {} }, u('2-1-a'), '2-2-b'), [])
+  assert.deepEqual(merge(u('2-1-a', '2-2-b'), u('2-1-a'), '2-2-b'), ['2-1-a'], 'B 가 통과해 지운 것은 지워지고 A 것은 남는다')
+})

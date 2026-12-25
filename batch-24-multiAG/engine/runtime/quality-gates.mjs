@@ -14,7 +14,7 @@ import { discoverApiSurface, missingEndpoints } from './api-surface.mjs';
 export const QUALITY_SCHEMA = 'batch-24-multiag/quality/1';
 export const MIN_COVERAGE = 90;
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|rb|php|sql|vue|svelte)$/i;
-const generated = /^(?:_bmad-output\/|coverage\/|node_modules\/)|(?:^|\/)auto-pipeline-logs\//;
+export const generated = /^(?:_bmad-output\/|coverage\/|node_modules\/)|(?:^|\/)auto-pipeline-logs\//;
 const norm = p => String(p).replace(/\\/g, '/');
 export const implementationFile = p => SOURCE.test(p) && !TEST_FILE_RE.test(p) && !generated.test(p);
 const changedText = diff => Object.values(splitDiffByFile(diff)).flatMap(f => [...f.added, ...f.removed].map(l => l.text)).join('\n');
@@ -48,7 +48,9 @@ export function classifyRisk({ files = [], diff = '', sensitivePaths = {} } = {}
     reasons: { api: apiFiles.length ? apiFiles : api ? ['HTTP handler diff'] : [], security: [...security.reasons, ...(authDb ? ['auth/permissions/database change'] : []), ...(api ? ['API authorization surface'] : [])], performance: [...perfFiles, ...scoped('performance'), ...(perfText ? ['performance-sensitive expression changed'] : [])] } };
 }
 
-export function collectChanges(root, base = 'HEAD') {
+// `files` (repo-relative · 2026-12-25 BarosBid 1-17) narrows an older base to one story: its own files plus whatever differs from HEAD now.
+// Commits of other stories and down-syncs that landed in between are not this story's change. No `files`, or base = HEAD → unchanged behaviour.
+export function collectChanges(root, base = 'HEAD', files = null) {
   const git = args => { const r = spawnSync('git', ['-c', 'core.quotepath=false', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true }); if (r.status !== 0) throw new Error(r.stderr || 'git diff failed'); return r.stdout; };
   // A caller-supplied revision is resolved before it can become a diff argument.
   const revision = git(['rev-parse', '--verify', `${base}^{commit}`]).trim();
@@ -60,8 +62,10 @@ export function collectChanges(root, base = 'HEAD') {
   // 매 착지마다 RED 였다 · 2026-09-25 정본 반영). The change list below stays complete — only the body drops them.
   // Pathspecs are prefix-at-directory matches, so `src/coverage/report.ts` and `coverage-report.ts` are not excluded.
   const bodyExcludes = [':(exclude)_bmad-output', ':(exclude)coverage', ':(exclude)node_modules', ':(exclude,glob)**/auto-pipeline-logs/**'];
-  let diff = git(['diff', '--no-ext-diff', '--no-renames', '--unified=3', revision, '--', '.', ...bodyExcludes]);
-  const changes = git(['diff', '--no-renames', '--name-status', revision, '--']).trim().split('\n').filter(Boolean).map(l => { const [status, path] = l.split('\t'); return { status, path }; });
+  const scopes = Array.isArray(files) && revision !== git(['rev-parse', 'HEAD']).trim()
+    ? pathspecChunks([...files, ...git(['diff', '--no-renames', '--name-only', '-z', 'HEAD', '--']).split('\0').filter(Boolean)]) : null;
+  let diff = (scopes ?? [['.']]).map(specs => git(['diff', '--no-ext-diff', '--no-renames', '--unified=3', revision, '--', ...specs, ...bodyExcludes])).join('');
+  const changes = (scopes ?? [[]]).map(specs => git(['diff', '--no-renames', '--name-status', revision, '--', ...specs])).join('').trim().split('\n').filter(Boolean).map(l => { const [status, path] = l.split('\t'); return { status, path }; });
   for (const path of git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
     if (generated.test(path)) continue;
     changes.push({ status: 'A', path });
@@ -71,6 +75,16 @@ export function collectChanges(root, base = 'HEAD') {
     diff += `\ndiff --git a/${path} b/${path}\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map(l => '+' + l).join('\n')}\n`;
   }
   return { base: revision, changes, diff, files: changes.map(c => c.path) };
+}
+
+/** Literal pathspecs (`[id].ts` is a name, not a glob) split so that no single git call passes the 32K Windows command line. No paths → no call. */
+function pathspecChunks(paths, limit = 24_000) {
+  const chunks = []; let size = limit;
+  for (const spec of [...new Set(paths)].sort().map(p => `:(top,literal)${p}`)) {
+    if (size + spec.length + 3 > limit) { chunks.push([]); size = 0; }
+    chunks.at(-1).push(spec); size += spec.length + 3;
+  }
+  return chunks;
 }
 
 export function fingerprint(root) {
@@ -229,8 +243,8 @@ function tryFingerprint(fingerprintCode, root) {
 // `unstarted` ([{gate, file, project}] · repo-relative) = test files whose Vitest worker could not start in an earlier run of this story. A result is `ready`
 // (and cacheable, and usable from cache) only when each of them has a passing line in this output — otherwise a green rerun that silently skipped the
 // file was cached as ready and a resumed story passed without ever running it (2026-12-23).
-export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 'worker', execute = executeGate, fingerprintCode = fingerprint, unstarted = [] } = {}) {
-  const started = Date.now(), changes = collectChanges(root, base), fp = tryFingerprint(fingerprintCode, root);
+export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 'worker', execute = executeGate, fingerprintCode = fingerprint, unstarted = [], scope = null } = {}) {
+  const started = Date.now(), changes = collectChanges(root, base, scope), fp = tryFingerprint(fingerprintCode, root);
   if (fp.error) return { schema: QUALITY_SCHEMA, generatedAt: new Date().toISOString(), phase, base: changes.base, codeFingerprint: null, gates: [], verdict: 'not-verified', why: fp.error, durationMs: Date.now() - started };
   const before = fp.value;
   const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
@@ -386,8 +400,8 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const arg = (key, fallback) => { const i = process.argv.indexOf(key); return i < 0 ? fallback : process.argv[i + 1]; };
   const output = arg('--out', '_bmad-output/implementation-artifacts/auto-pipeline-logs/quality-gates.json');
   try {
-    const unstartedFile = arg('--unstarted', '');
-    const report = await runQuality({ base: arg('--base', 'HEAD'), phase: arg('--phase', 'worker'), unstarted: unstartedFile ? JSON.parse(readFileSync(unstartedFile, 'utf8')) : [] });
+    const unstartedFile = arg('--unstarted', ''), scopeFile = arg('--scope', '');
+    const report = await runQuality({ base: arg('--base', 'HEAD'), phase: arg('--phase', 'worker'), unstarted: unstartedFile ? JSON.parse(readFileSync(unstartedFile, 'utf8')) : [], scope: scopeFile ? JSON.parse(readFileSync(scopeFile, 'utf8')) : null });
     const p = contained(process.cwd(), output); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, JSON.stringify(report, null, 2) + '\n');
     console.log(`quality ${report.verdict} (${report.durationMs}ms) ${p}`); process.exitCode = report.verdict === 'ready' ? 0 : 1;
   } catch (e) { console.error(`quality not-verified: ${e.message}`); process.exitCode = 1; }

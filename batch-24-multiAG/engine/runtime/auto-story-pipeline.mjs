@@ -100,7 +100,7 @@ import { safeReviewScope, dropFileSections, foreignScopeBrief, ownerOfPath, summ
 import { insertReviewFindings, setStoryStatus, setSprintStatus, appendDeferredWork, appendForeignDeferred, appendDecisionsInbox, appendCompletionNotes, countOpenFindings } from "./story-writes.mjs";
 import { detectGates, parseQaChain, classifyQaFailure, repairDecision, buildVerificationManifest, escalationReport, compactQualityLedger } from "./quality-rules.mjs";
 
-import { fingerprint as qualityFingerprint, qualityRunOutcome, qualityFailureKind, environmentFailure, timeoutOnlyFailure } from './quality-gates.mjs';
+import { fingerprint as qualityFingerprint, generated as generatedPath, qualityRunOutcome, qualityFailureKind, environmentFailure, timeoutOnlyFailure } from './quality-gates.mjs';
 import { readRecord, writeFileAtomic } from './schema-migration.mjs';
 import { acquireQaMutex } from './qa-mutex.mjs';
 const SKILL_DIR = dirname(fileURLToPath(import.meta.url));
@@ -313,7 +313,9 @@ function markDone(story, stage) {
     const { diff = '', ...summary } = current;
     state.quality[story] = {
       fingerprint: fp,
-      result: deepRedact({ ...summary, testEvidence: newTestsFromDiff(diff) }),
+      // 검사기가 센 것을 쓴다 — 이월된 범위로 통과했으면 HEAD 대비 변경분에는 그 시험이 없다(2026-12-25).
+      // 복사본으로 — policy 안의 같은 객체를 그대로 넣으면 deepRedact 가 [Circular] 로 바꿔 다음 회차 T2 가 거짓으로 막힌다
+      result: deepRedact({ ...summary, testEvidence: current.testEvidence ? structuredClone(current.testEvidence) : newTestsFromDiff(diff) }),
     };
   }
   state.schema = "batch-24-multiag/state/1";
@@ -1095,6 +1097,15 @@ const INBOX_TEMPLATE = () => [
 
 /** Codex 리뷰 JSON → 스토리 파일·sprint-status·deferred-work 기재(bmad-code-review step-04 와 같은 자리·전이). */
 const reviewResults = {}; // story → 매니페스트용 요약
+const reviewFingerprints = {}; // story → 그 검토가 끝난 때의 코드 지문
+/** (2026-12-25) 이번 실행의 검토가 지금 코드를 본 것이 아닌가 — 검토 뒤 QA 재검증의 자동 수리가 코드를 바꾸면 고치기 전 코드를 읽은 검토로 완료됐다.
+ *  열린 지적이 남았거나 열람 근거가 없는 검토는 어차피 완료가 못 되니 종전 흐름(회수 대기 · STOP)에 그대로 쓴다. */
+function staleReview(story) {
+  const r = reviewResults[story];
+  if (!r || /^not-run/.test(r.result) || reviewFingerprints[story] === codeFingerprint()) return false;
+  const sf = findStoryFile(story), text = sf ? readFileSync(sf, "utf8") : "";
+  return countOpenFindings(text, "Patch") + countOpenFindings(text, "Decision") === 0;
+}
 function applyCodexReview(story, res, w) {
   const json = parseReviewJson(res.lastMessage) ?? parseReviewJson(res.events?.lastMessage ?? "");
   // (#12) 「파일을 하나도 안 읽고 clean」을 가려내려면 열람 증거 재료를 반드시 넘겨야 한다 — 안 넘기면
@@ -1492,6 +1503,7 @@ function runClaude(stage, story, variant = null) {
     reviewResults[story] = { provider: 'claude', model: w.spec.model || 'cli-default', result: verified ? counts.patch + counts.decision ? 'findings' : 'clean' : 'not-run(missing read evidence)', counts, readEvidence };
     if (!verified) note(`[${story}][CLAUDE][REVIEW] 열람 근거 미달 ${readEvidence.length}/${required.length} — 완료 차단 · 읽지 않은 필수 파일: ${required.filter((p) => !readEvidence.includes(p)).join(', ') || '(필수 목록이 1건 이하)'}`);
   }
+  if (w.role === "review" && reviewResults[story]) reviewFingerprints[story] = codeFingerprint();
   if (code === 0 && postOk) return "ok";
   if (code === 0 && !postOk) {
     // (U2) no-op 차단: CLI가 오류를 삼키고 exit 0 — 산출물 무변경이면 성공 아님
@@ -1800,11 +1812,9 @@ const ENV_RETRIES = Math.floor(envSetting('environmentRetries', 2, 5));
 const ENV_RETRY_WAIT_SEC = envSetting('environmentRetryWaitSec', 60, 1800);
 const TIMEOUT_RETRIES = Math.floor(envSetting('timeoutRetries', 1, 3)); // 실패한 시험 없이 시간 제한에 끊긴 검사(2026-12-24 BarosOne 12-6) — 한 번이 길어 따로 센다
 /** 못 돈 시험 파일 — 완료 원장(state.json)에 남겨 재개·수리·다른 작업 폴더에서도 이어진다. {base: 그때의 비교 기준 커밋, files: [{gate, file, project}]}.
- *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 기준 커밋이 이 갈래의 조상이 아니면 쓰지 않는다. */
+ *  지워진 파일은 통과할 수 없으니 뺀다(시험 삭제는 무결성 검사가 따로 막는다). 비교 기준은 아래 unverified 한 곳에서 정한다(base 는 옛 기록을 이어받을 때만 읽는다). */
 function unstartedOf(story) {
-  const u = state.unstarted?.[story];
-  const files = (u?.files ?? []).filter((x) => existsSync(resolve(x.file)));
-  return { files, base: files.length && u.base && git(["merge-base", "--is-ancestor", u.base, "HEAD"]).code === 0 ? u.base : null };
+  return { files: (state.unstarted?.[story]?.files ?? []).filter((x) => existsSync(resolve(x.file))) };
 }
 function saveUnstarted(story, value) {
   state.unstarted ??= {};
@@ -1812,12 +1822,92 @@ function saveUnstarted(story, value) {
   else delete state.unstarted[story];
   writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
 }
-/** 품질 루프 — true = 통과 · false = 환경 실패로 재시도를 다 썼다(코드 실패가 아니다 · 호출부가 이 스토리만 남긴다) · 코드 실패는 안에서 STOP(exit 1). */
+// ---- (2026-12-25 BarosBid 1-17) 아직 통과 못 한 범위 — state.unverified[story] = { base, files, live } ----
+// 검사에 실패한 코드가 「STOP 잔여물 보존」 커밋으로 들어가면 다음 회차의 HEAD 대비 변경분은 문서뿐이라 관문 0개로 통과했다.
+// base = 연 때의 HEAD(통과할 때까지 안 바뀐다) · files = 그 스토리가 고친 파일(null = 제한 없이 전체) · live = 엔진이 도는 동안의 HEAD(정리되면 null).
+// 지우는 자리는 그 범위로 한 검사가 통과한 runQualityLoop 한 곳뿐이다.
+let scopeStory = ""; // 이번 실행이 지금 만지는 스토리
+const legacyScope = new Set(); // 시작할 때 dev 는 완료 · qa 는 미완료 · 기록 없음 = 옛 엔진이 남긴 상태
+// 민감 자료 파일(.env·키·자격증명 json)은 이름도 적지 않는다 — state.json 은 커밋되고 증거 diff 에 실린다. 관문이 보는 소스·시험은 여기 걸리지 않는다
+const zPaths = (args) => { const r = git(args); if (r.code !== 0) throw new Error(r.err || `git ${args[0]} failed`); return r.out.split("\0").filter((p) => p && !generatedPath.test(p) && !isSensitivePath(p)); };
+const commitFiles = (sha) => zPaths(["diff", "--no-renames", "--name-only", "-z", `${sha}^1`, sha, "--"]);
+const mergeFiles = (a, b) => [...new Set([...a, ...b])].sort();
+const saveState = () => writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
+/** 옛 상태의 기준 — 마지막 완료 커밋 뒤, 이 스토리 번호를 이름으로 가진 보존 커밋들에서 찾는다(`1-1` 이 `1-17`·`11-1` 에 걸리지 않게). 못 찾으면 null. */
+function scopeFromTitles(story) {
+  const num = /^\d+-\d+/.exec(story)?.[0];
+  if (!num) return null;
+  const finished = new RegExp(`^auto\\(${num}(?!\\d)`), named = new RegExp(`(?<![\\d.-])${num}(?!\\d)`), hits = [];
+  for (const line of git(["log", "--first-parent", "--format=%H %s"]).out.split("\n")) {
+    const title = line.slice(line.indexOf(" ") + 1);
+    if (finished.test(title)) break;
+    if (named.test(/STOP 잔여물 보존 — (.*?)(?: · 워커가 |$)/.exec(title)?.[1] ?? "")) hits.push(line.split(" ")[0]);
+  }
+  const base = hits.length ? git(["rev-parse", "--verify", "-q", `${hits.at(-1)}^1`]).out.trim() : "";
+  return base ? { base, files: mergeFiles(hits.flatMap(commitFiles), []) } : null;
+}
+function firstScope(story, head) {
+  const old = state.unstarted?.[story]?.base;
+  if (old && (legacyScope.has(story) || unstartedOf(story).files.length)) return { base: old, files: null };
+  const given = opt("quality-base", "");
+  if (given) return { base: git(["rev-parse", "--verify", "-q", `${given}^{commit}`]).out.trim() || given, files: null };
+  const found = legacyScope.has(story) ? scopeFromTitles(story) : null;
+  if (legacyScope.has(story)) note(found ? `ℹ [${story}] 앞 회차에 통과 못 한 코드가 이미 커밋돼 있다 — 보존 커밋 제목으로 찾은 ${found.base.slice(0, 7)} 부터 파일 ${found.files.length}개를 다시 검사한다`
+    : `ℹ [${story}] 검사를 통과한 기록이 없는데 이 스토리 이름의 보존 커밋을 못 찾았다 — 지금 커밋부터 검사한다`);
+  return found ?? { base: head, files: [] };
+}
+/** 범위를 열거나(코드를 쓰는 단계 · 검사 시작) 이어받는다. 돌려주는 것 = 검사에 쓸 {base, files} · 기준 커밋을 못 구하면 null(통과로 치지 않는다 · 호출부가 보류). */
+function openScope(story) {
+  const head = headSha();
+  if (!head) return { base: "HEAD", files: null }; // 커밋이 없는 저장소 — 종전대로 검사기가 멈춘다
+  state.unverified ??= {};
+  const rec = (state.unverified[story] ??= firstScope(story, head));
+  if (scopeStory !== story && rec.live && rec.live !== head && Array.isArray(rec.files)) {
+    // 앞 실행이 정리하지 못하고 죽었다 — 남은 변경은 감시자가 곧바로 보존 커밋한다(그 뒤 첫 커밋). 못 읽으면 좁히지 않는다
+    try {
+      if (git(["merge-base", "--is-ancestor", rec.live, "HEAD"]).code !== 0) throw new Error("live commit is not an ancestor");
+      rec.files = mergeFiles(rec.files, commitFiles(git(["rev-list", "--first-parent", "--reverse", `${rec.live}..HEAD`]).out.split("\n")[0].trim()));
+    } catch { rec.files = null; }
+  }
+  rec.live = head; scopeStory = story;
+  saveState();
+  const base = String(rec.base ?? "");
+  const usable = git(["merge-base", "--is-ancestor", base, "HEAD"]).code === 0 ? base : git(["merge-base", base, "HEAD"]).out.trim();
+  return usable ? { base: usable, files: rec.files } : null;
+}
+/** 지금 스토리가 고친 파일을 기록에 더한다. git 이 답하지 못하면 false(live 를 남겨 다음 실행이 커밋에서 찾는다). */
+function gatherScope() {
+  const rec = state.unverified?.[scopeStory];
+  if (!rec) return false;
+  try {
+    if (Array.isArray(rec.files)) rec.files = mergeFiles(rec.files, [...zPaths(["diff", "--no-renames", "--name-only", "-z", rec.live ?? "HEAD", "--"]), ...zPaths(["ls-files", "--others", "--exclude-standard", "-z"])]);
+    return true;
+  } catch { return false; }
+}
+/** 스토리를 떠날 때·프로세스가 끝날 때 — 이번 실행이 만진 스토리의 기록만 정리한다. 어떤 오류도 종료 코드를 바꾸지 않는다. */
+function settleScope() {
+  try { if (gatherScope()) { state.unverified[scopeStory].live = null; saveState(); } } catch { /* live 가 남아 다음 실행이 이어받는다 */ }
+  scopeStory = "";
+}
+if (!dryRun) process.on("exit", settleScope);
+const BASE_MISSING = "quality-base-missing";
+function holdBaseMissing(story) {
+  note(`⏸ [${story}] 앞에서 통과 못 한 코드의 비교 기준 커밋(${String(state.unverified?.[story]?.base ?? "?").slice(0, 12)})이 이 저장소에 없다 — 무엇을 검사해야 하는지 알 수 없어 통과로 치지 않고 이 스토리만 보류한다. 사람이 그 스토리 코드를 확인한 뒤 state.json 의 unverified 에서 이 스토리의 base 를 있는 커밋으로 고쳐야 풀린다`);
+  holdForLater(story, BASE_MISSING, "qa", "quality base commit missing");
+}
+/** 품질 루프 — true = 통과 · false = 보류(기준 커밋 없음 · 환경 실패 재시도 소진 — 코드 실패가 아니다 · 호출부가 이 스토리만 남긴다) · 코드 실패는 안에서 STOP(exit 1). */
 function runQualityLoop(story) {
   if (dryRun) { note(`[${story}][QUALITY] dry-run — no commands or manifests`); return true; }
   let envTries = 0, timeoutTries = 0;
-  const unstartedFile = resolve(logDir, `${story}-unstarted.json`);
+  const unstartedFile = resolve(logDir, `${story}-unstarted.json`), scopeFile = resolve(logDir, `${story}-scope.json`);
   const q = (qualityLog[story] ??= { attempts: 0, signatures: [], integrity: [], qaExit: null, failureKind: "unknown", escalation: null, security: { required: false, reasons: [] }, performance: { required: false, reasons: [] } });
+  const scope = openScope(story);
+  if (!scope) {
+    holdBaseMissing(story);
+    Object.assign(q, { qaExit: 1, failureKind: BASE_MISSING, policy: { verdict: "not-verified", gates: [], why: "quality base commit missing" } });
+    holdStory(story); finalizeManifest(story, null);
+    return false;
+  }
   for (;;) {
     const integ = [];
     if (!dryRun) {
@@ -1845,11 +1935,14 @@ function runQualityLoop(story) {
       }
       if (mutex?.waitedMs > 0) note(`[${story}][QUALITY] qa 잠금 ${Math.round(mutex.waitedMs / 1000)}s 대기 뒤 획득`);
       // 못 돈 시험 파일이 남아 있으면 검사기에 넘긴다 — 그 파일들의 통과 줄이 있어야 ready 이고 캐시에도 들어간다(판정은 검사기 한 곳).
-      // 기준점도 그때 것을 쓴다: 멈춘 뒤 변경이 보존 커밋되면 HEAD 기준 변경분이 비어 그 파일을 다시 돌리지 않는다.
+      // 기준점·파일은 통과 못 한 범위(unverified)의 것이다: 멈춘 뒤 변경이 보존 커밋되면 HEAD 기준 변경분이 비어 그 코드를 다시 보지 않는다.
       const pending = unstartedOf(story);
       if (pending.files.length) writeFileSync(unstartedFile, JSON.stringify(pending.files));
+      gatherScope();
+      const scopeFiles = state.unverified?.[story]?.files ?? null;
+      if (scopeFiles) writeFileSync(scopeFile, JSON.stringify(scopeFiles));
       let policyRun;
-      try { policyRun = spawnSync(process.execPath, [join(SKILL_DIR, 'quality-gates.mjs'), '--base', pending.base ?? opt('quality-base', 'HEAD'), '--out', policyFile, ...(pending.files.length ? ['--unstarted', unstartedFile] : [])], { encoding: 'utf8', timeout: stageTimeoutMs, windowsHide: true }); }
+      try { policyRun = spawnSync(process.execPath, [join(SKILL_DIR, 'quality-gates.mjs'), '--base', scope.base, '--out', policyFile, ...(scopeFiles ? ['--scope', scopeFile] : []), ...(pending.files.length ? ['--unstarted', unstartedFile] : [])], { encoding: 'utf8', timeout: stageTimeoutMs, windowsHide: true }); }
       finally { mutex?.release(); }
       let report = null;
       try { if (staleMtime === null || statSync(policyFile).mtimeMs !== staleMtime) report = JSON.parse(readFileSync(policyFile, 'utf8')); } catch { report = null; }
@@ -1879,8 +1972,8 @@ function runQualityLoop(story) {
       // **통째로** 다시 한다. 못 돈 파일만 다시 돌리면 실행 증거(executedTests)·커버리지(LCOV)가 반쪽이 된다.
       const env = qa.code === 0 ? null : environmentFailure(q.policy);
       const unproven = q.policy.unproven ?? [];
-      if (env) saveUnstarted(story, { base: pending.base ?? q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f), project: e.project })))] });
-      else if (qa.code === 0 && pending.files.length) saveUnstarted(story, null);
+      if (env) saveUnstarted(story, { base: q.policy.base ?? null, files: [...pending.files, ...env.flatMap((e) => e.files.map((f) => ({ gate: e.gate, file: rel(f), project: e.project })))] });
+      else if (qa.code === 0 && state.unstarted?.[story]) saveUnstarted(story, null);
       // (2026-12-24 BarosOne 12-6 · 12-9) 실패한 시험 없이 시간 제한에만 끊긴 검사는 한 번 더 한다(PC 가 바쁜 탓이면 수리 없이 통과). 또 끊기면 종전대로 수리로 보낸다
       // — 그 스토리의 느린 시험이 원인일 수 있고(12-9), 워커가 시간 초과임을 알아야 그것을 찾는다.
       const late = qa.code === 0 || env ? null : timeoutOnlyFailure(q.policy);
@@ -1913,6 +2006,7 @@ function runQualityLoop(story) {
         const cg = null; // conditional gates executed exactly once by quality-gates.mjs
         if (!cg) {
           note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
+          delete state.unverified?.[story]; scopeStory = ""; // 여기서만 지운다 — 호출부의 markDone(qa) 가 완료 기록과 함께 한 번에 적는다
           return true;
         }
         failure = cg;
@@ -2027,7 +2121,7 @@ function finalizeManifest(story, commitSha) {
       story, generatedAt: stamp(), branch, commit: commitSha ?? headSha().slice(0, 12),
       workers, gates, qa: { chain: qaChain, exit: q.qaExit ?? (!routingEnabled && isDone(story, "qa") ? 0 : null), failureKind: q.failureKind ?? "unknown" },
       integrity: q.integrity ?? [], repair: { attempts: q.attempts ?? 0, signatures: q.signatures ?? [], exhausted: Boolean(q.escalation) },
-      review: reviewResults[story] ?? (state.reviews?.[story]?.fingerprint === codeFingerprint()
+      review: (staleReview(story) ? null : reviewResults[story]) ?? (state.reviews?.[story]?.fingerprint === codeFingerprint()
         ? state.reviews[story].result
         : (stages.includes("review") ? { provider: workers.review?.provider ?? "claude", model: workers.review?.model ?? "", result: isDone(story, "review") ? "written-by-worker(스토리 파일 참조)" : "not-run" } : null)),
       security: q.security ?? { required: false, reasons: [] }, performance: q.performance ?? { required: false, reasons: [] },
@@ -2132,7 +2226,8 @@ const reviewPendingStories = []; // (👤 2026-09-07 · 동결 예외) 리뷰 �
 const heldStories = []; // (2026-12-23) 보류한 스토리 [{story, kind, stage, why}] — 끝에서 exit 1 로 나간다
 const holdForLater = (story, kind, stage, why) => { heldStories.push({ story, kind, stage, why }); };
 /** 시험 일꾼이 끝내 못 떠 검사를 못 마침 — 코드 실패도 한도도 아니다. */
-const holdEnvironment = (story) => holdForLater(story, ENV_STOP, 'qa', 'test worker start timeout');
+const holdEnvironment = (story) => { if (!heldStories.some((h) => h.story === story)) holdForLater(story, ENV_STOP, 'qa', 'test worker start timeout'); }; // 기준 커밋 없음은 검사 루프가 이미 보류했다
+const HOLD_WHY = { [ENV_STOP]: "시험 일꾼 시작 실패 — 검사를 못 마침", [BASE_MISSING]: "비교 기준 커밋이 없어 검사를 못 함" };
 /** (2026-12-23) 보류한 스토리의 변경이 작업 트리에 남았는가(엔진 로그·실행 폴더 표식 제외) — 남은 채 다음 스토리로 가면 그 스토리 커밋에 검토 안 된 코드가 실린다.
  *  병렬 작업 폴더는 스토리가 하나라 멈춰도 다른 스토리에 닿지 않는다. git 이 답하지 못하면 남은 것으로 본다. */
 const leftoverChanges = () => { const r = git(["status", "--porcelain"]); return r.code !== 0 || r.out.split("\n").some((l) => l.trim() && !l.includes("auto-pipeline-logs/") && !l.endsWith(".auto-batch-worktree")); };
@@ -2142,8 +2237,11 @@ const stopHere = (story) => {
   note(`⏹ [${story}] 보류한 변경이 작업 트리에 남아 배치를 여기서 멈춘다 — 다음 스토리 커밋에 섞이지 않게(안 돈 스토리: ${rest.join(", ")})`);
   return true;
 };
+const reviewVoided = new Set(); // (2026-12-25) 검토 뒤에 코드가 바뀌어 그 검토를 무효로 한 스토리
 for (const story of stories) {
   note(`──────── STORY ${story} ────────`);
+  settleScope(); // 앞 스토리의 범위 기록을 정리하고 넘어간다
+  if (isDone(story, "dev") && !isDone(story, "qa") && !state.unverified?.[story]) legacyScope.add(story);
 
   // ---- (U6) 스토리 경계 인증·한도 프로브 — 만료를 스토리 중간이 아닌 경계에서 감지 ----
   if (routingEnabled) {
@@ -2217,6 +2315,7 @@ for (const story of stories) {
       break;
     }
 
+    if (stage === "dev" && !dryRun && !openScope(story)) { holdBaseMissing(story); break; } // 코드를 쓰기 전에 연다 — 도중에 끊겨도 다음 회차가 검사한다
     // ---- 실행 전 하위 단계 기록 무효화 (재실행 정합) ----
     if (stage === "create") invalidate(story, "dev", "qa", "review");
     // 계획·화면이 바뀌면 구현부터 다시 — 단 **이번 실행에 dev 가 없으면**(마감 재검수 replan→review) dev 완료·구현자 기록을 남긴다:
@@ -2231,6 +2330,10 @@ for (const story of stories) {
       note(`[${story}] review 이후 코드 또는 QA 근거 변경 — QA 재검증`);
       if (!runQualityLoop(story)) { holdEnvironment(story); break; }
       markDone(story, 'qa');
+      if (staleReview(story)) {
+        note(`[${story}] 재검증의 수리가 코드를 바꿨다 — 앞의 검토는 고치기 전 코드를 본 것이라 무효 · 다음 편성의 마감 재검수가 새 코드를 본다`);
+        invalidate(story, 'review'); delete reviewResults[story]; reviewVoided.add(story);
+      }
     }
     // replan 이 「남은 일은 전부 사람 몫」(BLOCKED-ON-HUMAN)이라고 선언했으면 dev/review 를 돌리지 않는다 —
     // 돌려 봐야 산출물이 없어 NO-OP exit 4 로 차단기만 누적한다. 커밋은 아래에서 그대로 한다(표식이 원장에 남아야 편성기가 뺀다).
@@ -2249,11 +2352,13 @@ for (const story of stories) {
   const final = finalizeManifest(story, null);
   if (!dryRun && (final?.completion?.verdict !== 'ready' || final?.quality?.codeFingerprint !== codeFingerprint())) {
     holdStory(story);
-    if (!doCommit && !(stages.includes('dev') && stages.includes('review'))) { note(`↷ [${story}] 요청 단계 완료 · completion=${final?.completion?.verdict ?? 'not-verified'} · done/commit/push 없음`); continue; }
+    const voided = reviewVoided.has(story); // 검토는 돌았지만 옛 코드를 봤다 = 검토 단계가 없던 것과 같다
+    const reviewPending = final?.quality?.codeFingerprint === codeFingerprint() && reviewPendingOnly(final?.completion?.criteria, { hasReviewStage: stages.includes('review') && !voided });
+    if (!(voided && reviewPending) && !doCommit && !(stages.includes('dev') && stages.includes('review'))) { note(`↷ [${story}] 요청 단계 완료 · completion=${final?.completion?.verdict ?? 'not-verified'} · done/commit/push 없음`); continue; }
     // (👤 2026-09-07 · 동결 예외) 회수(dev 전용) 배치는 review 단계가 없어 T6 를 채울 수 없다 — 이건 고장이 아니라 다음 편성(마감 재검수)의 몫.
     // STOP(exit 1)로 세면 차단기가 낮 창을 잠근다(09-07 실사고 · 3-8 2회 + 2-26 2회). exit 8 「리뷰 대기」로 나가고 러너가 구분한다. done/commit/push 없음은 불변.
-    if (final?.quality?.codeFingerprint === codeFingerprint() && reviewPendingOnly(final?.completion?.criteria, { hasReviewStage: stages.includes('review') })) {
-      note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — 이 배치엔 review 단계가 없어 T6(교차 검토)만 미충족 · 다음 편성이 마감 재검수를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
+    if (reviewPending) {
+      note(`⏳ [${story}] 리뷰 대기(exit ${REVIEW_PENDING_EXIT}) — ${voided ? '검토 뒤에 코드가 바뀌어' : '이 배치엔 review 단계가 없어'} T6(교차 검토)만 미충족 · 다음 편성이 마감 재검수를 연다 · done/commit/push 없음 · 차단기 미계수(잔여물은 러너의 STOP 보존 커밋)`);
       promoteRecoveryToReview(story);
       reviewPendingStories.push(story);
       continue;
@@ -2279,14 +2384,14 @@ for (const story of stories) {
 // (2026-12-23) 보류한 스토리는 대기(8)보다 앞선다 — 러너가 스토리 단위 STOP 으로 기록한다(환경 정지는 차단기가 따로 센다). why 문구는 감시자가 읽는 열쇠라 그대로 둔다.
 if (heldStories.length) {
   const first = heldStories.find((h) => h.kind !== ENV_STOP) ?? heldStories[0];
-  note(`✖ HOLD STOP — ${heldStories.map((h) => `${h.story}(${h.kind === ENV_STOP ? "시험 일꾼 시작 실패 — 검사를 못 마침" : "구현자 기록 누락"})`).join(", ")} · exit 1 · 사용량 한도가 아니다`);
+  note(`✖ HOLD STOP — ${heldStories.map((h) => `${h.story}(${HOLD_WHY[h.kind] ?? "구현자 기록 누락"})`).join(", ")} · exit 1 · 사용량 한도가 아니다`);
   writeExitInfo({ code: 1, ...first });
   process.exit(1);
 }
 if (reviewPendingStories.length || recoveryPendingStories.length) {
   const pending = [...reviewPendingStories, ...recoveryPendingStories];
   note(`⏳ 리뷰 대기 ${reviewPendingStories.length}건 · 회수 대기 ${recoveryPendingStories.length}건(${pending.join(", ")}) — exit ${REVIEW_PENDING_EXIT} · done/commit/push 없음 · 러너는 고장으로 세지 않는다`);
-  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? 'review-pending' : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: reviewPendingStories.length ? 'T6 only — no review stage in this batch' : 'closeout review left findings — next plan opens recovery' });
+  writeExitInfo({ code: REVIEW_PENDING_EXIT, kind: reviewPendingStories.length ? 'review-pending' : 'recovery-pending', story: pending.join('+'), stage: 'completion', why: reviewPendingStories.length ? `T6 only — ${reviewPendingStories.some((s) => reviewVoided.has(s)) ? 'code changed after review' : 'no review stage in this batch'}` : 'closeout review left findings — next plan opens recovery' });
   process.exit(REVIEW_PENDING_EXIT);
 }
 

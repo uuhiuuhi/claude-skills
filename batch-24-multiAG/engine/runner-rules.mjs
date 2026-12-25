@@ -267,7 +267,8 @@ export function mergeStateJson(oursText, theirsText, { preferKeys = [] } = {}) {
   const mine = (k) => (preferKeys ?? []).some((p) => k === p || k.startsWith(`${p}::`) || k.startsWith(`${p}-`))
   const out = { ...ours }
   // 못 돈 시험 목록(unstarted)은 그 스토리 자신의 작업 폴더 값만 정본이다 — 남의 옛 사본이 이미 통과해 지운 목록을 되살리지 않게 착지 스토리 것만 본다(2026-12-23)
-  if (theirs.unstarted) theirs.unstarted = Object.fromEntries(Object.entries(theirs.unstarted).filter(([k]) => mine(k)))
+  // 아직 통과 못 한 범위(unverified)도 같다(2026-12-25)
+  for (const s of ['unstarted', 'unverified']) if (theirs[s]) theirs[s] = Object.fromEntries(Object.entries(theirs[s]).filter(([k]) => mine(k)))
   for (const [section, tv] of Object.entries(theirs)) {
     const ov = out[section]
     if (!tv || typeof tv !== 'object' || Array.isArray(tv)) { if (!(section in out)) out[section] = tv; continue }

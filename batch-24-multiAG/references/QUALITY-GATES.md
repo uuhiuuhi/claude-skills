@@ -17,6 +17,8 @@ Define `typecheck`, `lint`, `test:affected`, `coverage` (or `test:coverage:chang
 `test:api`, `test:authorization`, `test:security`, `test:perf` as applicable.
 For landing define `test:all` (or `test`) and `test:integration`.
 Affected test adapters receive `BATCH_BASE` and JSON `BATCH_CHANGED_FILES`.
+The base is HEAD unless code of the story has not passed yet: `state.json` keeps `unverified.<story>` (`base` = HEAD when it was opened, `files` = the story's own files) until a check over that
+range is `ready`, so code committed after a failed check is checked again and other stories' commits are left out. If that base commit no longer exists the story is held (exit 1 / `kind: quality-base-missing`).
 Use a verbose or TAP reporter: changed test names must appear in passing test results, not merely in source.
 The current evidence reader supports literal `it/test` cases with expect/assert assertions and TAP or verbose checkmark results.
 Parameterized/custom test runners need a compatible reporter/adapter; missing evidence is not a pass.
@@ -54,7 +56,7 @@ Stateful security/API/performance commands run sequentially. Identical script bo
 Prefer an affected-unit command that emits both verbose results and LCOV; alias coverage to that same command to avoid rerunning tests.
 A failed gate whose only problem is Vitest workers timing out at start (no failed test, assertion or other unhandled error, readable summaries) is an
 environment failure: the engine spends no repair attempt, waits (`quality.environmentRetryWaitSec`, default 60) and reruns the whole gate up to
-`quality.environmentRetries` times (default 2). The files that could not start are kept in `state.json` (`unstarted.<story>`, with the diff base of that run)
+`quality.environmentRetries` times (default 2). The files that could not start are kept in `state.json` (`unstarted.<story>`; the diff base comes from `unverified.<story>`)
 until each shows a `✓ <file>` line; until then the gate never reports `ready`, nothing is cached and no cache is used — also after a resume.
 Vitest does not name the project whose worker failed, so in a gate that prints project labels (`✓ |name| <file>`) no line counts as that proof.
 There, and for a file whose tests are all skipped, a person must remove the entry. When retries run out the story is held with exit 1 /

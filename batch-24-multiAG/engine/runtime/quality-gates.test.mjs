@@ -363,3 +363,46 @@ test('alwaysGates — 위험 분류와 무관하게 고른 관문을 매 변경�
   assert.ok(!gatePlan(scripts, fast, 'landing', { alwaysGates: ['security'] }).some(g => g.name === 'security'));
   assert.ok(!gatePlan(scripts, fast, 'worker', { alwaysGates: ['nope'] }).some(g => g.name === 'nope'), '모르는 이름은 무시');
 });
+
+// ── 2026-12-25 검사 범위 이월 — 보존 커밋 뒤에도 그 스토리 파일만 옛 기준에서 다시 본다 ──
+test('collectChanges scope: only the story files since base plus the current tree; other commits are left out', () => {
+  const root = mkdtempSync(join(tmpdir(), 'scope-'));
+  const g = (...a) => { const r = spawnSync('git', a, { cwd: root, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const put = (p, body) => { mkdirSync(dirname(join(root, p)), { recursive: true }); writeFileSync(join(root, p), body); };
+  const commit = m => { g('add', '-A'); g('commit', '-q', '-m', m); return g('rev-parse', 'HEAD'); };
+  try {
+    g('init', '-q'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't'); g('config', 'core.autocrlf', 'false');
+    put('src/gone.ts', 'export const gone = 1\n'); put('src/crlf.ts', 'export const a = 1\r\nexport const b = 1\r\n'); put('src/keep.ts', 'export const k = 1\n');
+    const base = commit('base');
+    const mine = ['src/gone.ts', 'src/crlf.ts', 'src/한글 이름.ts', 'src/[id].ts', 'src/same.ts'];
+    rmSync(join(root, 'src/gone.ts')); put('src/crlf.ts', 'export const a = 1\r\nexport const b = 2\r\n'); put('src/한글 이름.ts', 'export const h = 1\n'); put('src/[id].ts', 'export const id = 1\n');
+    commit('STOP');
+    put('src/i.ts', 'export const other = 1\n'); put('src/other.ts', 'export const other = 2\n'); commit('someone else'); // src/i.ts = `[id]` 를 glob 으로 읽으면 걸리는 이름
+    put('src/keep.ts', 'export const k = 2\n'); put('src/new.ts', 'export const n = 1\n');
+    const scoped = collectChanges(root, base, mine);
+    assert.deepEqual(scoped.changes.map(c => `${c.status} ${c.path}`).sort(), ['A src/[id].ts', 'A src/new.ts', 'A src/한글 이름.ts', 'D src/gone.ts', 'M src/crlf.ts', 'M src/keep.ts']);
+    assert.equal(scoped.base, base);
+    assert.doesNotMatch(scoped.diff, /other/);
+    assert.match(scoped.diff, /^\+export const b = 2/m); assert.doesNotMatch(scoped.diff, /^[+-]export const a = 1/m);
+    for (const p of ['src/한글 이름.ts', 'src/[id].ts', 'src/gone.ts', 'src/new.ts']) assert.ok(scoped.diff.includes(`diff --git a/${p} b/${p}`), p);
+    assert.ok(collectChanges(root, base).files.includes('src/other.ts'), 'files 없이 부르면 종전 전체 범위');
+    assert.deepEqual(collectChanges(root, 'HEAD', ['src/other.ts']).files.sort(), ['src/keep.ts', 'src/new.ts'], 'base 가 HEAD 면 종전과 같다');
+    g('checkout', '-q', '--', '.'); rmSync(join(root, 'src/new.ts'));
+    const none = collectChanges(root, base, []);
+    assert.deepEqual([none.files, none.diff], [[], ''], '빈 범위가 전체로 넓어졌다');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+test('collectChanges scope boundary: more paths than one Windows command line can hold', () => {
+  const root = mkdtempSync(join(tmpdir(), 'scope-many-'));
+  const g = (...a) => { const r = spawnSync('git', a, { cwd: root, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  try {
+    g('init', '-q'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't'); g('commit', '-q', '--allow-empty', '-m', 'base');
+    const base = g('rev-parse', 'HEAD'), dir = `src/${'d'.repeat(60)}`;
+    mkdirSync(join(root, dir), { recursive: true });
+    const files = Array.from({ length: 700 }, (_, i) => `${dir}/file-${i}.ts`);
+    for (const [i, p] of files.entries()) writeFileSync(join(root, p), `export const v = ${i}\n`);
+    g('add', '-A'); g('commit', '-q', '-m', 'many'); g('commit', '-q', '--allow-empty', '-m', 'head');
+    const c = collectChanges(root, base, files);
+    assert.equal(c.files.length, 700); assert.equal((c.diff.match(/^diff --git /gm) ?? []).length, 700);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
