@@ -71,9 +71,14 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   let diff = body(revision, scopes ?? [['.']]);
   const listed = list(revision, scopes ?? [[]]);
   // An engine install committed after an older base is not the story's change: no project test maps the engine's files, so the gate could never pass
-  // against that base (2026-12-26 BarosBid 1-9 «unmapped changed file: tools/auto/model-routing.test.mjs»). An engine copy edited now stays listed, and so does a
-  // path the story's own record names: a worker may have written new code there, and dropping it would pass it unchecked.
-  const engine = older && !Array.isArray(files) ? listed.filter(c => isRunnerToolingPath(c.path) && !now.some(x => x.path === c.path)).map(c => c.path) : [];
+  // against that base (2026-12-26 BarosBid 1-9 «unmapped changed file: tools/auto/model-routing.test.mjs»). Only a path that nothing but install commits
+  // («chore(engine)») touched since the base is dropped: a worker's own file there arrives in a preserve/landing commit and must still be checked.
+  const touched = new Map(); // path → every commit that touched it was an install
+  if (older && listed.some(c => isRunnerToolingPath(c.path))) for (const entry of git(['log', '--cc', '--no-renames', '--name-only', '--format=%x01%s', `${revision}..HEAD`, '--', 'tools/auto']).split('\x01').slice(1)) {
+    const [title, ...paths] = entry.split('\n').filter(Boolean);
+    for (const p of paths) touched.set(p, touched.get(p) !== false && /^chore\(engine\)/.test(title));
+  }
+  const engine = listed.filter(c => isRunnerToolingPath(c.path) && touched.get(c.path) && !now.some(x => x.path === c.path)).map(c => c.path);
   const changes = listed.filter(c => !engine.includes(c.path));
   // So is a revert plus one comment: comment-only against the older base, code against HEAD. One body per file — splitDiffByFile keeps the last one,
   // so showing both would hide the carried-over lines (and tests) of a file this run barely touched.

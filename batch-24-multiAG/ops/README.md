@@ -46,7 +46,7 @@
 BarosOne 은 새 판을 깐 뒤 틈 안에서 돌린 시험이 3시간 뒤 실패해 되돌림이 옛 판으로 돌려놓았다(그동안 예약은 꺼진 채).
 
 1. 정본(스킬 폴더)에서 엔진 시험을 **먼저** 돌린다 — 틈 안에서 오래 걸리는 시험을 돌리지 않는다.
-2. `AUTO_RUNNER_DIR=<러너> bash gap-apply.sh --go <스킬>/ops/engine-swap.sh "chore(engine): <판> 설치"` (분리 실행이 기본).
+2. `AUTO_RUNNER_DIR=<러너> bash gap-apply.sh --go <스킬>/ops/engine-swap.sh "chore(engine): <판> 설치"` (분리 실행이 기본). 제목은 꼭 `chore(engine)` 로 시작한다 — 검사기가 이 제목으로 설치와 스토리 코드를 가른다(다른 제목이면 옛 기준점으로 다시 검사하는 스토리가 「unmapped changed file」로 막힐 수 있다).
 3. 적용이 끝나면(`gap-apply.log` 「완료 — 재개」) `node <스킬>/ops/engine-sync-check.mjs --runner <러너>` — 끝 3 이면 30분 뒤 다시. 끝 0 이 「반영됨」이다.
 
 ## 「사람 필요」 표시 파일 계약 — `<상태 폴더>/needs-human.json` (2026-12-20)

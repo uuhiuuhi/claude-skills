@@ -463,9 +463,18 @@ test('collectChanges carry-over failure: an engine install that landed after the
   assert.deepEqual(all.files.filter(p => p.startsWith('tools/auto/')), ['tools/auto/quality.config.json'], '프로젝트 소유 설정만 남는다');
   assert.ok(all.files.includes('src/math.ts') && all.files.includes('tests/b.test.ts'), '스토리 코드가 같이 빠졌다');
   assert.doesNotMatch(all.diff, /watchdog|model-routing/);
-  const named = collectChanges(fx.root, fx.from, [...OWN, 'tools/auto/watchdog.mjs']);
-  assert.deepEqual(named.files.sort(), [...OWN, 'tools/auto/watchdog.mjs'].sort(), '스토리 기록에 적힌 파일은 검사에서 빼지 않는다');
-  assert.match(named.diff, /watchdog/);
+  assert.deepEqual(collectChanges(fx.root, fx.from, [...OWN, 'tools/auto/watchdog.mjs']).files.sort(), [...OWN].sort(), '되돌려진 엔진 사본이 기록에 남아 있어도 설치 때문에 막히지 않는다');
+});
+test('collectChanges carry-over failure: code a worker left in the engine folder is checked, whatever the caller narrows to, before or after an install', t => {
+  const fx = carried(t), mine = 'tools/auto/project-worker.mjs', both = 'tools/auto/report.mjs';
+  fx.put(mine, 'export const p = 1\n'); fx.put(both, 'export const r = 1\n');
+  fx.git(['add', '.']); fx.git(['commit', '-qm', 'chore(batch): STOP 잔여물 보존 — 1-17 (exit 1)']);
+  fx.put(both, 'export const r = 2\n'); fx.put('tools/auto/watchdog.mjs', 'export const w = 1\n');
+  fx.git(['add', '.']); fx.git(['commit', '-qm', 'chore(engine): install']);
+  for (const files of [null, [...OWN, mine, both]]) {
+    const c = collectChanges(fx.root, fx.from, files);
+    assert.deepEqual(c.files.filter(p => p.startsWith('tools/auto/')).sort(), [mine, both], String(files)); assert.match(c.diff, /project-worker/); assert.doesNotMatch(c.diff, /watchdog/);
+  }
 });
 test('collectChanges carry-over boundary: an engine copy edited now is still listed, once, against either base', t => {
   const fx = carried(t);

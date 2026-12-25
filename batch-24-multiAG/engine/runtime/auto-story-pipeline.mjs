@@ -1929,9 +1929,7 @@ function gatherScope() {
   const rec = state.unverified?.[scopeStory];
   if (!rec) return false;
   try {
-    // 이미 있던 엔진 사본을 워커가 고친 것은 적지 않는다 — 보존할 때 HEAD 로 되돌려지므로(worktree-refresh) 남기면 뒤의 엔진 설치가 이 스토리 변경으로 잡힌다. 새로 만든 파일은 적는다
-    const engineCopy = (p) => isRunnerToolingPath(p) && git(["cat-file", "-e", `HEAD:${p}`]).code === 0;
-    if (Array.isArray(rec.files)) rec.files = mergeFiles(rec.files, treePaths(rec.live ?? "HEAD").filter((p) => !engineCopy(p)));
+    if (Array.isArray(rec.files)) rec.files = mergeFiles(rec.files, treePaths(rec.live ?? "HEAD"));
     return true;
   } catch { return false; }
 }

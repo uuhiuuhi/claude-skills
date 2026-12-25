@@ -1700,7 +1700,7 @@ describe('[engine-e2e][검사 범위 이월] 통과 못 한 코드는 커밋된 
     writeFileSync(join(fx.proj, 'tools/auto/watchdog.mjs'), 'export const w = 99\n'); writeFileSync(join(fx.proj, 'tools/auto/project-worker.mjs'), 'export const p = 1\n')
     assert.equal(runEngine(fx, { args: ['--stages', 'dev'], env: { E2E_DEV_ACTION: 'bad-code' } }).status, 1)
     const files = stateOf(fx).unverified[K].files
-    assert.ok(files.includes('tools/auto/project-worker.mjs') && !files.includes('tools/auto/watchdog.mjs'), JSON.stringify(files))
+    assert.ok(files.includes('tools/auto/project-worker.mjs'), JSON.stringify(files))
     preserve(fx)
     commit(fx, 'chore(engine): v2', { 'tools/auto/watchdog.mjs': 'export const w = 2\n' })
     const again = runEngine(fx, { args: ['--stages', 'dev'] })
