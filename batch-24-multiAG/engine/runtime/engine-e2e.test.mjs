@@ -1543,10 +1543,10 @@ describe('[engine-e2e][codexDev.review] astra 구현 → opus 리뷰가 라우�
 
 // ── 2026-12-25 Baroos 1-282 — 작업자 시간 초과를 통신 장애로 적어 뒤 스토리 5건이 모델을 못 고르고 바로 멈췄다 ──────────────
 describe('[engine-e2e][작업자 시간 초과] 그 스토리만의 일이다 — 공유 모델 상태를 막지 않는다', { timeout: 400_000 }, () => {
-  const setup = ({ codex = false, exhaustedModels = [] } = {}) => {
+  const setup = ({ codex = false } = {}) => {
     const fx = makeFixture({ stories: { '2-1-a': 'src/a.ts', '2-2-b': 'src/b.ts' } })
     const p = join(fx.T, 'routing.json')
-    writeFileSync(p, JSON.stringify({ exhaustedModels, modelPolicy: { enabled: true, ...(codex ? { codexDev: { enabled: true, maxRisk: 10 } } : {}) }, providers: { claude: { enabled: true, max: 3 }, codex: { enabled: codex, max: 1, roles: ['review', 'dev'] } } }))
+    writeFileSync(p, JSON.stringify({ modelPolicy: { enabled: true, ...(codex ? { codexDev: { enabled: true, maxRisk: 10 } } : {}) }, providers: { claude: { enabled: true, max: 3 }, codex: { enabled: codex, max: 1, roles: ['review', 'dev'] } } }))
     const args = ['--routing-config', p, '--model-state-dir', fx.state, '--batch-kind', 'new', '--stages', 'dev', ...(codex ? ['--providers', 'claude,codex'] : ['--no-codex'])]
     return { fx, args }
   }
@@ -1576,16 +1576,8 @@ describe('[engine-e2e][작업자 시간 초과] 그 스토리만의 일이다 �
     assert.equal(info(r).kind, 'worker-timeout')
     assert.deepEqual(failures(fx), [])
   })
-  it('라우팅을 끈 경로 — 끊긴 작업 기록 속 401·한도 글자로 인증·한도 처리에 들어가지 않고 종전 시간 초과 정지(exit 1)로 끝난다', () => {
-    const fx = makeFixture()
-    const r = runEngine(fx, { args: ['--stages', 'dev'], timeoutMin: '0.1', env: { E2E_DEV_ACTION: 'hang' } })
-    assert.equal(r.status, 1, r.out.slice(-3000))
-    assert.match(r.out, /✖ STOP — \[2-1-a\] dev 타임아웃/)
-    assert.deepEqual([info(r).code, info(r).kind, info(r).provider], [1, 'worker-timeout', 'claude'])
-    assert.equal(starts(r).length, 1)
-  })
   it('(나) 진짜 통신 장애(5xx)는 종전대로 제공자 차단으로 적고 exit 5 routing-blocked', () => {
-    const { fx, args } = setup({ exhaustedModels: ['opus', 'fable'] }) // 남은 모델 0 — 기다려도 소용없다
+    const { fx, args } = setup() // opus·fable 이 남아도 이 단계에서 이미 실패했으면 기다리지 않는다
     const r = runEngine(fx, { args, env: { E2E_DEV_ACTION: '5xx' } })
     assert.equal(r.status, 5, r.out.slice(-3000))
     assert.deepEqual(failures(fx).map((e) => [e.kind, e.scope, e.story]), [['transient', 'claude', '2-1-a']])

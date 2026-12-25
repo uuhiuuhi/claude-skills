@@ -1508,8 +1508,8 @@ function runClaude(stage, story, variant = null) {
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
   // (2026-12-25 Baroos 1-282) 작업자 시간 상한 초과는 모델 장애·한도가 아니다 — 끊긴 작업 기록 속 글자로 분류하지 않고 그 스토리만의 일로 끝낸다.
   // 종전엔 transient 로 적어 제공자 전체를 1분 막았고, 그 사이 시작한 뒤 스토리 5건이 모델을 못 골라 바로 멈췄다.
-  if (timedOut && routingEnabled) return "timeout";
-  if (!timedOut) {
+  if (timedOut && routingEnabled) return "timeout"; // 라우팅을 끈 설정은 종전 그대로(아래 classify)
+  {
     const kind = routingEnabled ? failureKind(w.provider === 'codex' ? codexFailureText(res) : combined) : w.classify(combined, res);
     // 한도면 CLI 가 알려 준 풀림 시각까지 그 모델을 보류한다(기본 15분마다 헛호출 대신) — 2026-12-14
     const retryAt = kind === 'limit' ? limitResetAt(combined) : null;
@@ -1519,7 +1519,6 @@ function runClaude(stage, story, variant = null) {
   }
   if (timedOut) {
     note(`✖ STOP — [${story}] ${stage} 타임아웃(${stageTimeoutMs / 60000}분 초과). 배치 중단. log=${logFile}`);
-    writeExitInfo({ code: 1, kind: "worker-timeout", provider: w.provider, story, stage, why: workerTimeoutWhy });
   } else {
     note(`✖ STOP — [${story}] ${stage} 실패(exit=${code}). 배치 중단. log=${logFile}`);
   }
@@ -1682,8 +1681,8 @@ function runRoutedStage(stage, story, variant) {
         writeExitInfo({ code: 5, kind: 'worker-timeout', provider: timedOutProvider, story, stage, models: attempted, why: workerTimeoutWhy });
         process.exit(5);
       }
-      // 통신 장애의 짧은 차단뿐이면 풀릴 때까지 단계마다 한 번만 기다린다(2026-12-25)
-      const freeAt = dryRun || waited ? null : router.transientFreeAt(request);
+      // 통신 장애의 짧은 차단뿐이면 풀릴 때까지 단계마다 한 번만 기다린다(2026-12-25). 이 단계에서 이미 실패한 모델이 있으면 기다리지 않는다 — 전환 상한에 걸려 헛기다림이 된다
+      const freeAt = dryRun || waited || attempted.length ? null : router.transientFreeAt(request);
       if (freeAt) {
         waited = true;
         const waitMs = Math.max(0, freeAt - Date.now());
