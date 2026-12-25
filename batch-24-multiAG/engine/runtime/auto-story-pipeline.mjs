@@ -1920,7 +1920,7 @@ function runQualityLoop(story) {
       } else {
         const failedGate = q.policy?.gates?.find(g => g.result === 'required-missing') ?? q.policy?.gates?.find(g => g.result !== 'pass');
         const classified = classifyQaFailure(failedGate?.output ?? qa.out);
-        // failures = 실패한 시험의 이름과 자리만(2026-12-25 BarosBid 7-1 — 종전엔 수리 워커가 진짜 FAIL 을 못 받았다). 출력에 찍힌 값은 싣지 않는다 — .env 를 못 보게 막은 Codex 로 새지 않게(값은 워커가 그 시험을 돌려 본다). 지시문이 6000자에서 자르므로 긴 칸(execution)보다 앞에 둔다.
+        // failures = 실패한 시험의 자리(파일:줄)만(2026-12-25 BarosBid 7-1 — 종전엔 수리 워커가 진짜 FAIL 을 못 받았다). 출력에 찍힌 값은 싣지 않는다 — .env 를 못 보게 막은 Codex 로 새지 않게(값은 워커가 그 시험을 돌려 본다). 지시문이 6000자에서 자르므로 긴 칸(execution)보다 앞에 둔다.
         const kind = qualityFailureKind(q.policy, failedGate);
         failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), why: q.policy?.why, ...(classified.failures?.length ? { failures: classified.failures.map(scrubLog) } : {}), coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
         q.failureKind = failure.kind;

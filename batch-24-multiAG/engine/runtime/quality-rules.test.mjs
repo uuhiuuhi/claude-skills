@@ -164,10 +164,10 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     const failure = build(security())
     assert.equal(failure.signature, `security:test:security:test:${FILE} > ${T1}`)
     const prompt = codexRepairPrompt({ story: '7-1', storyFile: 's.md', failure })
-    for (const want of [`FAIL  ${FILE} > ${T1}`, `FAIL  ${FILE} > ${T2}`]) assert.ok(prompt.includes(want), want)
+    assert.ok(prompt.includes(`${FILE} > ${T1}`) && prompt.includes(`"${FILE}"`), prompt) // 첫 실패의 이름(서명) + 실패한 파일
     // 시험이 찍은 값은 이름·모양과 상관없이 싣지 않는다 — 수리 워커(Codex)에게는 .env 를 못 보게 막아 두었다
-    const leak = build(`${security()}\n FAIL  tests/k.test.ts > 키\nAssertionError: expected 'opaquefake' to be ''\n+ Received\n+ opaquefake\n`).excerpt
-    assert.ok(leak.includes('tests/k.test.ts > 키') && !leak.includes('opaquefake'), leak)
+    const leak = build(`${security()}\n FAIL  tests/k.test.ts > 키 opaquefake\nAssertionError: expected 'opaquefake' to be ''\n+ Received\n+ opaquefake\n ❯ tests/k.test.ts:3:5\n`).excerpt
+    assert.ok(leak.includes('tests/k.test.ts:3:5') && !leak.includes('opaquefake'), leak)
     for (const none of ['node check.mjs\nDB_PASS opaquefake 가 비었다', undefined]) assert.equal(build(none).excerpt.includes('failures'), false)
   })
 })
