@@ -124,8 +124,8 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     const tap = "# Subtest: 묶음\n    # Subtest: vite build\n    ok 1 - vite build\n    # Subtest: 합\n    not ok 2 - 합\n      ---\n      duration_ms: 0.6\n      error: '1 !== 2'\n      name: 'AssertionError'\n      ...\n    1..2\nnot ok 1 - 묶음\n"
     assert.equal(classifyQaFailure(tap).signature, 'test:합')
     const spec = (ms) => `▶ 묶음 build failed\n  ✔ error 를 던진다 (1.1ms)\n  ✖ 합 (${ms}ms)\n${'  ✖ 다른 실패 (1ms)\n'.repeat(100)}✖ 묶음 build failed (2.4ms)\nℹ fail 1\n\n✖ failing tests:\n\ntest at a.test.mjs:6:3\n✖ 합 (${ms}ms)\n  AssertionError [ERR_ASSERTION]: 1 !== 2\n`
-    assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:합')
-    assert.equal(classifyQaFailure(spec('12')).signature, 'test:합')
+    assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:합 — # !== #')
+    assert.equal(classifyQaFailure(spec('12')).signature, 'test:합 — # !== #')
     assert.ok(classifyQaFailure(spec('12')).excerpt.includes('1 !== 2'))
     // 제목만 같은 다른 실패는 다른 원인이다(node --test 줄에는 파일 이름이 없다)
     const same = (why) => classifyQaFailure(`✖ health check (1.7ms)\n\n✖ failing tests:\n\n✖ health check (1.7ms)\n  AssertionError [ERR_ASSERTION]: ${why}\n`).signature

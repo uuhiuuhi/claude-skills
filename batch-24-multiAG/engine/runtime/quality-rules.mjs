@@ -76,7 +76,8 @@ export function classifyQaFailure(logText) {
     const m = file || failed
     const assertion = /(AssertionError[^\n]{0,80}|Error: expect\([^\n]{0,80})/.exec(text)?.[1] ?? ''
     signature += m ? m[1].replace(/\s+\(?\d[\d.]*ms\)?\s*$/, '').trim().slice(0, 160) : assertion.slice(0, 120)
-    if (!file && failed && assertion && /^[ \t]*(?:✖|not ok)/.test(failed[0]) && !failed[1].includes('::')) signature += ` — ${assertion.trim().slice(0, 80)}` // 파일 이름이 없는 줄(node --test·TAP)은 제목만으로 다른 실패와 섞인다
+    const why = !file && /^[ \t]*✖/.test(failed?.[0] ?? '') && /AssertionError[^:\n]*:[ \t]*(\S[^\n]*)/.exec(text)?.[1] // node --test 줄에는 파일 이름이 없어 제목만으로는 다른 실패와 섞인다 — 단언도 본다(흔들리는 숫자는 #)
+    if (why) signature += ` — ${why.replace(/\d+/g, '#').trim().slice(0, 80)}`
   } else if (kind === 'build') {
     signature += (lines.find((l) => /error/i.test(l)) ?? '').trim().slice(0, 120)
   } else {
