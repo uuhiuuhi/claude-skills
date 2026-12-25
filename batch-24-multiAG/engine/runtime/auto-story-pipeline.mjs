@@ -1920,8 +1920,9 @@ function runQualityLoop(story) {
       } else {
         const failedGate = q.policy?.gates?.find(g => g.result === 'required-missing') ?? q.policy?.gates?.find(g => g.result !== 'pass');
         const classified = classifyQaFailure(failedGate?.output ?? qa.out);
+        // output = 실패한 자리의 관문 출력(2026-12-25 BarosBid 7-1 — 종전엔 수리 워커가 진짜 FAIL 을 못 받았다). 수리 지시문이 발췌를 6000자에서 자르므로 긴 칸(execution)보다 앞에 둔다.
         const kind = qualityFailureKind(q.policy, failedGate);
-        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), why: q.policy?.why, coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
+        failure = { kind, signature: `${kind}:${failedGate?.script ?? ''}:${classified.kind === 'unknown' ? (q.policy?.verdict ?? 'not-verified') : classified.signature}`, excerpt: JSON.stringify({ gate: failedGate?.result, ...(late ? { timeLimit: `검사 시간 초과(${late.join(",")}) — 끊기기 전 실패한 시험 0. 느리거나 멈춘 시험·준비 단계를 찾아 고친다. 시험을 지우거나 건너뛰거나 시간 제한(timeoutMs)을 바꾸지 않는다` } : {}), ...(failedGate?.output ? { output: scrubLog(classified.excerpt).slice(...(classified.kind === 'unknown' ? [-3000] : [0, 3000])) } : {}), why: q.policy?.why, coverage: q.policy?.coverage, tests: q.policy?.testEvidence, execution: q.policy?.executedTests, integrity: q.policy?.integrity }) };
         q.failureKind = failure.kind;
       }
     } else {

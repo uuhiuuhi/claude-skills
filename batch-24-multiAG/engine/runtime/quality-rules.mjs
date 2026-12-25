@@ -33,26 +33,35 @@ export function parseQaChain(qaScript) {
 }
 
 // ── qa 실패 분류 ──────────────────────────────────────────────────────────────────────
+// 셋째 칸 = 「진짜 그 도구의 실패 줄」 — 실패한 시험이 있을 때는 이 줄이 그보다 앞에 있어야 린트·빌드로 본다(명령 줄 「> vite build && …」·시험이 찍은 낱말은 증거가 아니다).
 const KIND_MARKERS = [
   ['typecheck', /^.+\(\d+,\d+\): error TS\d{4}|^.+:\d+:\d+ - error TS\d{4}/m],
-  ['lint', /(?:✖|×)\s*\d+\s+problems?|\d+\s+errors?,?\s+\d+\s+warnings?|@typescript-eslint\/|eslint(?![-\w])/i],
+  ['lint', /(?:✖|×)\s*\d+\s+problems?|\d+\s+errors?,?\s+\d+\s+warnings?|@typescript-eslint\/|eslint(?![-\w])/i, /^[ \t]*[✖×][ \t]*\d+[ \t]+problems?\b/m],
   ['test', /\bFAIL\b|Test Files\s+\d+\s+failed|Tests\s+\d+\s+failed|AssertionError|Error: expect\(/],
-  ['build', /vite build|Rollup failed|build failed|error during build|Build failed/i],
+  ['build', /vite build|Rollup failed|build failed|error during build|Build failed/i, /^[ \t]*(?:error during build\b|(?:[✗x][ \t]+)?build failed\b|.*\bRollup failed\b)/im],
 ]
+/** 시험 제목이 실렸을 뿐 실패의 증거가 아닌 줄 — 통과(✓ ✔ √ · TAP ok) · 건너뜀(↓ ﹣ · SKIP/TODO) · 묶음·시험 출력의 머리. (2026-12-25 BarosBid 7-1·1-9: 통과한 시험
+ *  제목 속 「Vite build」·「error」 에 걸려 원인이 매번 다른 ✓ 줄로 적혔고, 같은 원인 3회 규칙이 걸리지 않았다) */
+const TITLE_ONLY = /^[ \t]*(?:[✓✔√↓﹣▶][ \t]|ok(?:[ \t]+\d+)?[ \t]+-[ \t]|not ok\b.*(?<!\\)#[ \t]*(?:SKIP|TODO)\b|# Subtest:|(?:stdout|stderr) \| )/
+/** 실패한 시험의 줄(제목 = 1번) — Vitest FAIL·× · node --test ✖ …(걸린 시간) · TAP not ok. ESLint 「✖ 2 problems」·Vite 「✗ Build failed in 45ms」 는 아니다. */
+const FAILED_TEST = /^[ \t]*(?:FAIL[ \t]+|[×✗][ \t]+(?!\d+ problems?\b|Build failed in \d)|✖[ \t]+(?=.*\(\d[\d.]*ms\)[ \t]*$)|not ok(?:[ \t]+\d+)?[ \t]+-[ \t]+)(\S.*)$/m
 const norm = (s) => stripVTControlCharacters(String(s)).replace(/\r/g, '')
 const chainToKind = { typecheck: 'typecheck', lint: 'lint', test: 'test', build: 'build' }
 
 /** 로그에서 실패 종류 + 안정적인 「원인 서명」 + 발췌를 뽑는다. 서명은 같은 원인의 반복을 세는 열쇠라
  *  줄·열 번호 같은 흔들리는 값은 뺀다. */
 export function classifyQaFailure(logText) {
-  const text = norm(logText ?? '')
-  let best = null
-  for (const [kind, re] of KIND_MARKERS) {
+  const all = norm(logText ?? '').split('\n')
+  const lines = all.filter((l) => !TITLE_ONLY.test(l))
+  const text = lines.join('\n')
+  const failed = FAILED_TEST.exec(text)
+  let best = failed && { kind: 'test', index: failed.index }
+  for (const [kind, re, real] of KIND_MARKERS) {
+    if (failed && real && !(real.exec(text)?.index < failed.index)) continue
     const m = re.exec(text)
     if (m && (best === null || m.index < best.index)) best = { kind, index: m.index }
   }
   const kind = best?.kind ?? 'unknown'
-  const lines = text.split('\n')
   let signature = `${kind}:`
   if (kind === 'typecheck') {
     const m = /^(.+?)\(\d+,\d+\): error (TS\d{4})/m.exec(text) || /^(.+?):\d+:\d+ - error (TS\d{4})/m.exec(text)
@@ -63,15 +72,18 @@ export function classifyQaFailure(logText) {
     signature += `${file.trim()}:${rule}`
   } else if (kind === 'test') {
     // FAIL 줄(파일 > 케이스)을 우선한다 — 그 앞의 `× 케이스` 요약 줄에는 파일이 없다
-    const m = /^\s*FAIL\s+(.+?)(?:\s+\d+ms)?\s*$/m.exec(text) || /^\s*(?:×|✗)\s+(.+?)(?:\s+\d+ms)?\s*$/m.exec(text)
+    const m = /^[ \t]*FAIL[ \t]+(\S.*)$/m.exec(text) || failed
     const assertion = /(AssertionError[^\n]{0,80}|Error: expect\([^\n]{0,80})/.exec(text)?.[1] ?? ''
-    signature += m ? m[1].trim().slice(0, 160) : assertion.slice(0, 120)
+    signature += m ? m[1].replace(/\s+\(?\d[\d.]*ms\)?\s*$/, '').trim().slice(0, 160) : assertion.slice(0, 120)
   } else if (kind === 'build') {
     signature += (lines.find((l) => /error/i.test(l)) ?? '').trim().slice(0, 120)
   } else {
     signature += (lines.find((l) => /error|fail/i.test(l)) ?? lines[lines.length - 1] ?? '').trim().slice(0, 120)
   }
-  const start = best ? Math.max(0, text.slice(0, best.index).split('\n').length - 3) : Math.max(0, lines.length - 40)
+  if (!best) return { kind, signature, excerpt: all.slice(-40).join('\n').slice(-6000) } // 종류를 모르면 끝부분 그대로(까닭은 대개 마지막 줄)
+  // 시험 실패는 단언이 실린 자세한 자리(FAIL · node --test 의 failing tests)에서 시작한다 — 앞의 × 줄 뒤로는 다른 결과가 길게 이어진다
+  const at = (kind === 'test' && (/^[ \t]*FAIL[ \t]+\S|^✖ failing tests:/m.exec(text) ?? failed)) || best
+  const start = Math.max(0, text.slice(0, at.index).split('\n').length - 3)
   const excerpt = lines.slice(start, start + 80).join('\n').slice(0, 6000)
   return { kind, signature, excerpt }
 }

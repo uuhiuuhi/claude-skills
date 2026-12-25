@@ -1,6 +1,8 @@
 // 품질 규칙 테스트 — 실측 로그 형태(tsc · eslint · vitest)를 픽스처로 쓴다. LLM 호출 0.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { codexRepairPrompt } from './providers/codex.mjs'
 import {
   REPAIR_DEFAULTS, buildVerificationManifest, classifyQaFailure, compactQualityLedger, deletedTestJustified, detectGates, escalateRepairIntroduced,
   escalationReport, parseQaChain, performanceTriggers, qaSubchecks, repairDecision, securityTriggers, splitDiffByFile, testIntegrityFindings,
@@ -60,6 +62,103 @@ describe('[quality] qa 실패 분류 — 종류 + 안정적 서명(줄 번호 �
   })
   it('ANSI 색 코드·CR 은 제거하고 판정한다', () => {
     assert.equal(classifyQaFailure('\u001b[31msrc/a.ts(1,1): error TS1005: x\u001b[0m\r\n').signature, 'typecheck:src/a.ts:TS1005')
+  })
+})
+
+// ── 2026-12-24 BarosBid 7-1·1-9 실사고(하루 13회) — 진짜 실패는 migration-versions 2건인데 원인을 통과한(✓) 시험 줄로 적었다 ──────────────
+describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', () => {
+  // 실제 보안 검사 기록의 모양만 딴 합성 기록(vitest verbose · 색 코드 포함)
+  const FILE = 'tests/repo/migration-versions.test.ts', T1 = '버전 번호(Story 1.17) > 정상: 번호가 겹치지 않는다', T2 = '버전 번호(Story 1.17) > 정상: r3 은 새 번호로만 있다'
+  const security = ({ ms = 15, noise = '', passed = ['tests/tools/activation-check.test.ts > JSONC 해석 > JSON 이 아니면 error 를 던진다', 'tests/repo/qa-order.test.ts > 실패(fail): Vite build 를 부르는 가짜 시험 글은 걸린다', 'tests/repo/lint.test.ts > eslint 설정에 구멍이 없다'] } = {}) => [
+    '# npm run test:security', '', '> x@0.0.0 test:security', '> vitest run tests/repo tests/tools', '', ' RUN  v4.1.10 C:/x', '', noise,
+    ` \u001b[31m×\u001b[39m ${FILE} > ${T1} ${ms}ms`, '   → expected 1 to be +0 // Object.is equality', ` × ${FILE} > ${T2} 3ms`, '   → expected false to be true // Object.is equality',
+    ...passed.flatMap((t) => Array.from({ length: 60 }, (_, i) => ` \u001b[32m✓\u001b[39m ${t} ${i} ${ms + i}ms`)),
+    '', '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯', '', ` FAIL  ${FILE} > ${T1}`, 'AssertionError: expected 1 to be +0 // Object.is equality', '', ' ❯ tests/repo/migration-versions.test.ts:20:31', '',
+    ` FAIL  ${FILE} > ${T2}`, 'AssertionError: expected false to be true // Object.is equality', '', ' Test Files  1 failed | 76 passed (77)', '      Tests  2 failed | 2833 passed (2835)', '',
+  ].join('\n')
+
+  it('실사고 재현 — 종류 test · 서명 = 진짜 FAIL · 발췌에 FAIL 과 단언이 있고 통과 줄은 없다', () => {
+    const r = classifyQaFailure(security())
+    assert.equal(r.kind, 'test')
+    assert.equal(r.signature, `test:${FILE} > ${T1}`)
+    for (const want of [`FAIL  ${FILE} > ${T1}`, 'expected 1 to be +0', `FAIL  ${FILE} > ${T2}`, 'expected false to be true']) assert.ok(r.excerpt.includes(want), want)
+    assert.doesNotMatch(r.excerpt, /✓/)
+  })
+  it('걸린 시간·통과한 시험의 순서가 달라도 서명이 같다(같은 원인 3회 규칙이 걸린다)', () => {
+    const a = classifyQaFailure(security()).signature
+    assert.equal(classifyQaFailure(security({ ms: 7, passed: ['tests/x.test.ts > build failed 를 error 로 적는다'] })).signature, a)
+    // 요약(FAIL)을 못 찍고 끊긴 기록 — × 줄만 있다
+    const cut = (ms) => classifyQaFailure(security({ ms }).split('\n').slice(0, 40).join('\n'))
+    assert.equal(cut(15).signature, a)
+    assert.equal(cut(2).signature, a)
+  })
+  it('실패 앞에 찍힌 명령 줄·시험 출력의 낱말도 진짜 실패를 가리지 않는다', () => {
+    for (const noise of ['> vite build && vitest run', '> eslint . && vitest run', 'stderr | tests/a.test.ts > build failed 를 적는다\nstep error: vite build failed\n']) {
+      const r = classifyQaFailure(security({ noise }))
+      assert.equal(r.signature, `test:${FILE} > ${T1}`, noise)
+      assert.ok(r.excerpt.includes('AssertionError'), noise)
+    }
+  })
+  it('실패한 시험의 제목에 build failed·eslint·error TS 가 있어도 종류는 test', () => {
+    for (const title of ['tests/a.test.ts > build failed 를 적는다', 'tests/a.test.ts > eslint 규칙', 'tests/a.test.ts > src/a.ts(1,1): error TS2322 를 읽는다']) {
+      for (const log of [` × ${title} 3ms\n`, ` FAIL  ${title}\nError: x\n`, `not ok 3 - ${title}\n`, `✖ ${title} (3.21ms)\n`]) {
+        const r = classifyQaFailure(log)
+        assert.deepEqual([r.kind, r.signature], ['test', `test:${title}`], log)
+      }
+    }
+  })
+  it('통과·건너뜀·묶음 제목뿐이면 종류를 지어내지 않는다(unknown) · 발췌는 끝부분 그대로', () => {
+    const log = ' ✓ a > build failed 1ms\n ✔ b > eslint (1.2ms)\n √ c > vite build 1ms\n ↓ d > AssertionError\n▶ e build failed\n﹣ f eslint (0.1ms) # SKIP\n# Subtest: g vite build\nok 1 - h build failed\nok - i eslint\nnot ok 2 - j vite build # TODO 나중\nstdout | k.test.ts > eslint\n마지막 줄'
+    const r = classifyQaFailure(log)
+    assert.deepEqual([r.kind, r.signature], ['unknown', 'unknown:마지막 줄'])
+    assert.ok(r.excerpt.includes('✓ a > build failed'))
+    // 긴 기록은 끝을 남긴다 — 마지막 줄에 까닭이 있다
+    assert.ok(classifyQaFailure(Array.from({ length: 60 }, () => ' ✓ ' + '가'.repeat(300)).join('\n') + '\n# 바뀐 줄 90% 미달').excerpt.endsWith('# 바뀐 줄 90% 미달'))
+  })
+  it('TAP(파이썬 실행기)·node --test 실패 — 서명 = 처음 실패한 시험 · 발췌에 단언', () => {
+    const py = 'TAP version 13\nok 1 - tests/test_a.py::T.test_build_failed\nok 2 - eslint\nnot ok 3 - tests/test_b.py::T.test_sum\n#   Traceback (most recent call last):\n#   AssertionError: 3 != 4\nok 4 - tests/test_c.py::T.test_x\n1..4\n'
+    const r = classifyQaFailure(py)
+    assert.deepEqual([r.kind, r.signature], ['test', 'test:tests/test_b.py::T.test_sum'])
+    assert.ok(r.excerpt.includes('3 != 4'))
+    assert.equal(classifyQaFailure(py.replace('not ok 3', 'not ok 7')).signature, r.signature)
+    const tap = "# Subtest: 묶음\n    # Subtest: vite build\n    ok 1 - vite build\n    # Subtest: 합\n    not ok 2 - 합\n      ---\n      duration_ms: 0.6\n      error: '1 !== 2'\n      name: 'AssertionError'\n      ...\n    1..2\nnot ok 1 - 묶음\n"
+    assert.equal(classifyQaFailure(tap).signature, 'test:합')
+    const spec = (ms) => `▶ 묶음 build failed\n  ✔ error 를 던진다 (1.1ms)\n  ✖ 합 (${ms}ms)\n${'  ✖ 다른 실패 (1ms)\n'.repeat(100)}✖ 묶음 build failed (2.4ms)\nℹ fail 1\n\n✖ failing tests:\n\ntest at a.test.mjs:6:3\n✖ 합 (${ms}ms)\n  AssertionError [ERR_ASSERTION]: 1 !== 2\n`
+    assert.equal(classifyQaFailure(spec('0.8024')).signature, 'test:합')
+    assert.equal(classifyQaFailure(spec('12')).signature, 'test:합')
+    assert.ok(classifyQaFailure(spec('12')).excerpt.includes('1 !== 2'))
+  })
+  it('진짜 타입 오류·린트·빌드 실패는 종전과 같은 종류·서명 — 통과 줄이 섞여도, 뒤에 시험 실패가 있어도', () => {
+    const pass = ' ✓ tests/a.test.ts > eslint error 를 build failed 로 적는다 1ms\n', fail = '\n FAIL  tests/z.test.ts > k\nAssertionError: x\n'
+    const cases = [
+      ['src/a.ts(1,1): error TS2322: x', 'typecheck:src/a.ts:TS2322'],
+      ['> eslint .\n\nC:\\x\\a.mjs\n  3:1  error  안 쓰는 값  no-unused-vars\n\n✖ 1 problem (1 error, 0 warnings)', 'lint:C:\\x\\a.mjs:no-unused-vars'],
+      ['vite v6.0.0 building for production...\n✓ 3 modules transformed.\n✗ Build failed in 45ms\nerror during build:\nRollupError: x', 'build:error during build:'],
+      ['error during build:\nRollupError: x', 'build:error during build:'],
+    ]
+    for (const [log, signature] of cases) for (const text of [log, pass + log, log + fail, pass + log + fail]) {
+      const r = classifyQaFailure(text)
+      assert.deepEqual([`${r.signature}`, r.kind], [signature, signature.split(':')[0]], text)
+    }
+    assert.ok(classifyQaFailure(cases[1][0] + fail).excerpt.includes('no-unused-vars'))
+  })
+  it('엔진 배선 — 수리 지시문에 진짜 FAIL 이 실린다(다른 칸이 길어도) · 비밀값은 가린다 · 관문 출력이 없으면 칸도 없다', () => {
+    // 엔진은 실행 즉시 배치를 도는 스크립트라 import 하지 않고 실패 기록을 만드는 문장만 떼어 돌린다
+    const src = readFileSync(new URL('./auto-story-pipeline.mjs', import.meta.url), 'utf8')
+    const stmt = /^ +failure = (\{ kind, signature: .+\});\r?$/m.exec(src)?.[1]
+    assert.ok(stmt, '실패 기록 문장을 찾지 못했다')
+    const build = (output, scrubLog = (t) => t) => {
+      const failedGate = { name: 'security', script: 'test:security', result: 'fail', output }
+      const q = { policy: { verdict: 'not-ready', executedTests: { missing: 'x'.repeat(9000) } } }
+      return new Function('kind', 'failedGate', 'classified', 'q', 'late', 'scrubLog', `return ${stmt}`)('security', failedGate, classifyQaFailure(output), q, null, scrubLog)
+    }
+    const failure = build(security())
+    assert.equal(failure.signature, `security:test:security:test:${FILE} > ${T1}`)
+    const prompt = codexRepairPrompt({ story: '7-1', storyFile: 's.md', failure })
+    for (const want of [`FAIL  ${FILE} > ${T1}`, 'expected 1 to be +0', `FAIL  ${FILE} > ${T2}`]) assert.ok(prompt.includes(want), want)
+    assert.ok(!build(security(), (t) => t.replaceAll('expected', '***')).excerpt.includes('expected'))
+    assert.ok(JSON.parse(build('ok 1 - a\n'.repeat(900) + '# 바뀐 줄 90% 미달').excerpt).output.endsWith('# 바뀐 줄 90% 미달'))
+    assert.equal(build(undefined).excerpt.includes('"output"'), false)
   })
 })
 
