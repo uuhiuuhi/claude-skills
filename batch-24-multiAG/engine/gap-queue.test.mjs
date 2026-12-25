@@ -543,10 +543,31 @@ describe('gap-queue — 한 틈에 여러 건: 판정', SKIP, () => {
     await new Promise((r) => setTimeout(r, 400))
     assert.deepEqual([t.item('b').status, t.item('b').chained, t.calls().length], ['running', REQ(1), 0], '본체가 넣는 동안 run 은 건드리지 않는다')
     await t.add('c'); await settle(t, 'b', 0, '--commit', 'bbbbbbb')
-    rmSync(t.at('gap-apply.lock'))
+    await new Promise((r) => setTimeout(r, 200)); assert.equal(t.calls().length, 0, '그 본체가 끝나기 전에는 다음을 걸지 않는다')
+    t.log(`${stamp} 분리 실행 본체 끝 req=${REQ(1)} exit=0`); rmSync(t.at('gap-apply.lock'))
     const r = await run.done
     assert.equal(r.code, 0, r.out); assert.match(r.out, /반영 줄 끝 — 2건[\s\S]*✅ b — 커밋 bbbbbbb · chore: b[\s\S]*✅ c — 커밋 ccccccc/)
     assert.deepEqual([t.calls().length, t.calls()[0].args[2]], [1, 'chore: c'])
+  })
+
+  it('직접 건 본체가 이어 넣은 뒤 러너를 다시 켜지 못하고 끝나면(끝 번호 3 · 끝 줄 없음) 성공으로 끝내지 않고 뒤 항목도 걸지 않는다', async () => {
+    for (const end of [`분리 실행 본체 끝 req=${REQ(1)} exit=3`, null]) for (const more of [false, true]) {
+      const t = setup([ok('ccccccc')]); t.lock(REQ(1)); t.log(`${stamp} ${BOUNDARY[0]}`); await t.add('b')
+      const run = t.start('run'); await t.until(() => t.item('b').note, '기다리는 이유')
+      await claim(t); if (more) await t.add('c')
+      await settle(t, 'b', 0, '--commit', 'bbbbbbb')
+      if (end) t.log(`${stamp} ${end}`)
+      rmSync(t.at('gap-apply.lock'))
+      const r = await run.done
+      assert.equal(r.code, 3, r.out); assert.match(r.out, /✅ b — 커밋 bbbbbbb[\s\S]*🔴 사람 확인 필요[^\n]*재개를 확인하지 못/)
+      assert.deepEqual([t.item('b').status, t.calls().length], ['done', 0])
+    }
+  })
+
+  it('본체가 사라진 뒤 따로 들어간 남의 커밋을 이어 받은 건의 것으로 적지 않는다(retry 가 막히지 않는다) · claim 은 옛 판이 남긴 foreignReq 를 비운다', async () => {
+    const t = setup([ok('ccccccc')]); t.write([chained(t, 'b')]); t.log(...[took('b'), '예약 끔(확인) — 라운드 경계', '커밋 9999999 (이전 00000000)', `분리 실행 본체 끝 req=${REQ(7)} exit=0`].map((l) => `${stamp} ${l}`))
+    assert.equal((await t.q('run')).code, 3); assert.equal(t.item('b').commit, null); assert.equal((await t.q('retry', '--id', 'b')).code, 0)
+    const u = setup(); u.write([waiting(u, 'b', { foreignReq: REQ(1) })]); liveRun(u); await claim(u); assert.deepEqual([u.item('b').status, u.item('b').foreignReq], ['running', null])
   })
 
   it('이어 받은 뒤 settle 전에 본체가 사라짐 → 사람 확인(커밋했으면 기록하고 retry 거부) · 늦은 settle 거부 · retry 하면 보통 항목', async () => {
@@ -658,6 +679,16 @@ describe('한 틈에 여러 건 — 진짜 gap-apply.sh(가짜 예약 작업 · 
     assert.equal(r.code, 3, `${r.out}\n${t.text('gap-apply.log')}`)
     assert.deepEqual(t.items().map((i) => [i.status, i.exit ?? null, i.commit ?? null]), [['failed', 3, sha(1)], ['failed', 3, sha(0)], ['waiting', null, null]])
     assert.deepEqual([t.text('task').trim(), JSON.parse(t.text('gap-apply.disabled.json')).phase], ['False', 'human'])
+  })
+
+  it('받는 사이 들어온 취소 → 이어 받은 건은 넣지 않고 취소됨으로 적고 러너는 재개한다', async () => {
+    const apply = opsWith('ops-cancel', `import { writeFileSync } from 'node:fs'\nif (process.argv[2] === 'claim') writeFileSync(process.env.AUTO_BATCH_STATE_DIR + '/gap-apply.cancel', '')\nawait import(${JSON.stringify(pathToFileURL(join(OPS, 'gap-queue.mjs')).href)})\n`)
+    const t = real({ apply }); for (const i of ['a', 'b']) await t.put(i, doc(i))
+    const run = t.start('run'); await t.wait(() => t.item('a').req, '요청 번호'); t.free()
+    const r = await run.done
+    assert.equal(r.code, 1, `${r.out}\n${t.text('gap-apply.log')}`)
+    assert.deepEqual([t.item('a').status, t.item('b').status, t.item('b').note], ['done', 'failed', '취소됨']); assert.deepEqual(t.subjects(), ['chore: a'])
+    assert.equal(t.text('task').trim(), 'True')
   })
 
   it('결과를 줄에 적지 못하면(settle 실패) 더 받지 않고 재개 · 첫 건은 done · 그 건만 사람 확인(커밋 기록)', async () => {

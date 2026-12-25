@@ -379,6 +379,7 @@ rollback() {   # 0 = 되돌림 확인 · 1 = 확인하지 못함(SAFE=0)
   extra="$(comm -13 <(echo "${LEFT_UNTRACKED:-}" | sort) <(echo "$now_untracked" | sort) | grep -v '^$' || true)"
   if [ -n "$(git status --porcelain --untracked-files=no)" ] || [ -n "$extra" ] || [ "$(git rev-parse HEAD)" != "$before" ]; then SAFE=0; NOTE="$NOTE · 되돌림을 확인하지 못함"; say "🔴 되돌림을 확인하지 못함"; return 1; fi
   say "되돌림 확인 — HEAD ${before:0:8} · 작업 트리 깨끗함${STASH:+ · 잔여물은 stash $STASH 에 그대로}"
+  return 0   # 위 say 의 성패(tee)가 되돌림 판정으로 새지 않게
 }
 PIN_BAK=""
 # 반영 1건 — 첫 건과 이어 받은 건이 같은 절차를 밟는다. 0 = 커밋(SHA) 또는 변경 0(SHA 빈 값) · 1 = 되돌림 확인(NOTE = 까닭) · 3 = 상태를 확인하지 못함(SAFE=0)
@@ -401,7 +402,7 @@ apply_one() {   # $1 = 적용 스크립트 · $2… = git commit 의 메시지 �
   # tools/auto(엔진·설정)가 바뀌었으면 런타임 핀을 새 커밋으로 — 안 하면 다음 슬롯이 「핀 불일치」로 선다.
   if [ -f "$PIN" ] && git show --name-only --format= HEAD | grep -q "^tools/auto/"; then
     after=$(git rev-parse HEAD)
-    [ -n "$PIN_BAK" ] || { PIN_BAK="$PIN.bak-$(date +%Y%m%d-%H%M)"; cp "$PIN" "$PIN_BAK"; }   # 한 번만 — 이름이 분 단위라 같은 분의 둘째 건이 원본 백업을 덮는다
+    [ -n "$PIN_BAK" ] || { PIN_BAK="$PIN.bak-$(date +%Y%m%d-%H%M%S)"; cp "$PIN" "$PIN_BAK"; }   # 틈마다 한 번만(원본) — 이름은 초까지(분 단위면 같은 분에 열린 다음 틈이 덮는다)
     if node "$OPS_DIR/cfg.mjs" --pin "$(cygpath -w "$PIN")" "$after"; then say "핀 재기록 → ${after:0:8}"; else SAFE=0; NOTE="핀 재기록 실패"; say "🔴 핀 재기록 실패 — 재개하지 않는다(재개하면 다음 슬롯이 「핀 불일치」로 선다 · 백업 $PIN.bak-* · 사람이 핀을 고친 뒤 Enable-ScheduledTask)"; return 3; fi
   fi
 }
@@ -421,7 +422,8 @@ apply_chain() {   # 0 = 재개해도 된다 · 3 = 상태를 확인하지 못함
     [ "${#item[@]}" -eq 4 ] || return 0
     say "이어 받음 id=${item[0]} req=$GAP_REQ_ID — 같은 멈춤에서 넣는다(${n}번째)"   # gap-queue 가 이 줄로 첫 건의 결과와 가른다
     ADD="$ADD0${item[3]:+ ${item[3]}}"; rc=0; n_chain=$((n_chain + 1))
-    if write_mark applying; then apply_one "${item[1]}" -F "${item[2]}" || rc=$?   # 표식을 다시 써 시한을 이 건부터 잰다
+    if [ -f "$CANCEL" ]; then rc=1; SHA=""; NOTE="취소됨"; say "취소 — 이어 받은 건은 적용하지 않음"   # 줄 잠금을 기다리는 사이 들어온 취소
+    elif write_mark applying; then apply_one "${item[1]}" -F "${item[2]}" || rc=$?   # 표식을 다시 써 시한을 이 건부터 잰다
     else rc=1; SHA=""; NOTE="적용 표식을 쓰지 못함"; say "적용 표식을 쓰지 못함 — 이어 받은 건은 적용하지 않는다"; fi
     settle "${item[0]}" "$rc" || settle "${item[0]}" "$rc" || { say "🔴 이어 받은 건 ${item[0]} 의 결과를 반영 줄에 적지 못함(${SHA:+커밋 $SHA · }${NOTE:-성공}) — 더 받지 않는다"; [ "$rc" -eq 3 ] || rc=1; }
     [ "$rc" -ne 3 ] || return 3

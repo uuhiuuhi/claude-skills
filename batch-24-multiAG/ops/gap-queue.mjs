@@ -111,6 +111,8 @@ function ownSection(lines, req) {
 }
 /** 이 요청이 직접 건 반영의 줄 — 본체가 이어 받은 건(「이어 받음 id=… req=<이 요청>」 뒤)의 커밋·변경 0 을 첫 건의 결과로 세지 않게. */
 const firstOnly = (lines, req) => { const k = lines.findIndex((l) => /^이어 받음 id=\S+ req=(\S+)/.exec(toolText(l))?.[1] === req); return k < 0 ? lines : lines.slice(0, k) }
+/** 본체가 이어 받은 건의 줄 — 「이어 받음 id=<이 건>」 뒤부터 다음 건·본체 끝·다른 본체의 시작 앞까지(뒤에 따로 들어간 남의 커밋을 이 건의 것으로 적지 않게). */
+const chainedOnly = (lines, id) => { const k = lines.findIndex((l) => toolText(l).startsWith(`이어 받음 id=${id} `)), rest = k < 0 ? [] : lines.slice(k + 1), e = rest.findIndex((l) => endOf(l) || /^(이어 받음 id=|예약 끔\(확인\))/.test(toolText(l))); return e < 0 ? rest : rest.slice(0, e) }
 const COMMIT = /^커밋 ([0-9a-f]{4,40})\b/, NO_CHANGE = /^변경 0/, CANCELLED = /^취소/, SKIPPED = /^\d+분 경과 — 적용 생략/, TOUCHED = /^(라운드 경계 도달|lock 없음\(러너 종료\))/
 const NO_RESTART = /^재기동 1회 — lock 없음/
 const BUSY = /이미 대기 중|띄우는 중|잠금을 쥐고/
@@ -236,8 +238,20 @@ async function run(maxMin) {
     }
     withQueue((items) => {
       const i = items.find((x) => x.id === id && x.status === 'running' && x.chained === chained)
-      return Boolean(i) && Object.assign(i, { status: 'failed', exit: 3, commit: says(logLines(i), COMMIT)?.[1] ?? null, note: '이어 받은 본체가 결과를 적지 않고 끝남', endedAt: new Date().toISOString() })
+      return Boolean(i) && Object.assign(i, { status: 'failed', exit: 3, commit: says(chainedOnly(logLines(i), i.id), COMMIT)?.[1] ?? null, note: '이어 받은 본체가 결과를 적지 않고 끝남', endedAt: new Date().toISOString() })
     })
+  }
+
+  /** 직접 건 본체의 끝 번호(null = 끝 줄 없이 사라짐) — 그 본체는 줄에 항목이 없어, 이어 받은 건만 보고 끝내면 러너를 다시 켜지 못한 것을 놓친다. */
+  const bodyEnd = async (item) => {
+    for (let gone = 0; ;) {
+      const lock = gapLock()
+      const end = logLines(item).map(endOf).find((e) => e?.req === item.chained)
+      if (end) return end.code
+      gone = lock?.unknown || (lock?.req === item.chained && !ownerGone(lock)) ? 0 : gone + 1
+      if (gone >= GONE_POLLS) return null
+      await pause()
+    }
   }
 
   const advice = (commit) => commit ? '러너 예약이 켜졌는지·런타임 핀을 확인한 뒤 remove 하면 다음으로 넘어감' : `이미 들어갔는지 ${GAPLOG} 와 러너 폴더를 먼저 본 뒤 retry 또는 remove`
@@ -245,10 +259,12 @@ async function run(maxMin) {
     for (;;) {
       beat()
       const other = heldByOther()
-      let item = null, total = 0, fresh = false, byChain = []
+      let item = null, total = 0, fresh = false, byChain = [], direct = null
       withQueue((items) => {
         total = items.length; item = items.find((i) => i.status !== 'done') ?? null
         byChain = items.filter((i) => i.chained && i.status === 'done')
+        direct = (told && byChain.find((i) => !told.has(i.id) && !items.some((x) => x.req === i.chained))) ?? null
+        if (direct) return false   // 직접 건 본체의 끝을 먼저 본다(run 잠금을 쥔 채)
         // 「더 없음」 판정과 run 잠금 해제를 줄 잠금 안에서 함께 한다 — 그 사이 들어온 add 가 아무도 집지 않는 채 남지 않게
         if (!item) release(RUNLOCK)
         fresh = item?.status === 'waiting'
@@ -259,6 +275,11 @@ async function run(maxMin) {
       })
       told ??= new Set(byChain.map((i) => i.id))
       for (const i of byChain) if (!told.has(i.id)) { told.add(i.id); report(i, i) }
+      if (direct) {
+        const code = await bodyEnd(direct)
+        if (code !== 0) throw new Stop(3, `🔴 사람 확인 필요 — 이어 받은 ${direct.id} 은 들어갔지만 그 본체(요청 ${direct.chained})가 러너 재개를 확인하지 못하고 끝남(끝 번호 ${code ?? '없음'}) — 예약이 켜졌는지·런타임 핀을 확인한 뒤 run 을 다시 띄울 것`)
+        continue
+      }
       if (!item) { console.log(ended.length ? `=== 반영 줄 끝 — ${ended.length}건 ===\n${ended.join('\n')}` : `넣을 반영이 없습니다(줄 ${total}건 전부 끝남)`); return 0 }
       if (item.status === 'failed') throw new Stop(item.exit ?? 1, `${item.exit === 3 ? '🔴 사람 확인 필요 —' : '⚠'} 앞 항목 ${item.id} 이 실패한 채라 뒤로 넘어가지 않음(${item.note ?? '?'}) — ${advice(item.commit)}`)
       if (fresh && other) { await pause(); continue }
@@ -350,7 +371,7 @@ const COMMANDS = {
       const i = items.find((x) => x.status !== 'done' && !(x.status === 'running' && x.req === req))
       if (i?.status !== 'waiting' || i.engineCanonical) return false   // 엔진 폴더 지정은 부를 때의 환경이라 자기 틈에서 넣는다
       writeFileSync(CHAIN_MSG, i.msg)
-      return Object.assign(i, { status: 'running', req: null, chained: req, logFrom: sizeOf(GAPLOG), calledAt: Date.now(), note: null })
+      return Object.assign(i, { status: 'running', req: null, chained: req, foreignReq: null, logFrom: sizeOf(GAPLOG), calledAt: Date.now(), note: null })   // foreignReq 를 비운다 — 남아 있으면 옛 판 run 이 이 본체의 잠금을 남의 것으로 보고 다시 건다
     })
     if (got) console.log(JSON.stringify({ id: got.id, script: got.script, msgFile: pathOf(CHAIN_MSG), add: got.add ?? null }))
   },
