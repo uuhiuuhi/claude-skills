@@ -1929,7 +1929,9 @@ function gatherScope() {
   const rec = state.unverified?.[scopeStory];
   if (!rec) return false;
   try {
-    if (Array.isArray(rec.files)) rec.files = mergeFiles(rec.files, treePaths(rec.live ?? "HEAD"));
+    // 이미 있던 엔진 사본을 워커가 고친 것은 적지 않는다 — 보존할 때 HEAD 로 되돌려지므로(worktree-refresh) 남기면 뒤의 엔진 설치가 이 스토리 변경으로 잡힌다. 새로 만든 파일은 적는다
+    const engineCopy = (p) => isRunnerToolingPath(p) && git(["cat-file", "-e", `HEAD:${p}`]).code === 0;
+    if (Array.isArray(rec.files)) rec.files = mergeFiles(rec.files, treePaths(rec.live ?? "HEAD").filter((p) => !engineCopy(p)));
     return true;
   } catch { return false; }
 }
@@ -2065,7 +2067,7 @@ function runQualityLoop(story) {
         // qa GREEN 이어도 트리거된 조건부 게이트가 남아 있다 — 실행하고, 실패면 품질 루프 RED 다.
         const cg = null; // conditional gates executed exactly once by quality-gates.mjs
         if (!cg) {
-          note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${q.policy?.gates?.length === 0 ? ' · 검사할 코드 변경 없음(관문 0개)' : ''}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
+          note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${q.policy?.gates?.length === 0 ? ' · 품질 관문 대상 없음(0개)' : ''}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
           delete state.unverified?.[story]; legacyScope.delete(story); scopeStory = ""; // 여기서만 지운다 — 호출부의 markDone(qa) 가 완료 기록과 함께 한 번에 적는다
           return true;
         }

@@ -463,11 +463,17 @@ test('collectChanges carry-over failure: an engine install that landed after the
   assert.deepEqual(all.files.filter(p => p.startsWith('tools/auto/')), ['tools/auto/quality.config.json'], '프로젝트 소유 설정만 남는다');
   assert.ok(all.files.includes('src/math.ts') && all.files.includes('tests/b.test.ts'), '스토리 코드가 같이 빠졌다');
   assert.doesNotMatch(all.diff, /watchdog|model-routing/);
-  assert.deepEqual(collectChanges(fx.root, fx.from, [...OWN, 'tools/auto/watchdog.mjs']).files.sort(), [...OWN].sort());
+  const named = collectChanges(fx.root, fx.from, [...OWN, 'tools/auto/watchdog.mjs']);
+  assert.deepEqual(named.files.sort(), [...OWN, 'tools/auto/watchdog.mjs'].sort(), '스토리 기록에 적힌 파일은 검사에서 빼지 않는다');
+  assert.match(named.diff, /watchdog/);
 });
 test('collectChanges carry-over boundary: an engine copy edited now is still listed, once, against either base', t => {
   const fx = carried(t);
   fx.put('tools/auto/watchdog.mjs', 'export const w = 1\n'); fx.git(['add', '.']); fx.git(['commit', '-qm', 'chore(engine): install']);
   fx.put('tools/auto/watchdog.mjs', 'export const w = 2\n');
-  for (const base of ['HEAD', fx.from]) assert.equal(collectChanges(fx.root, base).files.filter(p => p === 'tools/auto/watchdog.mjs').length, 1, base);
+  for (const base of ['HEAD', fx.from]) {
+    const c = collectChanges(fx.root, base);
+    assert.equal(c.files.filter(p => p === 'tools/auto/watchdog.mjs').length, 1, base);
+    assert.equal((c.diff.match(/^diff --git a\/tools\/auto\/watchdog/gm) ?? []).length, 1, base); assert.match(c.diff, /^\+export const w = 2$/m);
+  }
 });

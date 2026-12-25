@@ -71,8 +71,9 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   let diff = body(revision, scopes ?? [['.']]);
   const listed = list(revision, scopes ?? [[]]);
   // An engine install committed after an older base is not the story's change: no project test maps the engine's files, so the gate could never pass
-  // against that base (2026-12-26 BarosBid 1-9 «unmapped changed file: tools/auto/model-routing.test.mjs»). An engine copy edited now stays listed.
-  const engine = older ? listed.filter(c => isRunnerToolingPath(c.path) && !now.some(x => x.path === c.path)).map(c => c.path) : [];
+  // against that base (2026-12-26 BarosBid 1-9 «unmapped changed file: tools/auto/model-routing.test.mjs»). An engine copy edited now stays listed, and so does a
+  // path the story's own record names: a worker may have written new code there, and dropping it would pass it unchecked.
+  const engine = older && !Array.isArray(files) ? listed.filter(c => isRunnerToolingPath(c.path) && !now.some(x => x.path === c.path)).map(c => c.path) : [];
   const changes = listed.filter(c => !engine.includes(c.path));
   // So is a revert plus one comment: comment-only against the older base, code against HEAD. One body per file — splitDiffByFile keeps the last one,
   // so showing both would hide the carried-over lines (and tests) of a file this run barely touched.

@@ -1693,6 +1693,21 @@ describe('[engine-e2e][검사 범위 이월] 통과 못 한 코드는 커밋된 
     assert.equal(stateOf(fx).unverified[K], undefined)
   })
 
+  it('엔진 폴더 — 워커가 새로 만든 파일은 다음 회차에도 검사하고 · 고쳤다가 되돌려진 엔진 사본은 뒤의 엔진 설치 때문에 이 스토리 변경이 되지 않는다', () => {
+    const fx = setup()
+    mkdirSync(join(fx.proj, 'tools', 'auto'), { recursive: true })
+    commit(fx, 'chore(engine): v1', { 'tools/auto/watchdog.mjs': 'export const w = 1\n' })
+    writeFileSync(join(fx.proj, 'tools/auto/watchdog.mjs'), 'export const w = 99\n'); writeFileSync(join(fx.proj, 'tools/auto/project-worker.mjs'), 'export const p = 1\n')
+    assert.equal(runEngine(fx, { args: ['--stages', 'dev'], env: { E2E_DEV_ACTION: 'bad-code' } }).status, 1)
+    const files = stateOf(fx).unverified[K].files
+    assert.ok(files.includes('tools/auto/project-worker.mjs') && !files.includes('tools/auto/watchdog.mjs'), JSON.stringify(files))
+    preserve(fx)
+    commit(fx, 'chore(engine): v2', { 'tools/auto/watchdog.mjs': 'export const w = 2\n' })
+    const again = runEngine(fx, { args: ['--stages', 'dev'] })
+    assert.equal(again.status, 1, again.out.slice(-3000))
+    assert.deepEqual([...source(again)].sort(), ['src/a.ts', 'tools/auto/project-worker.mjs'])
+  })
+
   it('이월된 코드가 고칠 것 없이 통과해도(시험은 앞 커밋에 있다) 완료 판정이 새 시험 0건으로 막히지 않는다', () => {
     const fx = setup()
     assert.equal(runEngine(fx, { args: ['--stages', 'dev'], env: { E2E_DEV_ACTION: 'bad-code' } }).status, 1)
