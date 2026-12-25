@@ -113,11 +113,12 @@ export function ownerOfPath(owners, file) {
 
 /**
  * 리뷰 범위 판정(순수).
- * @param {{files:string[], story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, readStory:(key:string)=>({key?:string,file?:string,text:string}|null)}} o
+ * @param {{files:string[], story?:string, ownKey?:string, ownText?:string|null, sprintText?:string|null, readStory:(key:string)=>({key?:string,file?:string,text:string}|null), rereview?:string[]}} o
+ *   rereview = 앞 검토 뒤에 고쳐진 파일(2026-12-25) — File List 에 없어도 이 스토리 것으로 남긴다. 좁힐지(strict)는 종전대로 File List 만으로 정한다.
  * @returns {{kept:string[], excludedByOwner:{file:string, owner:string}[], owners:{key:string, entries:string[]}[], fallback:string|null}}
  *   fallback = 좁히지 않은 이유(sprint-status 없음 · 스토리 파일 없음) — 이때 kept = 입력 전체.
  */
-export function computeReviewScope({ files = [], story = '', ownKey = '', ownText = null, sprintText = null, readStory, ownOnly = false }) {
+export function computeReviewScope({ files = [], story = '', ownKey = '', ownText = null, sprintText = null, readStory, ownOnly = false, rereview = [] }) {
   const all = [...files]
   if (sprintText == null) return { kept: all, excludedByOwner: [], excludedOutside: [], owners: [], fallback: 'sprint-status 없음' }
   if (ownText == null) return { kept: all, excludedByOwner: [], excludedOutside: [], owners: [], fallback: '스토리 파일 없음' }
@@ -127,9 +128,10 @@ export function computeReviewScope({ files = [], story = '', ownKey = '', ownTex
   // 수백 파일이 된다(2026-11-12 7-23 마감 재검수 — 573커밋 · 251파일 · 열람 근거 5/251 → T6 STOP). 자기 File List 가 있으면
   // 그 밖 파일은 소유자가 없어도 뺀다. File List 가 비면 종전(보수적)대로 남긴다.
   const strict = ownOnly && own.length > 0
+  const again = new Set(rereview.map(normPath))
   const kept = [], excludedByOwner = [], excludedOutside = []
   for (const f of all) {
-    if (own.some((e) => entryMatches(e, f)) || pathHasStoryKey(f, ownKey) || pathHasStoryKey(f, story)) { kept.push(f); continue }
+    if (again.has(normPath(f)) || own.some((e) => entryMatches(e, f)) || pathHasStoryKey(f, ownKey) || pathHasStoryKey(f, story)) { kept.push(f); continue }
     const owner = ownerOfPath(owners, f)
     if (owner) excludedByOwner.push({ file: f, owner })
     else if (strict) excludedOutside.push(f)

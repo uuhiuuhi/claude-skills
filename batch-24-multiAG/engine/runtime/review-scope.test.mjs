@@ -252,3 +252,16 @@ describe('[review-scope] ownOnly — 커밋된 라운드는 자기 File List 로
     assert.equal(r.strict, false, '목록이 비면 덤프도 종전 경로')
   })
 })
+
+describe('[review-scope] 앞 검토 뒤에 고쳐진 파일(rereview · 2026-12-25)', () => {
+  it('커밋된 라운드에서도 File List 밖 · 다른 스토리 소유와 상관없이 남긴다', () => {
+    const files = ['src/pages/SchedulePage.tsx', 'src/helper.ts', 'src/other.ts', 'src/pages/ContractsPage.tsx']
+    const r = scope(files, { ownOnly: true, rereview: ['src/helper.ts', 'src/pages/ContractsPage.tsx'] })
+    assert.deepEqual(r.kept, ['src/pages/SchedulePage.tsx', 'src/helper.ts', 'src/pages/ContractsPage.tsx'])
+    assert.deepEqual(r.excludedOutside, ['src/other.ts'])
+  })
+  it('경계: File List 가 없는 스토리의 범위를 rereview 만으로 좁히지 않는다', () => {
+    const r = scope(['src/helper.ts', 'src/x.ts'], { ownOnly: true, ownText: '# Story\n\nStatus: review\n', rereview: ['src/helper.ts'] })
+    assert.deepEqual([r.kept, r.strict], [['src/helper.ts', 'src/x.ts'], false])
+  })
+})

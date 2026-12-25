@@ -19,6 +19,9 @@ For landing define `test:all` (or `test`) and `test:integration`.
 Affected test adapters receive `BATCH_BASE` and JSON `BATCH_CHANGED_FILES`.
 The base is HEAD unless code of the story has not passed yet: `state.json` keeps `unverified.<story>` (`base` = HEAD when it was opened, `files` = the story's own files) until a check over that
 range is `ready`, so code committed after a failed check is checked again and other stories' commits are left out. If that base commit no longer exists the story is held (exit 1 / `kind: quality-base-missing`).
+`files: null` means the range is not narrowed: the story's own leftover commits could not be told apart, or a checked file has a credential-like name that must not be written down. An explicit `--quality-base` wins over the recorded base.
+A change against HEAD that cancels out against the older base (a revert, a deleted newer test) still counts, and test integrity is judged against both.
+If code changes after the review, that review is void (exit 8) and `rereview.<story>` lists the changed code and test files; the next review must read all of them, also outside the File List, before the story can be done.
 Use a verbose or TAP reporter: changed test names must appear in passing test results, not merely in source.
 The current evidence reader supports literal `it/test` cases with expect/assert assertions and TAP or verbose checkmark results.
 Parameterized/custom test runners need a compatible reporter/adapter; missing evidence is not a pass.

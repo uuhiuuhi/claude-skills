@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -405,4 +405,37 @@ test('collectChanges scope boundary: more paths than one Windows command line ca
     const c = collectChanges(root, base, files);
     assert.equal(c.files.length, 700); assert.equal((c.diff.match(/^diff --git /gm) ?? []).length, 700);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// ── 2026-12-25 2차 — 옛 기준과 상쇄되는 이번 변경(되돌리기 · 남의 새 시험 삭제)이 목록에서 사라지지 않는다 ──
+const OWN = ['src/math.ts', 'tests/math.test.ts'];
+const carried = t => { // 기준 → 내 STOP 보존(구현·시험) → 남의 착지(시험 추가)
+  const fx = fixture(t);
+  fx.put('src/old.ts', 'export const old = 1\n'); fx.git(['add', 'src/old.ts']); fx.git(['commit', '-qm', 'old', '--', 'src/old.ts']);
+  const from = fx.git(['rev-parse', 'HEAD']);
+  fx.put('src/old.ts', 'export const old = 2\n'); fx.git(['add', '.']); fx.git(['commit', '-qm', 'STOP']);
+  fx.put('tests/b.test.ts', 'test("b", () => assert.equal(b, 1))\n'); fx.git(['add', '.']); fx.git(['commit', '-qm', 'someone else']);
+  return { ...fx, from };
+};
+test('collectChanges carry-over failure: a revert to the old base and a deleted newer test stay in the list as changes against HEAD', t => {
+  const fx = carried(t);
+  fx.put('src/old.ts', 'export const old = 1\n'); rmSync(join(fx.root, 'tests/b.test.ts'));
+  const c = collectChanges(fx.root, fx.from, [...OWN, 'src/old.ts']);
+  assert.deepEqual(c.changes.map(x => `${x.status} ${x.path}`).sort(), ['A src/math.ts', 'A tests/math.test.ts', 'D tests/b.test.ts', 'M src/old.ts']);
+  assert.match(c.diff, /^-export const old = 2$/m); assert.match(c.diff, /^\+export const old = 1$/m); assert.match(c.diff, /^-test\("b"/m);
+  assert.equal((c.diff.match(/^diff --git /gm) ?? []).length, 4, '같은 파일이 두 번 실렸다');
+});
+test('carry-over integrity failure: deleting a test that landed after the base is blocked once', async t => {
+  const fx = carried(t);
+  rmSync(join(fx.root, 'tests/b.test.ts'));
+  const r = await runQuality({ root: fx.root, base: fx.from, scope: [...OWN, 'src/old.ts'], execute: fake(fx, []) });
+  assert.equal(r.verdict, 'not-ready');
+  assert.deepEqual(r.integrity.filter(f => f.rule === 'deleted-test').map(f => f.file), ['tests/b.test.ts']);
+});
+test('carry-over integrity boundary: weakening the story\'s own preserved test is seen against HEAD; a finding both diffs show is reported once', async t => {
+  const fx = carried(t), body = readFileSync(join(fx.root, 'tests/math.test.ts'), 'utf8').split('\n');
+  fx.put('tests/math.test.ts', ['test.only("x", () => assert.equal(value, 1))', ...body.slice(2)].join('\n'));
+  const r = await runQuality({ root: fx.root, base: fx.from, scope: OWN, execute: fake(fx, []) });
+  assert.equal(r.integrity.filter(f => f.rule === 'test-only').length, 1, JSON.stringify(r.integrity));
+  assert.equal(r.integrity.filter(f => f.rule === 'deleted-test-case').length, 1, JSON.stringify(r.integrity));
 });

@@ -49,7 +49,8 @@ export function classifyRisk({ files = [], diff = '', sensitivePaths = {} } = {}
 }
 
 // `files` (repo-relative · 2026-12-25 BarosBid 1-17) narrows an older base to one story: its own files plus whatever differs from HEAD now.
-// Commits of other stories and down-syncs that landed in between are not this story's change. No `files`, or base = HEAD → unchanged behaviour.
+// Commits of other stories and down-syncs that landed in between are not this story's change. base = HEAD → unchanged behaviour.
+// With an older base, a change against HEAD that cancels out against it (a revert, deleting a test that landed later) is listed with its HEAD status and body.
 export function collectChanges(root, base = 'HEAD', files = null) {
   const git = args => { const r = spawnSync('git', ['-c', 'core.quotepath=false', ...args], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true }); if (r.status !== 0) throw new Error(r.stderr || 'git diff failed'); return r.stdout; };
   // A caller-supplied revision is resolved before it can become a diff argument.
@@ -62,10 +63,14 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   // 매 착지마다 RED 였다 · 2026-09-25 정본 반영). The change list below stays complete — only the body drops them.
   // Pathspecs are prefix-at-directory matches, so `src/coverage/report.ts` and `coverage-report.ts` are not excluded.
   const bodyExcludes = [':(exclude)_bmad-output', ':(exclude)coverage', ':(exclude)node_modules', ':(exclude,glob)**/auto-pipeline-logs/**'];
-  const scopes = Array.isArray(files) && revision !== git(['rev-parse', 'HEAD']).trim()
-    ? pathspecChunks([...files, ...git(['diff', '--no-renames', '--name-only', '-z', 'HEAD', '--']).split('\0').filter(Boolean)]) : null;
-  let diff = (scopes ?? [['.']]).map(specs => git(['diff', '--no-ext-diff', '--no-renames', '--unified=3', revision, '--', ...specs, ...bodyExcludes])).join('');
-  const changes = (scopes ?? [[]]).map(specs => git(['diff', '--no-renames', '--name-status', revision, '--', ...specs])).join('').trim().split('\n').filter(Boolean).map(l => { const [status, path] = l.split('\t'); return { status, path }; });
+  const body = (rev, lists) => lists.map(specs => git(['diff', '--no-ext-diff', '--no-renames', '--unified=3', rev, '--', ...specs, ...bodyExcludes])).join('');
+  const list = (rev, lists) => lists.map(specs => git(['diff', '--no-renames', '--name-status', rev, '--', ...specs])).join('').trim().split('\n').filter(Boolean).map(l => { const [status, path] = l.split('\t'); return { status, path }; });
+  const older = revision !== git(['rev-parse', 'HEAD']).trim(), now = older ? list('HEAD', [[]]) : [];
+  const scopes = Array.isArray(files) && older ? pathspecChunks([...files, ...now.map(c => c.path)]) : null;
+  let diff = body(revision, scopes ?? [['.']]);
+  const changes = list(revision, scopes ?? [[]]);
+  const cancelled = now.filter(c => !changes.some(x => x.path === c.path));
+  diff += body('HEAD', pathspecChunks(cancelled.map(c => c.path))); changes.push(...cancelled);
   for (const path of git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
     if (generated.test(path)) continue;
     changes.push({ status: 'A', path });
@@ -252,13 +257,15 @@ export async function runQuality({ root = process.cwd(), base = 'HEAD', phase = 
   const config = existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, 'utf8')) : {};
   const risk = classifyRisk({ ...changes, sensitivePaths: config.sensitivePaths });
   const surface = risk.api ? discoverApiSurface({ sources: Object.fromEntries(risk.apiFiles.map(path => [path, existsSync(resolve(root, path)) ? readFileSync(resolve(root, path), 'utf8') : ''])), inventory: config.apiEndpoints ?? [] }) : { result: 'pass', endpoints: [], unresolved: [] };
-  const auditDiff = changes.diff.split(/(?=^diff --git )/m).filter(part => { const path = /^diff --git a\/(.+?) b\/(.+)/.exec(part)?.[2]; return path && (SOURCE.test(path) || /config|package\.json/.test(path)); }).join('');
-  const integrity = testIntegrityFindings({ ...changes, diff: auditDiff });
+  const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', windowsHide: true }).stdout?.trim();
+  const audit = c => testIntegrityFindings({ ...c, diff: c.diff.split(/(?=^diff --git )/m).filter(part => { const path = /^diff --git a\/(.+?) b\/(.+)/.exec(part)?.[2]; return path && (SOURCE.test(path) || /config|package\.json/.test(path)); }).join('') });
+  const integrity = audit(changes);
+  // Carried-over code: what this run does to HEAD is judged too — weakening an already preserved test does not show against the older base (2026-12-25).
+  if (changes.base !== commit) integrity.push(...audit(collectChanges(root)).filter(f => !integrity.some(x => x.rule === f.rule && x.file === f.file && x.line === f.line)));
   const tests = newTestsFromDiff(changes.diff), hasCode = risk.source.length > 0;
   const [testResult, why] = hasCode && phase !== 'landing' ? testKindsVerdict(tests) : ['pass', 'no worker test-kind requirement in this scope'];
   const nonce = createHash('sha256').update(before + started + Math.random()).digest('hex');
   const result = { schema: QUALITY_SCHEMA, generatedAt: new Date().toISOString(), phase, base: changes.base, codeFingerprint: before, risk, apiSurface: surface, integrity, testEvidence: { ...tests, result: testResult, why }, gates: [], verdict: 'not-verified' };
-  const commit = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', windowsHide: true }).stdout?.trim();
   result.commit = commit;
   // The gate sources are part of the key, so every cache entry written before a change to them is a miss (old entries are never migrated).
   const version = ['./quality-gates.mjs', './quality-rules.mjs', './completion-rules.mjs', './api-surface.mjs', '../runner-rules.mjs'].map(p => readFileSync(new URL(p, import.meta.url), 'utf8')).join('\n');

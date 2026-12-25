@@ -172,3 +172,13 @@ it('[통과 못 한 범위] 병렬 병합 — unverified 도 착지 스토리 �
   assert.deepEqual(merge({ done: {} }, u('2-1-a'), '2-2-b'), [])
   assert.deepEqual(merge(u('2-1-a', '2-2-b'), u('2-1-a'), '2-2-b'), ['2-1-a'], 'B 가 통과해 지운 것은 지워지고 A 것은 남는다')
 })
+
+it('[다시 볼 파일] 병렬 병합 — rereview 도 unverified 와 같은 규칙이다 · 칸이 아예 없는 쪽(옛 판과 가릴 수 없다)은 ours 기록을 지우지 않는다(2026-12-25)', () => {
+  const s = (...k) => Object.fromEntries(['rereview', 'unverified'].map((n) => [n, Object.fromEntries(k.map((x) => [x, ['src/a.ts']]))]))
+  const merge = (ours, theirs, story) => { const m = JSON.parse(mergeStateJson(JSON.stringify({ done: {}, ...ours }), JSON.stringify({ done: {}, ...theirs }), { preferKeys: [story] })); return [Object.keys(m.rereview ?? {}), Object.keys(m.unverified ?? {})] }
+  const both = (...k) => [k, k]
+  assert.deepEqual(merge(s(), s('2-1-a', '2-2-b'), '2-2-b'), both('2-2-b'), 'A 의 옛 기록이 되살아났다')
+  assert.deepEqual(merge({}, s('2-1-a'), '2-2-b'), both())
+  assert.deepEqual(merge(s('2-1-a', '2-2-b'), s(), '2-2-b'), both('2-1-a'), '새 판은 지운 뒤에도 빈 칸을 남긴다 — 그 스토리 것은 지워진다')
+  assert.deepEqual(merge(s('2-1-a', '2-2-b'), {}, '2-2-b'), both('2-1-a', '2-2-b'), '칸을 모르는 옛 판이 기록을 지웠다')
+})
