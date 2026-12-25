@@ -131,6 +131,9 @@ describe('[quality] 통과한 시험의 제목은 실패 원인이 아니다', (
     const same = (why) => classifyQaFailure(`✖ health check (1.7ms)\n\n✖ failing tests:\n\n✖ health check (1.7ms)\n  AssertionError [ERR_ASSERTION]: ${why}\n`).signature
     assert.notEqual(same('missing migration'), same('access denied'))
     assert.ok(same('missing migration').startsWith('test:health check'))
+    // 둘째 시험의 단언이 흔들려도 첫 실패의 서명은 그대로다
+    const two = (id) => classifyQaFailure(`✖ 첫째 (1ms)\n✖ 둘째 (1ms)\n\n✖ failing tests:\n\ntest at a.mjs:1:1\n✖ 첫째 (1ms)\n  TypeError: x is not a function\n\ntest at a.mjs:2:1\n✖ 둘째 (1ms)\n  AssertionError [ERR_ASSERTION]: ${id}\n`).signature
+    assert.equal(two('abcd'), two('efgh'))
   })
   it('진짜 타입 오류·린트·빌드 실패는 종전과 같은 종류·서명 — 통과 줄이 섞여도, 뒤에 시험 실패가 있어도', () => {
     const pass = ' ✓ tests/a.test.ts > eslint error 를 build failed 로 적는다 1ms\n', fail = '\n FAIL  tests/z.test.ts > k\nAssertionError: x\n'

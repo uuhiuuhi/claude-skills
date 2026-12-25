@@ -201,6 +201,7 @@ export function runCodexWorker({ cmd = null, file = null, argv = null, prompt, t
 // 규칙 본체는 `providers/redact.mjs` 하나로 옮겼다. 진단(diagnose.mjs)·보고서(report.mjs)가 자기 사본을
 // 만들어 R2 에서 이미 고친 세 형식을 다시 흘렸기 때문이다(마스커가 둘이면 하나는 반드시 뒤처진다).
 // 여기서는 **재수출만** 한다 — 기존 `from './providers/codex.mjs'` import 경로를 깨지 않기 위해서다.
+import { REDACTED, isSecretFieldName } from './redact.mjs'
 export { REDACTED, deepRedact, isSecretFieldName, redactSecrets } from './redact.mjs'
 
 /** 민감 파일 경로 판정 — diff 본문·파일 목록 양쪽에서 같은 기준을 쓴다(#1·#8).
@@ -307,6 +308,23 @@ export function collectSensitiveFiles(cwd, { skipDirs = ENV_SCAN_SKIP_DIRS, sens
     }
   } catch { /* git 부재·비저장소 — walk 가 정본이다 */ }
   return [...found].sort()
+}
+
+/** 격리하는 민감 파일에 적힌 **값**을 글에서 가린다(2026-12-25) — 검사 출력에 찍힌 .env 값이 수리 지시문을 타고 그 파일을 못 보게 막은 Codex 로 가지 않게.
+ *  이름이 자격증명이거나, 8자 이상이고 글자와 숫자가 섞인 값만 가린다(`true`·`production` 같은 낱말은 남긴다). 파일을 다 못 읽으면 빈 글(가릴 값을 모르면 싣지 않는다). */
+export function maskSensitiveFileValues(text, cwd, files = null) {
+  const values = new Set()
+  try {
+    for (const rel of files ?? collectSensitiveFiles(cwd)) {
+      for (const m of readFileSync(join(cwd, ...rel.split('/')), 'utf8').matchAll(/["']?([A-Za-z_][\w.-]*)["']?[ \t]*[=:][ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"',#]+))/g)) {
+        const v = m[2] ?? m[3] ?? m[4]
+        if (v.length >= 4 && (isSecretFieldName(m[1]) || (v.length >= 8 && /\d/.test(v) && /[A-Za-z]/.test(v)))) values.add(v)
+      }
+    }
+  } catch { return '' }
+  let s = String(text ?? '')
+  for (const v of [...values].sort((a, b) => b.length - a.length)) s = s.replaceAll(v, REDACTED)
+  return s
 }
 
 /** 하위 호환 별칭 — 종전 이름(`.env` 전용 시절)을 쓰는 호출부를 깨지 않는다. */

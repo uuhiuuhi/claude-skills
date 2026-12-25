@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   CODEX_SLOT_STALE_MS, acquireCodexSlot, buildCodexCommand, collectEnvFiles, collectSensitiveFiles,
-  hideEnvFiles, hideSensitiveFiles, isSensitivePath, isSlotStale, parseCodexEvents,
+  hideEnvFiles, hideSensitiveFiles, isSensitivePath, isSlotStale, maskSensitiveFileValues, parseCodexEvents,
   redactSecrets, releaseCodexSlot, restoreEnvFiles, runCodexWorker, slotStaleMsFor, startSlotHeartbeat,
   readEvidenceFor, stripSensitiveFileSections, unquoteGitPath, validateReviewRun, withCodexSlot,
 } from './providers/codex.mjs'
@@ -1105,5 +1105,19 @@ describe('[M6] clean 리뷰는 변경 구현 파일을 최소 1개 읽은 증거
   it('findings 가 있으면 이 조건은 걸리지 않는다(지적을 낸 리뷰는 열람한 것으로 본다)', () => {
     const r = validateReviewRun({ ...base, json: { findings: [{ severity: 'high' }] }, events: ev('pwd') })
     assert.equal(r.ok, true)
+  })
+})
+
+describe('[security] 검사 출력에 찍힌 민감 파일의 값은 수리 지시문으로 가지 않는다(2026-12-25)', () => {
+  it('.env 값(이름이 자격증명 · 글자+숫자)만 가린다 · 평범한 낱말은 남긴다 · 다 못 읽으면 빈 글', (t) => {
+    const dir = tmp(t)
+    writeFileSync(join(dir, '.env.local'), 'APP_PASSWORD=opaquefake\nWEBHOOK_ID="opaque-fake-1"\nMODE=production\nDEBUG=true\n')
+    const out = maskSensitiveFileValues('Received: "opaquefake" / opaque-fake-1 / production / true / FAIL a.test.ts', dir)
+    assert.equal(out, 'Received: "***REDACTED***" / ***REDACTED*** / production / true / FAIL a.test.ts')
+    assert.equal(maskSensitiveFileValues('FAIL', dir, ['없는파일']), '')
+  })
+  it('엔진은 가린 출력으로만 원인·발췌를 만든다', () => {
+    const src = readFileSync(join(here, 'auto-story-pipeline.mjs'), 'utf8')
+    assert.match(src, /classifyQaFailure\(maskSensitiveFileValues\(failedGate\?\.output \?\? qa\.out, process\.cwd\(\)\)\)/)
   })
 })
