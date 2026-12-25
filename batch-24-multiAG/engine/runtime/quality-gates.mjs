@@ -7,6 +7,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { splitDiffByFile, TEST_FILE_RE, testIntegrityFindings, securityTriggers, maskJavaScript, showsFailure, workerStartFailure, PROJECT_LABEL } from './quality-rules.mjs';
 import { newTestsFromDiff, testKindsVerdict } from './completion-rules.mjs';
 import { integrationGateInvocation } from '../runner-rules.mjs';
+import { isRunnerToolingPath } from './review-scope.mjs';
 import { deepRedact } from './providers/redact.mjs';
 
 import { discoverApiSurface, missingEndpoints } from './api-surface.mjs';
@@ -68,12 +69,17 @@ export function collectChanges(root, base = 'HEAD', files = null) {
   const older = revision !== git(['rev-parse', 'HEAD']).trim(), now = older ? list('HEAD', [[]]) : [];
   const scopes = Array.isArray(files) && older ? pathspecChunks([...files, ...now.map(c => c.path)]) : null;
   let diff = body(revision, scopes ?? [['.']]);
-  const changes = list(revision, scopes ?? [[]]);
+  const listed = list(revision, scopes ?? [[]]);
+  // An engine install committed after an older base is not the story's change: no project test maps the engine's files, so the gate could never pass
+  // against that base (2026-12-26 BarosBid 1-9 «unmapped changed file: tools/auto/model-routing.test.mjs»). An engine copy edited now stays listed.
+  const engine = older ? listed.filter(c => isRunnerToolingPath(c.path) && !now.some(x => x.path === c.path)).map(c => c.path) : [];
+  const changes = listed.filter(c => !engine.includes(c.path));
   // So is a revert plus one comment: comment-only against the older base, code against HEAD. One body per file — splitDiffByFile keeps the last one,
   // so showing both would hide the carried-over lines (and tests) of a file this run barely touched.
   const code = (path, text) => classifyRisk({ files: [path], diff: text }).category !== 'docs';
   const swap = now.filter(c => !changes.some(x => x.path === c.path) || (implementationFile(c.path) && !code(c.path, body(revision, pathspecChunks([c.path]))) && code(c.path, body('HEAD', pathspecChunks([c.path]))))).map(c => c.path);
-  if (swap.length) diff = diff.split(/(?=^diff --git )/m).filter(part => !swap.includes(/^diff --git a\/.+? b\/(.+)/.exec(part)?.[1])).join('') + body('HEAD', pathspecChunks(swap));
+  const drop = [...swap, ...engine];
+  if (drop.length) diff = diff.split(/(?=^diff --git )/m).filter(part => !drop.includes(/^diff --git a\/.+? b\/(.+)/.exec(part)?.[1])).join('') + (swap.length ? body('HEAD', pathspecChunks(swap)) : '');
   changes.push(...now.filter(c => !changes.some(x => x.path === c.path)));
   for (const path of git(['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)) {
     if (generated.test(path)) continue;

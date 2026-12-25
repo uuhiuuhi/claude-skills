@@ -2065,7 +2065,7 @@ function runQualityLoop(story) {
         // qa GREEN 이어도 트리거된 조건부 게이트가 남아 있다 — 실행하고, 실패면 품질 루프 RED 다.
         const cg = null; // conditional gates executed exactly once by quality-gates.mjs
         if (!cg) {
-          note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
+          note(`[${story}][QUALITY][PASS] qa GREEN${q.attempts ? ` (수리 ${q.attempts}회 후)` : ""}${q.policy?.gates?.length === 0 ? ' · 검사할 코드 변경 없음(관문 0개)' : ''}${integ.length ? ` · 무결성 경고 ${integ.length}건` : ""}`);
           delete state.unverified?.[story]; legacyScope.delete(story); scopeStory = ""; // 여기서만 지운다 — 호출부의 markDone(qa) 가 완료 기록과 함께 한 번에 적는다
           return true;
         }

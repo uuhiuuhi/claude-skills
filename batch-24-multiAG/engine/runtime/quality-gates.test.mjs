@@ -455,3 +455,19 @@ test('carry-over integrity boundary: weakening the story\'s own preserved test i
   assert.equal(r.integrity.filter(f => f.rule === 'test-only').length, 1, JSON.stringify(r.integrity));
   assert.equal(r.integrity.filter(f => f.rule === 'deleted-test-case').length, 1, JSON.stringify(r.integrity));
 });
+test('collectChanges carry-over failure: an engine install that landed after the base is not this story\'s change (unmapped changed file)', t => {
+  const fx = carried(t);
+  fx.put('tools/auto/model-routing.test.mjs', 'test("engine", () => {})\n'); fx.put('tools/auto/watchdog.mjs', 'export const w = 1\n'); fx.put('tools/auto/quality.config.json', '{}\n');
+  fx.git(['add', '.']); fx.git(['commit', '-qm', 'chore(engine): install']);
+  const all = collectChanges(fx.root, fx.from);
+  assert.deepEqual(all.files.filter(p => p.startsWith('tools/auto/')), ['tools/auto/quality.config.json'], '프로젝트 소유 설정만 남는다');
+  assert.ok(all.files.includes('src/math.ts') && all.files.includes('tests/b.test.ts'), '스토리 코드가 같이 빠졌다');
+  assert.doesNotMatch(all.diff, /watchdog|model-routing/);
+  assert.deepEqual(collectChanges(fx.root, fx.from, [...OWN, 'tools/auto/watchdog.mjs']).files.sort(), [...OWN].sort());
+});
+test('collectChanges carry-over boundary: an engine copy edited now is still listed, once, against either base', t => {
+  const fx = carried(t);
+  fx.put('tools/auto/watchdog.mjs', 'export const w = 1\n'); fx.git(['add', '.']); fx.git(['commit', '-qm', 'chore(engine): install']);
+  fx.put('tools/auto/watchdog.mjs', 'export const w = 2\n');
+  for (const base of ['HEAD', fx.from]) assert.equal(collectChanges(fx.root, base).files.filter(p => p === 'tools/auto/watchdog.mjs').length, 1, base);
+});
