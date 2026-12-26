@@ -53,7 +53,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 | `id` | ✅ | 영문·숫자·`.-_` 1~80자 — 요청서마다 고유(생성기 기본 = `feed-YYYYMMDD-HHMMSS`) |
 | `project` | ✅ | 어댑터 프로젝트 이름(`Baroos`·`BarosOne`·`BarosBid`) |
 | `origin` | ✅ | `queue/` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 만 · `queue-orch/` = `orchestrator` 만(폴더와 다르면 거부) |
-| `purpose` | ✅ | `feed`(근거 있는 일감 — 다른 창의 요청서도 이것) · `refill`(바닥 보충 — 받는 쪽이 바닥을 다시 계산) · `retro`(회고 조치 — 러너일감 경로만 · 다른 창·총괄 금지) · 그 밖 거부 · **한 요청서에 한 목적**(섞이면 거부) |
+| `purpose` | ✅ | `feed`(근거 있는 일감 — 다른 창의 요청서도 이것) · `refill`(바닥 보충 — 받는 쪽이 바닥을 다시 계산 · 러너일감만 · 다른 창 금지) · `retro`(회고 조치 — 러너일감 경로만 · 다른 창·총괄 금지) · 그 밖 거부 · **한 요청서에 한 목적**(섞이면 거부) |
 | `createdAt` | ✅ | ISO 시각 |
 | `basis.at` | ✅ | **40자리 커밋** — 작업 트리·`(+working-tree)`·짧은 번호 금지 |
 | `basis.since` · `basis.repo` · `basis.gatesAt` | | 지난번 기준(40자리) · 러너 클론 · 지금 사람 게이트를 읽은 시각(N10) |

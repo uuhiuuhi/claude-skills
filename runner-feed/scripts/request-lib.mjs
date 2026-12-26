@@ -164,6 +164,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
     if (req.answers !== undefined) bad.push('총괄은 answers(사람 답)를 낼 수 없다 — 사람 답은 일반 대기열만')
   } else if (!FEED_ORIGINS.includes(req.origin)) bad.push(`일반 대기열 요청의 origin 은 ${FEED_ORIGINS.join('/')} 중 하나만`)
   else if (req.purpose === 'retro' && req.origin !== 'runner-feed') bad.push('retro 목적 요청은 origin:"runner-feed" 만(회고 조치는 러너일감 경로만)')
+  else if (req.purpose === 'refill' && req.origin !== 'runner-feed') bad.push('refill 목적 요청은 origin:"runner-feed" 만(다른 창의 요청서는 feed)')
 
   // 기준(basis) — 작업 트리 기준 금지 · 40자리 커밋
   const b = req.basis

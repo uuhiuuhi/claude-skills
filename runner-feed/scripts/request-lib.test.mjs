@@ -509,6 +509,7 @@ test('출처: 일반 대기열은 허용 목록 4개만 · 총괄 대기열은 o
     assert.match(errs(feed({ origin, purpose: 'retro', stories: [story({ ledgerLines: [], retroRef: ref })] })), /retro 목적 요청은 origin:"runner-feed" 만/, origin)
   }
   for (const origin of ['foo', undefined, ['last-check']]) assert.match(errs(feed({ origin })), /일반 대기열 요청의 origin 은/)
+  for (const origin of ['important-work', 'role-test-together', 'last-check']) assert.match(errs(feed({ origin, purpose: 'refill' })), /refill 목적 요청은 origin:"runner-feed" 만/) // 다른 창은 feed 만(sol 12-26)
 })
 
 test('reportRef: 다른 창 요청만 근거로 인정 · 러너일감·총괄은 거부 · 근거 셋 다 없으면 거부', () => {
