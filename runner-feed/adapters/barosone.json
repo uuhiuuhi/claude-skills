@@ -1,0 +1,24 @@
+{
+  "project": "BarosOne",
+  "repo": "C:/Projects/baros-runner",
+  "humanRepo": "C:/Projects/baros",
+  "bmadSkills": "C:/Projects/jng-os/.claude/skills",
+  "sprintStatus": "_bmad-output/implementation-artifacts/sprint-status.yaml",
+  "deferredWork": "_bmad-output/implementation-artifacts/deferred-work.md",
+  "epics": "_bmad-output/planning-artifacts/epics.md",
+  "storiesDir": "_bmad-output/implementation-artifacts",
+  "decisionsInbox": "_bmad-output/implementation-artifacts/DECISIONS-INBOX.md",
+  "humanGates": "~/.baroone-auto/human-gates.json",
+  "requestQueue": "~/.baroone-auto/runner-feed/queue",
+  "carryFile": "~/.baroone-auto/runner-feed/carry.txt",
+  "lastScanFile": "~/.baroone-auto/runner-feed/last-scan.txt",
+  "maxQueued": 8,
+  "codexReview": {
+    "model": "sol",
+    "perBatch": 1,
+    "pathsOnly": true,
+    "note": "12-13 코덱스 다시 켬(러너 4eee5bf) — sol 로 되돌림"
+  },
+  "autoQueue": true,
+  "autoQueueNote": "👤 2026-12-11 「러너창에 일감 넘김은 항상 자동으로」 — 요청서를 묻지 않고 queue 에 넣고 러너 창에 알린다"
+}
