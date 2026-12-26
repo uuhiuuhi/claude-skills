@@ -17,7 +17,8 @@ import { parseDependsOn } from '../../batch-24-multiAG/engine/plan-dag.mjs'
 
 const SHA = 'b'.repeat(40)
 const story = (o = {}) => ({ title: '설정 파일 라운드 검사', ledgerLines: [35], evidence: '원장 L35', expectedFiles: ['tools/qa/x.mjs'], size: 'S', ...o })
-const feed = (o = {}) => ({ schema: SCHEMA_V2, id: 'feed-2026-12-20', project: 'Baroos', origin: 'runner-feed', purpose: 'feed', createdAt: '2026-12-20T05:00:00.000Z', basis: { repo: 'C:/r', at: SHA }, stories: [story()], ...o })
+const OTHER = ['important-work', 'role-test-together', 'last-check'] // 다른 창 — id 규칙 <YYYYMMDD>-<HHMM>-<origin>
+const feed = (o = {}) => ({ schema: SCHEMA_V2, id: OTHER.includes(o.origin) ? `20261226-1010-${o.origin}` : 'feed-2026-12-20', project: 'Baroos', origin: 'runner-feed', purpose: 'feed', createdAt: '2026-12-20T05:00:00.000Z', basis: { repo: 'C:/r', at: SHA }, stories: [story()], ...o })
 const orch = (o = {}) => feed({ origin: 'orchestrator', sessionId: 'local_abc123', levelGen: 3, basis: { at: SHA, fingerprint: 'c'.repeat(16) }, ...o })
 const errs = (r, opts) => validate(r, opts).errors.join('\n')
 
@@ -535,14 +536,14 @@ test('reportRef: 모양 오류 거부 · retro 목적 금지 · v1 에 섞이면
 })
 
 test('runnerOptOut: 중요작업만 · true 만 · 상태표 주석을 편성기가 편성 제외로 읽는다(두 모드) · 다시 처리하면 already', () => {
-  const req = feed({ id: 'iw-1', origin: 'important-work', stories: [reported({ runnerOptOut: true, dependsOn: ['1-1'] }), reported({ title: '러너 몫' })] })
+  const req = feed({ id: '20261226-1010-important-work-crm', origin: 'important-work', stories: [reported({ runnerOptOut: true, dependsOn: ['1-1'] }), reported({ title: '러너 몫', reportRef: { ...REPORT, item: '찾은 것 4번' } })] })
   assert.deepEqual(validate(req).errors, [])
   for (const origin of ['runner-feed', 'role-test-together', 'last-check']) assert.match(errs(feed({ origin, stories: [story({ runnerOptOut: true })] })), /runnerOptOut 은 origin:"important-work" 요청에만/, origin)
   assert.match(errs(orch({ stories: [story({ runnerOptOut: true })] }), { channel: 'orch' }), /runnerOptOut 은 origin/)
   for (const v of [false, 'true', 1, null]) assert.match(errs(feed({ origin: 'important-work', stories: [story({ runnerOptOut: v })] })), /runnerOptOut 은 true 만/)
   const [out, normal] = absorbPlan(req, SPRINT1).stories
   assert.equal(out.action, 'register')
-  assert.match(out.row, /# ⏸선행\(1\.1\) · ⏸ 러너 편성 제외\(대화형 창 전담\) · 러너일감 iw-1#1:[0-9a-f]{8}$/)
+  assert.match(out.row, /# ⏸선행\(1\.1\) · ⏸ 러너 편성 제외\(대화형 창 전담\) · 러너일감 20261226-1010-important-work-crm#1:[0-9a-f]{8}$/)
   assert.equal(parseSprint(out.row)[0].optOut, true)
   assert.doesNotMatch(out.section, /⏸/)
   assert.doesNotMatch(normal.row, /⏸/)
@@ -552,6 +553,10 @@ test('runnerOptOut: 중요작업만 · true 만 · 상태표 주석을 편성기
     assert.equal(r.picked(normal.key), true)
   }
   assert.equal(absorbPlan(req, SPRINT1 + out.row + '\n').stories[0].action, 'already')
+  // 러너 창이 편성 제외 주석만 지운 줄 — 편성 대상이 되고, 다시 plan 하면 여전히 already
+  const released = out.row.replace('⏸ 러너 편성 제외(대화형 창 전담) · ', '')
+  assert.ok(!parseSprint(released)[0].optOut)
+  assert.equal(absorbPlan(req, SPRINT1 + released + '\n', { epicsText: out.section }).stories[0].action, 'already')
 })
 
 test('plan: 보고서 근거 = 러너 창 손 반영 · epics 절에 보고서 줄 · 명령줄 출력에 출처', () => {
@@ -566,6 +571,73 @@ test('plan: 보고서 근거 = 러너 창 손 반영 · epics 절에 보고서 �
   const out = execFileSync('node', [cli, 'plan', at('r.json', JSON.stringify(req)), '--project', 'Baroos', '--sprint', at('s.yaml', SPRINT1), '--epics', at('e.md', '# Epics\n')], { encoding: 'utf8' })
   assert.match(out, /출처 last-check/)
   assert.match(out, /register · 보고서 근거\(러너 창 손 반영\)/)
+})
+
+test('다른 창 요청 id: <YYYYMMDD>-<HHMM>-<origin>[-꼬리] 만 · 러너일감·총괄은 기존 규칙 그대로', () => {
+  for (const origin of OTHER) {
+    for (const id of [`20261226-1010-${origin}`, `20261226-2359-${origin}-crm-2`]) assert.deepEqual(validate(feed({ origin, id })).errors, [], id)
+    const other = OTHER.find((o) => o !== origin)
+    for (const id of [`20261226-1010-${other}`, `2026-12-26-1010-${origin}`, `20261326-1010-${origin}`, `20261232-1010-${origin}`, `20261226-2460-${origin}`, `20261226-101-${origin}`, `20261226-${origin}`, origin, `x20261226-1010-${origin}`, `20261226-1010-${origin}-`, `20261226-1010-${origin}-CRM`, `20261226-1010-${origin}-a_b`, `20261226-1010-${origin}crm`, 'feed-2026-12-20']) {
+      assert.match(errs(feed({ origin, id })), /id 는 <YYYYMMDD>-<HHMM>-/, id)
+    }
+    assert.match(errs(feed({ origin, id: `20261226-1010-${origin}-${'a'.repeat(80)}` })), /1~80자/)
+  }
+  for (const id of ['feed-2026-12-20', 'feed-t', '20261226-1010-last-check']) assert.deepEqual(validate(feed({ id })).errors, [], id)
+  assert.deepEqual(validate(orch({ id: 'orch-1' }), { channel: 'orch' }).errors, [])
+})
+
+test('reportRef 중복: 한 요청서 안 같은 항목 두 번 거부(앞뒤 공백 무시) · item·file 이 다르면 통과', () => {
+  const two = (reportRef) => errs(feed({ origin: 'last-check', stories: [reported(), reported({ title: '둘째', reportRef })] }))
+  assert.match(two({ ...REPORT }), /stories\[1\]: 같은 보고서 항목\(reportRef\)을 stories\[0\]/)
+  assert.match(two({ file: ` ${REPORT.file}`, item: `${REPORT.item} ` }), /같은 보고서 항목/)
+  assert.equal(two({ ...REPORT, item: '찾은 것 4번' }), '')
+  assert.equal(two({ ...REPORT, file: 'docs/other.md' }), '')
+})
+
+test('plan: 같은 보고서 항목이 다른 요청 id 로 이미 epics 에 있으면 conflict · 접두만 같으면 register · 자기 재처리는 already', () => {
+  const first = feed({ origin: 'last-check', stories: [reported()] })
+  const r = absorbPlan(first, SPRINT1, { epicsText: '# Epics\n' }).stories[0]
+  assert.equal(r.action, 'register')
+  const sprint = SPRINT1 + r.row + '\n'
+  const epicsText = '# Epics\n\n' + r.section
+  const again = (o = {}, epics = epicsText) => absorbPlan(feed({ origin: 'role-test-together', stories: [reported({ title: '다른 제목', ...o })] }), sprint, { epicsText: epics }).stories[0]
+  const c = again()
+  assert.equal(c.action, 'conflict')
+  assert.equal(c.why, '같은 보고서 항목이 이미 등재됨 — 중복(스토리 1.2)')
+  assert.equal(c.row, undefined)
+  assert.equal(again({}, epicsText.replace(/\n/g, '\r\n')).action, 'conflict')
+  assert.equal(again({ reportRef: { file: REPORT.file, item: ` ${REPORT.item} ` } }).action, 'conflict')
+  assert.equal(again({ doneGate: ['1-2'] }).action, 'conflict') // 선행을 기다려도 풀리지 않는 중복
+  assert.equal(again({}, `# Epics\n\n### Story 1.2: x\n\n## 부록\n- 보고서 근거: ${REPORT.file} — ${REPORT.item}\n`).why, '같은 보고서 항목이 이미 등재됨 — 중복') // 스토리 절 밖이면 번호 없이
+  for (const item of ['찾은 것 3번 추가', '찾은 것 3', '찾은 것']) assert.equal(again({ reportRef: { ...REPORT, item } }).action, 'register', item)
+  assert.equal(absorbPlan(first, sprint, { epicsText }).stories[0].action, 'already')
+  assert.equal(absorbPlan(feed({ id: 'feed-x', stories: [story({ epic: 1 })] }), sprint, { epicsText }).stories[0].action, 'register') // 보고서 근거 없는 러너일감은 그대로
+})
+
+test('파일 이름(CLI): queue/ 안 다른 창 요청은 <id>.json 만 · 러너일감 파일과 다른 폴더 초안은 이름을 안 본다', () => {
+  const root = mkdtempSync(join(tmpdir(), 'rl-name-'))
+  const at = (dir, name, body) => { mkdirSync(join(root, dir), { recursive: true }); const f = join(root, dir, name); writeFileSync(f, body, 'utf8'); return f }
+  const cli = fileURLToPath(new URL('./request-lib.mjs', import.meta.url))
+  const run = (...a) => { try { return { code: 0, out: execFileSync('node', [cli, ...a], { encoding: 'utf8' }) } } catch (e) { return { code: e.status, out: e.stdout } } }
+  const req = feed({ origin: 'last-check', stories: [reported()] })
+  const body = JSON.stringify(req)
+  const good = at('queue', `${req.id}.json`, body)
+  const wrong = at('queue', '20261226-1011-last-check.json', body)
+  const draft = at('draft', 'request.json', body)
+  const planArgs = ['--project', 'Baroos', '--sprint', at('p', 's.yaml', SPRINT1), '--epics', at('p', 'e.md', '# Epics\n')]
+  for (const f of [good, draft]) {
+    assert.equal(run('validate', f).code, 0, f)
+    assert.match(run('dispose', f).out, /받음\(등재 대상\)/, f)
+    assert.equal(run('plan', f, ...planArgs).code, 0, f)
+  }
+  assert.equal(run('validate', wrong).code, 1)
+  assert.match(run('validate', wrong).out, /대기열 파일 이름은 <id>\.json/)
+  assert.match(run('dispose', wrong).out, /거부 → rejected\/.*대기열 파일 이름은/)
+  assert.match(run('dispose', wrong, '--resolve').out, /거부 → rejected\/.*대기열 파일 이름은/) // 기준 커밋 보류보다 먼저
+  const p = run('plan', wrong, ...planArgs)
+  assert.equal(p.code, 1)
+  assert.doesNotMatch(p.out, /register/)
+  assert.equal(run('validate', at('queue', '20261226-1010-feed.json', JSON.stringify(feed()))).code, 0)
 })
 
 test('astra L1: 자동 배정이 3자리를 넘으면 오류', () => {

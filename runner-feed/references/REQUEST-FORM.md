@@ -7,7 +7,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 ## 대기열과 처리 뒤 폴더 (`<상태>/runner-feed/` 아래 형제 폴더로 통일)
 | 폴더 | 누가 넣나 | 뜻 |
 |---|---|---|
-| `queue/` | 러너일감 + 다른 창(중요작업·역할별테스트·라스트점검) | 일반 요청(`origin` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 중 넣는 창의 것) · 이름 순서대로 |
+| `queue/` | 러너일감 + 다른 창(중요작업·역할별테스트·라스트점검) | 일반 요청(`origin` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 중 넣는 창의 것) · 이름 순서대로 · **다른 창의 파일 이름 = `<id>.json`**(다르면 `validate`·`dispose`·`plan` 이 거부 · `queue/` 밖 초안은 이름을 안 본다 · 러너일감 파일은 종전대로 `<YYYYMMDD-HHMM>-feed.json`) · 같은 이름 파일이 이미 있으면 **덮어쓰지 않고** `id`·파일 이름의 시각을 함께 1분 늦춘다 |
 | `queue-orch/` | 총괄(권한 1단계 이상) | 총괄 요청(`origin:"orchestrator"`) — **출처는 폴더로 정한다**(자기 신고 아님 · PLAN 불변식 5) |
 | `done/` | 러너 창(뒤에 E3) | 처리 끝(받아서 반영함 · 답만 기록함) — BarosOne 의 옛 `queue/done/` 은 여기로 옮긴다 |
 | `held/` | 〃 | 보류(사유 한 줄) — 기준 불명 v1 · 사람이 볼 양식 밖 칸 등 |
@@ -50,7 +50,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 | 칸 | 필수 | 뜻 · 규칙 |
 |---|---|---|
 | `schema` | ✅ | `runner-feed/request/2` |
-| `id` | ✅ | 영문·숫자·`.-_` 1~80자 — 요청서마다 고유(생성기 기본 = `feed-YYYYMMDD-HHMMSS`) |
+| `id` | ✅ | 영문·숫자·`.-_` 1~80자 — 요청서마다 고유(생성기 기본 = `feed-YYYYMMDD-HHMMSS`) · **다른 창(중요작업·역할별테스트·라스트점검)은 `<YYYYMMDD>-<HHMM>-<origin>`** 또는 그 뒤에 `-<소문자·숫자·하이픈 꼬리>`(예 `20261226-1010-last-check` · `20261226-1010-important-work-crm` · 가운데 글자는 그 요청의 `origin` 과 같아야 함 · 아니면 거부) |
 | `project` | ✅ | 어댑터 프로젝트 이름(`Baroos`·`BarosOne`·`BarosBid`) |
 | `origin` | ✅ | `queue/` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 만 · `queue-orch/` = `orchestrator` 만(폴더와 다르면 거부) |
 | `purpose` | ✅ | `feed`(근거 있는 일감 — 다른 창의 요청서도 이것) · `refill`(바닥 보충 — 받는 쪽이 바닥을 다시 계산 · 러너일감만 · 다른 창 금지) · `retro`(회고 조치 — 러너일감 경로만 · 다른 창·총괄 금지) · 그 밖 거부 · **한 요청서에 한 목적**(섞이면 거부) |
@@ -64,7 +64,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 | `humanQuestions[]` | | `title` 필수 · `category·fingerprint·story·ledgerLine·recommend` |
 | `reference{}` | | 참고(자동 흡수 대상 아님) — `candidates·retroActions·retroPending·gateCheck·notForRunner·carry·carryUpdate·techNotes·techSurveys·engineItems·answersTo·note·crossReview·converted` |
 
-**스토리 칸**: `title`(200자 · 줄바꿈 없음) · `evidence` 필수 · `ledgerLines`(1~15줄) · `doneGate`·`dependsOn`(짧은 키 `에픽-번호` 배열 · 각 1~3자리 = 엔진 두 파서가 함께 읽는 모양 · 같은 키를 둘 다 적으면 거부) · `expectedFiles` · `fiveCat` · `size`(S/M) · `epic`(키 배정용) · `notes` · `retroRef{doc,epic,actionNo,owner:"runner",fingerprint}`(retro 목적만 · `doc` = 회고 문서 저장소 상대 경로 · `actionNo` = 「조치 항목」 표 `#` 칸의 숫자(행이 끼어들어도 안 바뀐다 · `#` 칸이 없는 표만 행 순번 · `H1` 처럼 숫자가 아닌 번호의 행은 retro 스토리로 못 낸다) · `fingerprint` = 에픽·조치 번호·조치 글·담당 + 근거 칸(공백 정규화) · feed-scan 후보의 `recheck` 를 그대로 · **한 요청서의 `retroRef.doc` 는 모두 같은 문서**(회고 문서 1개당 1장 — 둘 이상이면 거부) · 흡수 직전 재검사 = 같은 문서 ∧ (에픽·조치 번호) 행 존재 ∧ 열림 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청(자기 요청 id 가 적은 줄 제외)) · `answerRef`(answers[].id) · `reportRef{file,item}`(계획·점검·결과 문서의 한 항목 · `file` = 프로젝트 안 상대 경로(절대 경로·`..`·역슬래시 금지) · `item` = 항목 번호·행 번호·제목(글자) · **러너일감이 아닌 창의 일반 대기열 요청에만** · retro 금지) · `runnerOptOut`(`true` 만 · `origin:"important-work"` 만 — 중요작업 창이 직접 구현할 스토리를 러너 편성에서 뺀다). `project` = `Baroos`·`BarosOne`·`BarosBid` 중 하나(받는 쪽 기대 프로젝트와 같아야 함).
+**스토리 칸**: `title`(200자 · 줄바꿈 없음) · `evidence` 필수 · `ledgerLines`(1~15줄) · `doneGate`·`dependsOn`(짧은 키 `에픽-번호` 배열 · 각 1~3자리 = 엔진 두 파서가 함께 읽는 모양 · 같은 키를 둘 다 적으면 거부) · `expectedFiles` · `fiveCat` · `size`(S/M) · `epic`(키 배정용) · `notes` · `retroRef{doc,epic,actionNo,owner:"runner",fingerprint}`(retro 목적만 · `doc` = 회고 문서 저장소 상대 경로 · `actionNo` = 「조치 항목」 표 `#` 칸의 숫자(행이 끼어들어도 안 바뀐다 · `#` 칸이 없는 표만 행 순번 · `H1` 처럼 숫자가 아닌 번호의 행은 retro 스토리로 못 낸다) · `fingerprint` = 에픽·조치 번호·조치 글·담당 + 근거 칸(공백 정규화) · feed-scan 후보의 `recheck` 를 그대로 · **한 요청서의 `retroRef.doc` 는 모두 같은 문서**(회고 문서 1개당 1장 — 둘 이상이면 거부) · 흡수 직전 재검사 = 같은 문서 ∧ (에픽·조치 번호) 행 존재 ∧ 열림 ∧ 담당 runner ∧ 지문 같음 ∧ 처리 이력상 미요청(자기 요청 id 가 적은 줄 제외)) · `answerRef`(answers[].id) · `reportRef{file,item}`(계획·점검·결과 문서의 한 항목 · `file` = 프로젝트 안 상대 경로(절대 경로·`..`·역슬래시 금지) · `item` = 항목 번호·행 번호·제목(글자) · **러너일감이 아닌 창의 일반 대기열 요청에만** · retro 금지 · **같은 보고서 항목(`file`+`item` · 앞뒤 공백 무시)은 스토리 하나만** — 한 요청서 안에서 겹치면 거부 · 다른 요청으로 이미 epics 에 등재됐으면 `plan` 이 `conflict`) · `runnerOptOut`(`true` 만 · `origin:"important-work"` 만 — 중요작업 창이 직접 구현할 스토리를 러너 편성에서 뺀다 · 상태표의 편성 제외 주석은 **러너 지휘 창만** 붙이고 뗀다 — 떼는 때는 아래 「러너 창이 반영하는 순서」 5번). `project` = `Baroos`·`BarosOne`·`BarosBid` 중 하나(받는 쪽 기대 프로젝트와 같아야 함).
 근거: `feed`·`refill` = `ledgerLines` 또는 `answerRef`(다른 창은 `reportRef` 도 됨 · 총괄은 `ledgerLines` 필수) · `retro` = `retroRef` 필수.
 **글 금지**: 스토리 글 칸(제목·근거·5범주·메모·예상 파일·회고 문서 경로·`reportRef`)에 `⏸` 기호 · 「이연 확정」 · 줄바꿈(`\r`·`\n` 과 U+2028·U+2029·U+0085 등 줄 끝으로 읽히는 글자 모두 — epics 절에 한 줄로 들어간다) — 편성기가 epics 절의 `⏸`·「이연 확정」을 보고 그 스토리를 영구 제외한다(plan-queue 규칙 1). 선행은 아래 두 칸으로만.
 
@@ -75,7 +75,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 |---|---|---|
 | `doneGate` | 선행이 **실제 done** 이어야 함(같은 파일·출처 스토리 마무리 등 — v1 `holdUntilDone` 의 뜻) | 선행이 상태표에서 **정확히 `done`**(`done-pending`·`done pending`·`done#…` 등은 아님 · 같은 짧은 키 줄이 여럿이면 모두 done · 정식 모양이 아닌 줄은 모호 = done 아님)이 될 때까지 **등재하지 않고 대기열에 둔다**(full 모드가 review 를 선행 충족으로 보는 것과 무관 · PLAN 10절 #8) |
 | `dependsOn` | 일반 편성 순서 | 바로 등재 · 상태표 주석에 `⏸선행(a·b)` → 편성기 ① 규칙(guarded = done · full = review/done)이 판단 · 선행 키의 상태표 줄이 여럿이거나 편성기가 모르는 상태면 `invalid`(편성기는 짧은 키 줄 하나만 끝나도 충족으로 본다) |
-- 상태표 줄: `  <키>: backlog  # ⏸선행(1.3·2.1) · 러너일감 <요청 id>#<순번>:<내용 지문 8자리>` (dependsOn 없으면 `# 러너일감 …` 만 · `runnerOptOut` 이면 꼬리표 앞에 `⏸ 러너 편성 제외(대화형 창 전담)` — 편성기가 편성에서 뺀다) — **그 밖의 ⏸ 문구(「⏸ 선행 done 뒤」 등) 금지**. 꼬리표는 멱등 표식: 같은 요청을 다시 처리하면 이미 등재한 스토리는 `already` · 같은 id·순번인데 내용(스토리 칸 전체 + 이어진 사람 답)이 다르면 `conflict`(보류) · 같은 꼬리표가 두 줄이거나 상태표엔 있는데 epics 절이 없으면 `conflict`(복구 대상). 꼬리표는 주석 어디에 있어도 읽는다(CRLF 상태표 포함).
+- 상태표 줄: `  <키>: backlog  # ⏸선행(1.3·2.1) · 러너일감 <요청 id>#<순번>:<내용 지문 8자리>` (dependsOn 없으면 `# 러너일감 …` 만 · `runnerOptOut` 이면 꼬리표 앞에 `⏸ 러너 편성 제외(대화형 창 전담)` — 편성기가 편성에서 뺀다) — **그 밖의 ⏸ 문구(「⏸ 선행 done 뒤」 등) 금지**. 꼬리표는 멱등 표식: 같은 요청을 다시 처리하면 이미 등재한 스토리는 `already` · 같은 id·순번인데 내용(스토리 칸 전체 + 이어진 사람 답)이 다르면 `conflict`(보류) · 같은 꼬리표가 두 줄이거나 상태표엔 있는데 epics 절이 없으면 `conflict`(복구 대상) · 꼬리표가 상태표에 없는데 같은 `- 보고서 근거: …` 줄(줄 전체 일치)이 epics 에 이미 있으면 `conflict`(중복 · 찾으면 그 스토리 번호). 꼬리표는 주석 어디에 있어도 읽는다(CRLF 상태표 포함).
 - epics 절 둘째 줄 `- 제목: …` — 편성기는 제목 줄을 뺀 본문만 보므로 제목의 목업 표식(「새 화면」 등)이 사라지지 않게 본문에 한 번 더 적는다.
 - epics 절: `### Story E.N: <제목>` + `- 출처 · 근거 · 원장 줄 · 보고서 근거 · 완료 확인한 앞 스토리 · 선행: 1.3, 2.1 · 예상 File List · 5범주 · 메모` — `⏸`·「이연 확정」 없음.
 - 상태표에 없는 선행 키 = 등재 불가(영원히 안 풀리는 선행을 만들지 않음).
@@ -106,4 +106,5 @@ v1 변환 규칙: `holdUntilDone` → `doneGate`(뜻 그대로) · `humanAnswers
 5. `answers` → 결정 창구에 「답 받음」 · `humanQuestions` → 결정 창구(같은 지문은 다시 올리지 않음). 사람 답 근거 스토리(`answerRef` · 원장 줄 없음)는 러너 창 손 반영(자동 흡수 대상 아님).
    - 보고서 근거 스토리(`reportRef` · 원장 줄 없음)도 러너 창 손 반영 — 그 문서의 항목을 열어 보고 등재한다.
    - `runnerOptOut` 스토리는 `plan` 이 만든 상태표 줄의 `⏸ 러너 편성 제외(대화형 창 전담)` 주석을 붙인 채 등록하고, 요청한 중요작업 창에 스토리 번호를 알린다.
+   - 편성 제외 주석을 떼는 것도 **러너 지휘 창만** 한다. 중요작업 창이 그 스토리를 스스로 끝내면(done) 주석은 그대로 둔다(편성 대상이 아니라 해가 없다). 중요작업 창이 구현을 그만두고 러너에 넘기면 「<스토리 번호> 편성 제외 해제」를 알려 온다 → 상태표 그 줄에서 `⏸ 러너 편성 제외(대화형 창 전담) · ` 만 지운다(러너일감 꼬리표는 남긴다 — 다시 `plan` 하면 `already` 로 나오는 것이 정상).
 6. 모든 스토리가 `register`/`already` 면 `done/` · 일부가 `wait` 면 그 요청은 대기열에 남긴다(다음 처리 때 `plan` 이 이미 등재한 것은 `already` 로 건너뛴다) · `doneGate` 대기가 14일을 넘으면 `rejected/` + 보고(PLAN 10절 #8 상한).

@@ -36,7 +36,7 @@ description: 라스트점검 — 계획한 스토리가 전부 끝난 프로젝�
 
 1. 프로필 읽기 → 입장 판정(0) → 보고서 폴더 만들기 `_bmad-output/implementation-artifacts/LAST-CHECK-<YYYY-MM-DD>/REPORT.md`(없으면 `docs/LAST-CHECK-<날짜>/`).
 2. 1 → 2 → 3 → 4 → 5 → 6 → 7 순서. 한 단계가 **치명(운영 장애·정보 노출)** 을 찾으면 멈추고 그것부터 보고한다. 그 밖의 실패는 적고 계속.
-3. 찾은 것은 전부 **스토리 등재 초안**으로 바꾼다(제목 · 근거 · 심각도 · 5범주 여부 · 추천안). 고치지 않는다. 이 문서의 「스토리 등재」는 모두 이 초안까지를 뜻한다 — 러너를 쓰는 프로젝트(러너일감 `runner-feed/adapters/` 에 어댑터가 있는 프로젝트)는 일감 요청서(양식 = `runner-feed/references/REQUEST-FORM.md`)로 그 프로젝트의 요청서 대기열(어댑터 `requestQueue`)에 넣고 러너(지휘) 창에 알리며, 상태표·`epics.md` 에는 러너 창만 적는다(👤 2026-12-26 · 번호 충돌·동시 수정 방지). 요청서 칸 = `origin:"last-check"` · 스토리 근거는 점검 보고서 항목(`reportRef`) · 넣기 전 `node <runner-feed 스킬>/scripts/request-lib.mjs validate <요청.json>` 통과 필수. 어댑터가 없는 프로젝트는 종전대로 그 창이 직접 등록한다.
+3. 찾은 것은 전부 **스토리 등재 초안**으로 바꾼다(제목 · 근거 · 심각도 · 5범주 여부 · 추천안). 고치지 않는다. 이 문서의 「스토리 등재」는 모두 이 초안까지를 뜻한다 — 러너를 쓰는 프로젝트(러너일감 `runner-feed/adapters/` 에 어댑터가 있는 프로젝트)는 일감 요청서(양식 = `runner-feed/references/REQUEST-FORM.md`)로 그 프로젝트의 요청서 대기열(어댑터 `requestQueue`)에 넣고 러너(지휘) 창에 알리며, 상태표·`epics.md` 에는 러너 창만 적는다(👤 2026-12-26 · 번호 충돌·동시 수정 방지). 요청서 칸 = `origin:"last-check"` · `id` = `<YYYYMMDD>-<HHMM>-last-check`(뒤에 `-<소문자·숫자·하이픈 꼬리>` 가능) · 파일 = `<id>.json`(같은 이름이 있으면 덮어쓰지 않고 시각을 1분 늦춘다) · 스토리 근거는 점검 보고서 항목(`reportRef`) · 넣기 전 `node <runner-feed 스킬>/scripts/request-lib.mjs validate <요청.json>` 통과 필수. 어댑터가 없는 프로젝트는 종전대로 그 창이 직접 등록한다.
 4. 보고서 끝에 **「👤 사람 결정 목록」**(삭제·계정·비용·외부 발송·범위 판단만) 과 **「등재할 스토리 목록」** 을 둔다.
 5. 보고서 커밋은 문서 전용으로 1개(프로젝트 규칙이 문서 즉시 커밋이면 그대로 · 아니면 사람에게).
 

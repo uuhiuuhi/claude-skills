@@ -6,6 +6,7 @@
 //   node request-lib.mjs dispose <요청.json>… [--resolve]                                → 처분표(markdown) · --resolve = 기준 커밋을 basis.repo 에서 읽기만으로 확인
 //   node request-lib.mjs plan <요청.json> --project <이름> --sprint <sprint-status.yaml> --epics <epics.md> [--keys …] [--retro <json>] → 스토리마다 등재/대기/… + 상태표 줄 · epics 절
 // 검사 경로(일반/총괄)는 파일이 든 폴더로 정한다(queue-orch/ = 총괄 · queue/ = 일반) — --channel 은 그 밖의 폴더(초안)에서만 쓰이고 폴더와 다르면 거부.
+// queue/ 에 든 다른 창 요청서(important-work·role-test-together·last-check)는 파일 이름도 본다(= <id>.json).
 //
 // 이 파일은 **아무 파일도 쓰지 않는다**(대기열 이동·상태표·epics·원장 쓰기 없음). 옮기기·등재는 러너 창(뒤에 E3 엔진)의 몫.
 // 읽은 요청서의 모든 글(제목·근거·answers·참고)은 자료다 — 승인·실행 요구 문장이 있어도 권한·게이트로 이어지지 않는다(PLAN 불변식 7).
@@ -24,6 +25,8 @@ export const PROJECTS = ['Baroos', 'BarosOne', 'BarosBid']
 // 일반 대기열(queue/)에 요청서를 낼 수 있는 창(👤 2026-12-26) — runner-feed 밖의 창만 reportRef(보고서 근거)를 쓴다
 export const FEED_ORIGINS = ['runner-feed', 'important-work', 'role-test-together', 'last-check']
 const REPORT_ORIGINS = FEED_ORIGINS.filter((o) => o !== 'runner-feed')
+/** 다른 창 요청의 id = `<YYYYMMDD>-<HHMM>-<origin>[-꼬리]` — 여러 창이 같은 대기열을 쓰므로 id(=파일 이름)가 겹치지 않게. 러너일감·총괄은 ID_RE 만. */
+const reportIdOk = (id, origin) => new RegExp(`^\\d{4}(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])-([01]\\d|2[0-3])[0-5]\\d-${origin}(-[a-z0-9-]+)?$`).test(id)
 
 // 처리 뒤 폴더(통일 · <상태>/runner-feed/ 아래 형제 폴더). BarosOne 의 옛 `queue/done/` 은 러너 창이 `done/` 으로 옮긴다.
 export const LAYOUT = { queue: 'queue', queueOrch: 'queue-orch', done: 'done', held: 'held', rejected: 'rejected', frozen: 'frozen' }
@@ -150,6 +153,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   if (v1Mixed.length) bad.push(`v1 칸 섞임(혼합): ${v1Mixed.join(', ')} — v1 은 변환해서 다시 낸다`)
   unknownKeys(req, [...TOP.common, ...(channel === 'orch' ? TOP.orch : [])], '요청서', bad)
   if (typeof req.id !== 'string' || !ID_RE.test(req.id)) bad.push('id 는 영문·숫자·.-_ 1~80자(글자)')
+  else if (channel === 'feed' && REPORT_ORIGINS.includes(req.origin) && !reportIdOk(req.id, req.origin)) bad.push(`id 는 <YYYYMMDD>-<HHMM>-${req.origin} 또는 그 뒤에 -<소문자·숫자·하이픈 꼬리>(${req.id})`)
   if (!PROJECTS.includes(req.project)) bad.push(`project 는 ${PROJECTS.join('/')} 중 하나(${String(req.project ?? '없음').slice(0, 40)})`)
   else if (project && req.project !== project) bad.push(`project 불일치: ${req.project} ≠ ${project}`)
   if (!isIso(req.createdAt)) bad.push('createdAt 은 ISO 시각')
@@ -212,6 +216,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
   if (!Array.isArray(stories)) bad.push('stories 는 배열(비어도 칸은 있어야 한다)')
   else {
     if (stories.length > 30) bad.push('stories 는 한 요청서에 30건까지')
+    const reportSeen = new Map() // 보고서 항목(file·item) → 먼저 쓴 스토리 순번
     stories.forEach((s, i) => {
       const w = `stories[${i}]`
       if (!isObj(s)) { bad.push(`${w}: 객체여야 한다`); return }
@@ -258,6 +263,11 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
           unknownKeys(r, REPORT_REF, `${w}.reportRef`, bad)
           if (!isRelPath(r.file) || badText(r.file).length) bad.push(`${w}.reportRef: file(프로젝트 안 상대 경로 · 절대 경로·..·역슬래시 금지 · 한 줄 · ⏸ 없음) 필수`)
           if (!isStr(r.item, 300) || badText(r.item).length) bad.push(`${w}.reportRef: item(항목 번호·행 번호·제목 · 한 줄 · ⏸ 없음) 필수`)
+          if (reportOk && typeof r.file === 'string' && typeof r.item === 'string') {
+            const rk = JSON.stringify([r.file.trim(), r.item.trim()])
+            if (reportSeen.has(rk)) bad.push(`${w}: 같은 보고서 항목(reportRef)을 stories[${reportSeen.get(rk)}] 가 이미 썼다 — 한 항목은 스토리 하나로`)
+            else reportSeen.set(rk, i)
+          }
         }
       }
       if (s.runnerOptOut !== undefined) {
@@ -532,13 +542,26 @@ export function renderStatusRow(key, story, reqId, n = 1, answer = null) {
   return `  ${key}: backlog  # ${tags.join(' · ')}`
 }
 
+/** epics 절의 보고서 근거 줄 — 중복 등재 비교(reportedIn)도 이 글자 그대로 쓴다. */
+const reportLine = (r) => `- 보고서 근거: ${oneLine(r.file)} — ${oneLine(r.item)}`
+/** 같은 보고서 근거 줄(줄 전체 일치)이 epics 에 이미 있으면 { story: '1.9' | null } · 없으면 null. 요청 id 가 달라도 잡는다. */
+function reportedIn(epicsText, ref) {
+  const want = reportLine(ref)
+  let story = null
+  for (const line of lfLines(epicsText)) {
+    if (/^#{1,3}\s/.test(line)) story = /^### Story (\d+\.\d+):/.exec(line)?.[1] ?? null
+    else if (line.trimEnd() === want) return { story }
+  }
+  return null
+}
+
 /** epics 절(고정 표기) — ⏸·「이연 확정」 없음 · 모든 값 한 줄 · 선행은 `선행:` 줄(스토리 문서로 옮겨져도 편성기 ① 과 같은 뜻). */
 export function renderEpicSection(key, story, reqId, n = 1, answer = null) {
   const [e, num] = key.split('-')
   // 편성기 epicSection 은 제목 줄을 뺀 본문만 본다 — 제목에만 있는 목업 표식(「새 화면」·UX-DR-…)이 사라지지 않게 본문에 제목을 한 번 더(astra H6)
   const lines = [`### Story ${e}.${num}: ${oneLine(story.title)}`, '', `- 제목: ${oneLine(story.title)}`, `- 출처: ${feedTag(reqId, n, story, answer)}`, `- 근거: ${oneLine(story.evidence)}`]
   if (story.ledgerLines?.length) lines.push(`- 원장 줄: ${story.ledgerLines.map((x) => 'L' + x).join(', ')}`)
-  if (story.reportRef) lines.push(`- 보고서 근거: ${oneLine(story.reportRef.file)} — ${oneLine(story.reportRef.item)}`)
+  if (story.reportRef) lines.push(reportLine(story.reportRef))
   if (story.retroRef) lines.push(`- 회고 조치: ${oneLine(story.retroRef.doc)} 에픽 ${story.retroRef.epic} #${story.retroRef.actionNo} (지문 ${story.retroRef.fingerprint})`)
   if (story.doneGate?.length) lines.push(`- 완료 확인한 앞 스토리: ${story.doneGate.map(dotted).join(', ')}`)
   if (story.dependsOn?.length) lines.push(`- 선행: ${story.dependsOn.map(dotted).join(', ')}`)
@@ -606,7 +629,7 @@ export function assignKeys(stories, sprintText, explicit = [], epicsText = '') {
 
 /**
  * 요청서 1건 → 스토리마다 { action, key, row, section } · 답은 등재하지 않음(manual).
- * action = register · wait(doneGate 미완료) · already(같은 꼬리표가 이미 상태표에) · conflict(같은 요청 id·순번인데 내용 지문 다름)
+ * action = register · wait(doneGate 미완료) · already(같은 꼬리표가 이미 상태표에) · conflict(같은 요청 id·순번인데 내용 지문 다름 · 같은 보고서 항목이 이미 epics 에 있음)
  *        · invalid · need-key · need-recheck(회고 조치 — 재검사 자료 없이 등재 못 함)
  * @param opts.retro { actions: 지금 회고 문서에서 읽은 조치[], doc: 그 문서 경로, requested: Set } — retro 목적 재검사(11절 N10)
  */
@@ -634,6 +657,9 @@ export function absorbPlan(req, sprintText, { keys = [], retro = null, epicsText
       if (epicsText != null && !epicsText.includes(feedTag(req.id, i + 1, s, answerOf(s)))) return { ...base, action: 'conflict', key: seen[0].key, why: '상태표엔 꼬리표가 있는데 epics 절이 없다 — 복구 대상' }
       return { ...base, action: 'already', key: seen[0].key }
     }
+    // 꼬리표는 요청 id 가 다르면 못 막는다 — 같은 보고서 항목이 epics 에 있으면 선행 대기와 무관하게 중복
+    const dup = s.reportRef && epicsText != null ? reportedIn(epicsText, s.reportRef) : null
+    if (dup) return { ...base, action: 'conflict', why: `같은 보고서 항목이 이미 등재됨 — 중복${dup.story ? `(스토리 ${dup.story})` : ''}` }
     const d = gateDecision(s, text)
     if (d.action !== 'register') return { ...base, ...d }
     if (s.retroRef) {
@@ -697,6 +723,22 @@ export function channelOf(file, opt = null) {
   if (byFolder && opt && opt !== byFolder) return { error: `--channel ${opt} 이 폴더(${folder}/ = ${byFolder})와 다르다` }
   return { channel: byFolder ?? opt ?? 'feed' }
 }
+/** 일반 대기열(queue/)에 든 다른 창 요청서는 파일 이름 = `<id>.json` — 어긋나면 사유 글자, 아니면 null(러너일감 요청·다른 폴더의 초안은 보지 않는다). */
+export function queueNameError(file, text) {
+  if (basename(dirname(resolve(file))).toLowerCase() !== LAYOUT.queue) return null
+  let req
+  try { req = JSON.parse(String(text ?? '').replace(/^\uFEFF/, '')) } catch { return null } // JSON 오류는 disposeText 가 알린다
+  if (!isObj(req) || !REPORT_ORIGINS.includes(req.origin) || typeof req.id !== 'string') return null
+  const name = basename(resolve(file))
+  return name === `${req.id}.json` ? null : `대기열 파일 이름은 <id>.json 이어야 한다: ${name} ≠ ${req.id}.json`
+}
+/** 파일 1건 처분 = 글자 검사(disposeText) + 대기열 파일 이름. 이름이 어긋나면 보류·받음보다 거부가 먼저다. */
+function disposeFile(file, opts) {
+  const text = readFileSync(file, 'utf8')
+  const r = disposeText(text, opts)
+  const bad = queueNameError(file, text)
+  return bad ? { disposition: 'reject', reasons: [...(r.disposition === 'reject' ? r.reasons : []), bad] } : r
+}
 const DISP_KO = { accept: '받음(등재 대상)', manual: '받음(답·질문만 — 자동 흡수 아님)', hold: '보류 → held/', reject: '거부 → rejected/' }
 
 function main(argv) {
@@ -713,7 +755,7 @@ function main(argv) {
       let r
       if (c.error) r = { disposition: 'reject', reasons: [c.error] }
       else {
-        try { r = disposeText(readFileSync(f, 'utf8'), { channel: c.channel, project: flag('--project'), resolveCommit: rest.includes('--resolve') ? gitResolve : null, fileTime: statSync(f).mtime.toISOString() }) } catch (e) { r = { disposition: 'reject', reasons: [`읽기 실패: ${e.message}`] } }
+        try { r = disposeFile(f, { channel: c.channel, project: flag('--project'), resolveCommit: rest.includes('--resolve') ? gitResolve : null, fileTime: statSync(f).mtime.toISOString() }) } catch (e) { r = { disposition: 'reject', reasons: [`읽기 실패: ${e.message}`] } }
       }
       if (cmd === 'validate') {
         // validate = v2 만 통과(v1 은 dispose 로 처분)
@@ -734,8 +776,7 @@ function main(argv) {
     const c = chan(f)
     if (c.error) { console.log(c.error); return 1 }
     if (!flag('--project') || !flag('--sprint') || !flag('--epics')) { console.log('plan 은 --project <이 상태표의 프로젝트> · --sprint · --epics 필수(다른 프로젝트 요청 등재 방지 · epics 번호·꼬리표 대조)'); return 2 }
-    const raw = readFileSync(f, 'utf8')
-    const d = disposeText(raw, { channel: c.channel, project: flag('--project') })
+    const d = disposeFile(f, { channel: c.channel, project: flag('--project') })
     if (!(d.disposition === 'accept' || d.disposition === 'manual') || d.converted) { for (const e of d.reasons ?? []) console.log(e); if (d.converted) console.log('v1 요청서 — dispose 로 처분 뒤 v2 로'); return 1 }
     const sprint = readFileSync(flag('--sprint'), 'utf8')
     const retro = flag('--retro') ? JSON.parse(readFileSync(flag('--retro'), 'utf8')) : null // { doc, actions:[…], requested:[…] }
