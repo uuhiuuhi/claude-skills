@@ -21,6 +21,9 @@ export const SCHEMA_V1 = 'runner-feed/request/1'
 export const PURPOSES = ['feed', 'refill', 'retro']
 export const CHANNELS = ['feed', 'orch'] // feed = <상태>/runner-feed/queue/ · orch = <상태>/runner-feed/queue-orch/ (폴더로 출처를 정한다 · 불변식 5)
 export const PROJECTS = ['Baroos', 'BarosOne', 'BarosBid']
+// 일반 대기열(queue/)에 요청서를 낼 수 있는 창(👤 2026-12-26) — runner-feed 밖의 창만 reportRef(보고서 근거)를 쓴다
+export const FEED_ORIGINS = ['runner-feed', 'important-work', 'role-test-together', 'last-check']
+const REPORT_ORIGINS = FEED_ORIGINS.filter((o) => o !== 'runner-feed')
 
 // 처리 뒤 폴더(통일 · <상태>/runner-feed/ 아래 형제 폴더). BarosOne 의 옛 `queue/done/` 은 러너 창이 `done/` 으로 옮긴다.
 export const LAYOUT = { queue: 'queue', queueOrch: 'queue-orch', done: 'done', held: 'held', rejected: 'rejected', frozen: 'frozen' }
@@ -39,7 +42,8 @@ const TOP = {
   orch: ['sessionId', 'levelGen'],
 }
 const BASIS = ['repo', 'at', 'since', 'gatesAt', 'fingerprint']
-const STORY = ['title', 'ledgerLines', 'evidence', 'doneGate', 'dependsOn', 'expectedFiles', 'fiveCat', 'size', 'notes', 'epic', 'retroRef', 'answerRef']
+const STORY = ['title', 'ledgerLines', 'evidence', 'doneGate', 'dependsOn', 'expectedFiles', 'fiveCat', 'size', 'notes', 'epic', 'retroRef', 'answerRef', 'reportRef', 'runnerOptOut']
+const REPORT_REF = ['file', 'item']
 const RETRO_REF = ['doc', 'epic', 'actionNo', 'owner', 'fingerprint']
 const ANSWER = ['id', 'topic', 'answer', 'result', 'at', 'by', 'ref', 'note']
 const ANSWER_REF = ['ledgerLine', 'story', 'fingerprint', 'key']
@@ -48,7 +52,7 @@ const QUESTION = ['title', 'category', 'fingerprint', 'story', 'ledgerLine', 're
 const REFERENCE = ['candidates', 'retroActions', 'retroPending', 'gateCheck', 'notForRunner', 'carry', 'carryUpdate', 'techNotes', 'techSurveys', 'engineItems', 'answersTo', 'note', 'crossReview', 'converted']
 // v1 에만 있는 칸(혼합 판정용)
 const V1_ONLY = new Set(['requester', 'holdUntilDone', 'humanAnswers', 'applyBy', 'form', 'note', 'effortNote', 'notForRunner', 'carry', 'retroPending', 'techSurveys', 'engineItems', 'carryUpdate', 'techNotes', 'crossReview', 'candidates', 'retroActions'])
-const V2_ONLY = new Set(['origin', 'purpose', 'doneGate', 'dependsOn', 'answers', 'reference', 'retroRef', 'answerRef', 'sessionId', 'levelGen'])
+const V2_ONLY = new Set(['origin', 'purpose', 'doneGate', 'dependsOn', 'answers', 'reference', 'retroRef', 'answerRef', 'reportRef', 'runnerOptOut', 'sessionId', 'levelGen'])
 
 const SHA40 = /^[0-9a-f]{40}$/
 const SHORT_HEX = /^[0-9a-f]{7,39}$/
@@ -119,6 +123,9 @@ const LINE_BREAK_G = /[\r\n\u2028\u2029\u0085\u000b\u000c]+/g
 const BAD_TEXT = [[/⏸/, '「⏸」 기호(일반 ⏸ 문구 금지 — 선행은 dependsOn/doneGate 칸으로)'], [/이연\s*확정/, '「이연 확정」 문구(편성기가 그 절을 영구 제외)'], [LINE_BREAK, '줄바꿈(\\r·\\n·U+2028·U+2029·U+0085 등)']]
 const badText = (s, allowNewline = false) => BAD_TEXT.filter(([re, why]) => !(allowNewline && why === '줄바꿈') && re.test(String(s ?? ''))).map(([, why]) => why)
 
+/** 프로젝트 안 상대 경로인가 — 절대 경로 · 드라이브 · 역슬래시 · `.`/`..`/빈 조각 거부(feed-scan 회고 문서 경로와 같은 규칙). */
+const isRelPath = (p) => isStr(p, 300) && !p.includes('\\') && !/^\s*[A-Za-z]:/.test(p) && !p.split('/').some((x) => ['', '.', '..'].includes(x.trim()))
+
 const unknownKeys = (o, allowed, where, bad) => { for (const k of Object.keys(o)) if (!allowed.includes(k)) bad.push(`${where}: 모르는 칸 ${k}`) }
 const keyList = (v, where, bad) => {
   if (v === undefined) return []
@@ -154,8 +161,9 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
     if (typeof req.sessionId !== 'string' || !/^[A-Za-z0-9_-]{6,100}$/.test(req.sessionId)) bad.push('총괄 요청은 sessionId(세션 id) 필수')
     if (!Number.isInteger(req.levelGen) || req.levelGen < 0) bad.push('총괄 요청은 levelGen(읽은 권한 단계 세대 · 0 이상 정수) 필수')
     if (req.purpose === 'retro') bad.push('총괄은 retro 목적 요청을 낼 수 없다(회고 조치는 러너일감 경로만)')
-    if (req.answers !== undefined) bad.push('총괄은 answers(사람 답)를 낼 수 없다 — 사람 답은 러너일감 창만')
-  } else if (req.origin !== 'runner-feed') bad.push('일반 대기열 요청은 origin:"runner-feed" 만')
+    if (req.answers !== undefined) bad.push('총괄은 answers(사람 답)를 낼 수 없다 — 사람 답은 일반 대기열만')
+  } else if (!FEED_ORIGINS.includes(req.origin)) bad.push(`일반 대기열 요청의 origin 은 ${FEED_ORIGINS.join('/')} 중 하나만`)
+  else if (req.purpose === 'retro' && req.origin !== 'runner-feed') bad.push('retro 목적 요청은 origin:"runner-feed" 만(회고 조치는 러너일감 경로만)')
 
   // 기준(basis) — 작업 트리 기준 금지 · 40자리 커밋
   const b = req.basis
@@ -224,7 +232,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
       const dp = keyList(s.dependsOn, `${w}.dependsOn`, bad)
       const both = dg.filter((k) => dp.includes(k))
       if (both.length) bad.push(`${w}: 같은 선행을 doneGate·dependsOn 에 함께 적었다(${both.join(', ')}) — 하나만`)
-      // 근거 종류(원장 줄 · 회고 조치 · 사람 답) — 목적과 맞아야 한다(목적 섞임 = 거부)
+      // 근거 종류(원장 줄 · 회고 조치 · 사람 답 · 보고서 항목) — 목적과 맞아야 한다(목적 섞임 = 거부)
       const hasLedger = Array.isArray(lines) && lines.length > 0
       if (s.retroRef !== undefined) {
         const r = s.retroRef
@@ -239,12 +247,29 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
         }
       }
       if (s.answerRef !== undefined && (typeof s.answerRef !== 'string' || !answerIds.has(s.answerRef))) bad.push(`${w}: answerRef 가 answers[].id 에 없다`)
+      // 총괄(orch)도 쓸 수 없다 — 총괄 근거는 원장 줄만
+      const reportOk = channel === 'feed' && REPORT_ORIGINS.includes(req.origin)
+      if (s.reportRef !== undefined) {
+        const r = s.reportRef
+        if (!reportOk) bad.push(`${w}: reportRef 는 origin 이 ${REPORT_ORIGINS.join('/')} 인 일반 대기열 요청에만`)
+        if (!isObj(r)) bad.push(`${w}: reportRef 는 객체`)
+        else {
+          unknownKeys(r, REPORT_REF, `${w}.reportRef`, bad)
+          if (!isRelPath(r.file) || badText(r.file).length) bad.push(`${w}.reportRef: file(프로젝트 안 상대 경로 · 절대 경로·..·역슬래시 금지 · 한 줄 · ⏸ 없음) 필수`)
+          if (!isStr(r.item, 300) || badText(r.item).length) bad.push(`${w}.reportRef: item(항목 번호·행 번호·제목 · 한 줄 · ⏸ 없음) 필수`)
+        }
+      }
+      if (s.runnerOptOut !== undefined) {
+        if (s.runnerOptOut !== true) bad.push(`${w}: runnerOptOut 은 true 만(아니면 칸을 뺀다)`)
+        if (channel !== 'feed' || req.origin !== 'important-work') bad.push(`${w}: runnerOptOut 은 origin:"important-work" 요청에만`)
+      }
       if (req.purpose === 'retro') {
         if (s.retroRef === undefined) bad.push(`${w}: retro 목적 스토리는 retroRef 필수(목적 섞임)`)
         if (s.answerRef !== undefined) bad.push(`${w}: retro 목적 스토리에 answerRef 금지(목적 섞임)`)
+        if (s.reportRef !== undefined) bad.push(`${w}: retro 목적 스토리에 reportRef 금지(목적 섞임)`)
       } else {
         if (s.retroRef !== undefined) bad.push(`${w}: retroRef 는 retro 목적 요청에만(목적 섞임)`)
-        if (!hasLedger && s.answerRef === undefined) bad.push(`${w}: 근거 원장 줄(ledgerLines) 또는 answerRef 필수`)
+        if (!hasLedger && s.answerRef === undefined && !(reportOk && s.reportRef !== undefined)) bad.push(`${w}: 근거 원장 줄(ledgerLines) 또는 answerRef ${reportOk ? '또는 reportRef ' : ''}필수`)
         if (channel === 'orch' && !hasLedger) bad.push(`${w}: 총괄 요청 스토리는 근거 원장 줄 필수`)
       }
     })
@@ -497,10 +522,12 @@ export const storyFingerprint = (s, answer = null) => fingerprint(JSON.stringify
 /** 멱등 꼬리표 = 요청 id · 순번 · 내용 지문. */
 export const feedTag = (reqId, n, story, answer = null) => `러너일감 ${reqId}#${n}:${storyFingerprint(story, answer)}`
 
-/** 상태표 줄(고정 표기). dependsOn 이 있으면 편성기 표식 `⏸선행(a·b)` 만 쓴다 — 그 밖의 ⏸ 문구는 쓰지 않는다. */
+/** 편성기(story-ledger parseSprint optOut)가 편성 제외로 읽는 상태표 주석 — runnerOptOut 스토리에만. */
+const OPT_OUT_MARK = '⏸ 러너 편성 제외(대화형 창 전담)'
+/** 상태표 줄(고정 표기). dependsOn 이 있으면 편성기 표식 `⏸선행(a·b)` · runnerOptOut 이면 OPT_OUT_MARK 만 쓴다 — 그 밖의 ⏸ 문구는 쓰지 않는다. */
 export function renderStatusRow(key, story, reqId, n = 1, answer = null) {
   const dp = story.dependsOn ?? []
-  const tags = [...(dp.length ? [`⏸선행(${dp.map(dotted).join('·')})`] : []), feedTag(reqId, n, story, answer)]
+  const tags = [...(dp.length ? [`⏸선행(${dp.map(dotted).join('·')})`] : []), ...(story.runnerOptOut === true ? [OPT_OUT_MARK] : []), feedTag(reqId, n, story, answer)]
   return `  ${key}: backlog  # ${tags.join(' · ')}`
 }
 
@@ -510,6 +537,7 @@ export function renderEpicSection(key, story, reqId, n = 1, answer = null) {
   // 편성기 epicSection 은 제목 줄을 뺀 본문만 본다 — 제목에만 있는 목업 표식(「새 화면」·UX-DR-…)이 사라지지 않게 본문에 제목을 한 번 더(astra H6)
   const lines = [`### Story ${e}.${num}: ${oneLine(story.title)}`, '', `- 제목: ${oneLine(story.title)}`, `- 출처: ${feedTag(reqId, n, story, answer)}`, `- 근거: ${oneLine(story.evidence)}`]
   if (story.ledgerLines?.length) lines.push(`- 원장 줄: ${story.ledgerLines.map((x) => 'L' + x).join(', ')}`)
+  if (story.reportRef) lines.push(`- 보고서 근거: ${oneLine(story.reportRef.file)} — ${oneLine(story.reportRef.item)}`)
   if (story.retroRef) lines.push(`- 회고 조치: ${oneLine(story.retroRef.doc)} 에픽 ${story.retroRef.epic} #${story.retroRef.actionNo} (지문 ${story.retroRef.fingerprint})`)
   if (story.doneGate?.length) lines.push(`- 완료 확인한 앞 스토리: ${story.doneGate.map(dotted).join(', ')}`)
   if (story.dependsOn?.length) lines.push(`- 선행: ${story.dependsOn.map(dotted).join(', ')}`)
@@ -528,7 +556,7 @@ function renderedSafe(row, section, key) {
   if (/[\u2028\u2029\u0085\u000b\u000c\r]/.test(section + row)) return '줄바꿈 글자가 남았다'
   // 선행 라벨 줄은 우리가 쓴 `- 선행:` 하나뿐이어야 한다(편성기 parseDependsOn 의 줄머리 라벨 · 메모에 숨긴 depends-on 금지)
   if (lines.filter((l) => /^[ \t>*+_-]*(?:선행(?:\s*(?:조건|스토리))?|depends[-\s]?on)[*_]{0,2}\s*[:：]/i.test(l)).some((l) => !/^- 선행: [\d., ]+$/.test(l))) return '선행 라벨 줄이 끼어들었다'
-  if (!/^ {2}\d+-\d+[^:\s]*: backlog {2}# (⏸선행\([\d.·]+\) · )?러너일감 [A-Za-z0-9._-]+#\d+:[0-9a-f]{8}$/.test(row)) return '상태표 줄 모양이 다르다'
+  if (!/^ {2}\d+-\d+[^:\s]*: backlog {2}# (⏸선행\([\d.·]+\) · )?(⏸ 러너 편성 제외\(대화형 창 전담\) · )?러너일감 [A-Za-z0-9._-]+#\d+:[0-9a-f]{8}$/.test(row)) return '상태표 줄 모양이 다르다'
   return null
 }
 
@@ -596,7 +624,7 @@ export function absorbPlan(req, sprintText, { keys = [], retro = null, epicsText
   const answerOf = (s) => (s.answerRef ? (req.answers ?? []).find((a) => a.id === s.answerRef) ?? null : null)
   const retroUsed = new Set() // 한 계획 안에서 같은 회고 조치를 두 번 등재하지 않게(astra H8)
   const stories = (req.stories ?? []).map((s, i) => {
-    const base = { i, title: s.title, manual: !(s.ledgerLines?.length) && !!s.answerRef } // 사람 답 근거 = 러너 창 손 반영(자동 흡수 대상 아님)
+    const base = { i, title: s.title, manual: !(s.ledgerLines?.length) && (!!s.answerRef || !!s.reportRef) } // 사람 답·보고서 근거 = 러너 창 손 반영(자동 흡수 대상 아님)
     const fp = storyFingerprint(s, answerOf(s))
     const seen = tagsInSprint.get(`${req.id}#${i + 1}`)
     if (seen) {
@@ -713,8 +741,9 @@ function main(argv) {
     const keys = flag('--keys') ? flag('--keys').split(',').map((k) => k.trim() || null) : [] // 빈 자리는 null 로 둬 순번이 밀리지 않게(astra L2)
     if (keys.length > (d.request.stories ?? []).length) { console.log(`--keys 가 스토리 수(${d.request.stories.length})보다 많다`); return 2 }
     const p = absorbPlan(d.request, sprint, { epicsText: readFileSync(flag('--epics'), 'utf8').replace(/\r\n?/g, '\n'), keys, retro: retro ? { ...retro, requested: Array.isArray(retro.requested) ? new Set(retro.requested) : null } : null })
+    console.log(`요청서 ${d.request.id} · 출처 ${d.request.origin}\n`)
     for (const s of p.stories) {
-      console.log(`## [${s.i}] ${s.title} — ${s.action}${s.manual ? ' · 사람 답 근거(러너 창 손 반영)' : ''}${s.waitOn?.length ? ` · 대기: ${s.waitOn.join(', ')} done` : ''}${s.why ? ` · ${s.why}` : ''}${s.key ? ` · ${s.key}` : ''}`)
+      console.log(`## [${s.i}] ${s.title} — ${s.action}${s.manual ? ` · ${d.request.stories[s.i].answerRef ? '사람 답' : '보고서'} 근거(러너 창 손 반영)` : ''}${s.waitOn?.length ? ` · 대기: ${s.waitOn.join(', ')} done` : ''}${s.why ? ` · ${s.why}` : ''}${s.key ? ` · ${s.key}` : ''}`)
       if (s.row) console.log('\n상태표:\n```\n' + s.row + '\n```\nepics:\n```\n' + s.section + '```\n')
     }
     for (const a of p.answers) console.log(`- 답 ${a.id} ${a.topic} — 러너 창이 결정 창구에 「답 받음」으로 기록(자동 흡수 아님)`)

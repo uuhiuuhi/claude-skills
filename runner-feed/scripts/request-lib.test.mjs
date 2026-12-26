@@ -73,7 +73,7 @@ test('거부: 총괄 대기열 — 출처(폴더) 불일치 · 세션·세대·�
   assert.match(errs(orch({ answers: [{ id: 'a1', topic: 't', answer: '승인' }] }), { channel: 'orch' }), /answers\(사람 답\)를 낼 수 없다/)
   assert.match(errs(orch({ stories: [] , humanQuestions: [{ title: 'q' }] }), { channel: 'orch' }), /총괄 요청은 스토리 1건 이상/)
   assert.match(errs(orch({ stories: [story({ ledgerLines: [] })] }), { channel: 'orch' }), /근거 원장 줄 필수/)
-  assert.match(errs(orch()), /일반 대기열 요청은 origin:"runner-feed" 만/) // 총괄 요청이 일반 대기열에 들어오면 거부
+  assert.match(errs(orch()), /일반 대기열 요청의 origin 은 runner-feed\/important-work\/role-test-together\/last-check 중 하나만/) // 총괄 요청이 일반 대기열에 들어오면 거부
 })
 
 test('거부: 기준 불명(작업 트리·짧은 번호·없음) · 형식', () => {
@@ -495,6 +495,78 @@ test('astra M8: 확인 수단이 있으면 v2 기준 커밋도 러너 클론에�
   assert.equal(dispose(feed(), { resolveCommit: () => null }).disposition, 'hold')
   assert.equal(dispose(feed(), { resolveCommit: (r, s) => s }).disposition, 'accept')
 })
+// ── 다른 창(중요작업·역할별테스트·라스트점검)이 낸 요청서(👤 2026-12-26) ──
+const REPORT = { file: '_bmad-output/implementation-artifacts/LAST-CHECK-2026-12-26/REPORT.md', item: '찾은 것 3번' }
+const reported = (o = {}) => story({ ledgerLines: [], reportRef: REPORT, epic: 1, ...o })
+const SPRINT1 = 'development_status:\n  1-1-a: done\n'
+
+test('출처: 일반 대기열은 허용 목록 4개만 · 총괄 대기열은 orchestrator 만 · retro 는 러너일감만', () => {
+  for (const origin of ['important-work', 'role-test-together', 'last-check']) {
+    assert.deepEqual(validate(feed({ origin })).errors, [], origin)
+    assert.equal(dispose(feed({ origin })).disposition, 'accept', origin)
+    assert.match(errs(orch({ origin }), { channel: 'orch' }), /origin:"orchestrator" 필수/, origin)
+    const ref = { doc: 'r.md', epic: 3, actionNo: 1, owner: 'runner', fingerprint: 'd'.repeat(16) }
+    assert.match(errs(feed({ origin, purpose: 'retro', stories: [story({ ledgerLines: [], retroRef: ref })] })), /retro 목적 요청은 origin:"runner-feed" 만/, origin)
+  }
+  for (const origin of ['foo', undefined, ['last-check']]) assert.match(errs(feed({ origin })), /일반 대기열 요청의 origin 은/)
+})
+
+test('reportRef: 다른 창 요청만 근거로 인정 · 러너일감·총괄은 거부 · 근거 셋 다 없으면 거부', () => {
+  for (const origin of ['important-work', 'role-test-together', 'last-check']) assert.deepEqual(validate(feed({ origin, stories: [reported()] })).errors, [], origin)
+  const rf = errs(feed({ stories: [reported()] }))
+  assert.match(rf, /reportRef 는 origin 이 .* 요청에만/)
+  assert.match(rf, /근거 원장 줄\(ledgerLines\) 또는 answerRef 필수/) // 러너일감의 근거로 세지 않는다
+  assert.match(errs(feed({ stories: [reported({ ledgerLines: [35] })] })), /reportRef 는 origin 이/)
+  assert.match(errs(orch({ stories: [reported({ ledgerLines: [35] })] }), { channel: 'orch' }), /reportRef 는 origin 이/)
+  assert.match(errs(feed({ origin: 'last-check', stories: [story({ ledgerLines: [] })] })), /근거 원장 줄\(ledgerLines\) 또는 answerRef 또는 reportRef 필수/)
+})
+
+test('reportRef: 모양 오류 거부 · retro 목적 금지 · v1 에 섞이면 혼합', () => {
+  const e = (reportRef) => errs(feed({ origin: 'last-check', stories: [reported({ reportRef })] }))
+  for (const file of ['', '  ', undefined, '../x.md', 'docs/../../x.md', 'docs/ .. /x.md', '/etc/x.md', 'C:/x.md', 'docs\\x.md', './x.md', 'docs/⏸.md', 'a\nb.md']) assert.match(e({ ...REPORT, file }), /reportRef: file/, String(file))
+  for (const item of ['', ' ', undefined, 3, '⏸ 3번', '3번\n### Story 9.9: 가짜']) assert.match(e({ ...REPORT, item }), /reportRef: item/, String(item))
+  assert.match(e('REPORT.md#3'), /reportRef 는 객체/)
+  assert.match(e(null), /reportRef 는 객체/)
+  assert.match(e({ ...REPORT, line: 3 }), /reportRef: 모르는 칸 line/)
+  const ref = { doc: 'r.md', epic: 3, actionNo: 1, owner: 'runner', fingerprint: 'd'.repeat(16) }
+  assert.match(errs(feed({ purpose: 'retro', stories: [reported({ retroRef: ref })] })), /retro 목적 스토리에 reportRef 금지/)
+  assert.match(migrateV1(V1({ stories: [{ ...V1().stories[0], reportRef: REPORT }] })).reasons[0], /혼합/)
+})
+
+test('runnerOptOut: 중요작업만 · true 만 · 상태표 주석을 편성기가 편성 제외로 읽는다(두 모드) · 다시 처리하면 already', () => {
+  const req = feed({ id: 'iw-1', origin: 'important-work', stories: [reported({ runnerOptOut: true, dependsOn: ['1-1'] }), reported({ title: '러너 몫' })] })
+  assert.deepEqual(validate(req).errors, [])
+  for (const origin of ['runner-feed', 'role-test-together', 'last-check']) assert.match(errs(feed({ origin, stories: [story({ runnerOptOut: true })] })), /runnerOptOut 은 origin:"important-work" 요청에만/, origin)
+  assert.match(errs(orch({ stories: [story({ runnerOptOut: true })] }), { channel: 'orch' }), /runnerOptOut 은 origin/)
+  for (const v of [false, 'true', 1, null]) assert.match(errs(feed({ origin: 'important-work', stories: [story({ runnerOptOut: v })] })), /runnerOptOut 은 true 만/)
+  const [out, normal] = absorbPlan(req, SPRINT1).stories
+  assert.equal(out.action, 'register')
+  assert.match(out.row, /# ⏸선행\(1\.1\) · ⏸ 러너 편성 제외\(대화형 창 전담\) · 러너일감 iw-1#1:[0-9a-f]{8}$/)
+  assert.equal(parseSprint(out.row)[0].optOut, true)
+  assert.doesNotMatch(out.section, /⏸/)
+  assert.doesNotMatch(normal.row, /⏸/)
+  for (const config of [FULL, GUARDED]) {
+    const r = runPlan(['  1-1-a: done', out.row, normal.row], out.section + '\n' + normal.section, config)
+    assert.equal(r.picked(out.key), false)
+    assert.equal(r.picked(normal.key), true)
+  }
+  assert.equal(absorbPlan(req, SPRINT1 + out.row + '\n').stories[0].action, 'already')
+})
+
+test('plan: 보고서 근거 = 러너 창 손 반영 · epics 절에 보고서 줄 · 명령줄 출력에 출처', () => {
+  const req = feed({ origin: 'last-check', stories: [reported()] })
+  const [s] = absorbPlan(req, SPRINT1).stories
+  assert.equal(s.manual, true)
+  assert.ok(s.section.includes(`\n- 보고서 근거: ${REPORT.file} — ${REPORT.item}\n`))
+  assert.equal(absorbPlan(feed({ origin: 'last-check', stories: [reported({ ledgerLines: [35] })] }), SPRINT1).stories[0].manual, false)
+  const root = mkdtempSync(join(tmpdir(), 'rl-origin-'))
+  const at = (n, t) => { const f = join(root, n); writeFileSync(f, t, 'utf8'); return f }
+  const cli = fileURLToPath(new URL('./request-lib.mjs', import.meta.url))
+  const out = execFileSync('node', [cli, 'plan', at('r.json', JSON.stringify(req)), '--project', 'Baroos', '--sprint', at('s.yaml', SPRINT1), '--epics', at('e.md', '# Epics\n')], { encoding: 'utf8' })
+  assert.match(out, /출처 last-check/)
+  assert.match(out, /register · 보고서 근거\(러너 창 손 반영\)/)
+})
+
 test('astra L1: 자동 배정이 3자리를 넘으면 오류', () => {
   assert.ok(assignKeys([story({ epic: 2 })], 'development_status:\n  2-999-x: done\n')[0].error)
 })
