@@ -7,7 +7,7 @@ v1(`runner-feed/request/1`)은 더 내지 않는다 — 들어온 v1 은 아래 
 ## 대기열과 처리 뒤 폴더 (`<상태>/runner-feed/` 아래 형제 폴더로 통일)
 | 폴더 | 누가 넣나 | 뜻 |
 |---|---|---|
-| `queue/` | 러너일감 + 다른 창(중요작업·역할별테스트·라스트점검) | 일반 요청(`origin` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 중 넣는 창의 것) · 이름 순서대로 · **다른 창의 파일 이름 = `<id>.json`**(다르면 `validate`·`dispose`·`plan` 이 거부 · `queue/` 밖 초안은 이름을 안 본다 · 러너일감 파일은 종전대로 `<YYYYMMDD-HHMM>-feed.json`) · 같은 이름 파일이 이미 있으면 **덮어쓰지 않고** `id`·파일 이름의 시각을 함께 1분 늦춘다 |
+| `queue/` | 러너일감 + 다른 창(중요작업·역할별테스트·라스트점검) | 일반 요청(`origin` = `runner-feed`·`important-work`·`role-test-together`·`last-check` 중 넣는 창의 것) · 이름 순서대로 · **러너 창은 한 장을 상태표·epics 에 반영한 뒤 다음 장을 `plan` 한다**(둘을 먼저 `plan` 하면 같은 보고서 항목 중복을 못 잡는다) · **다른 창의 파일 이름 = `<id>.json`**(다르면 `validate`·`dispose`·`plan` 이 거부 · `queue/` 밖 초안은 이름을 안 본다 · 러너일감 파일은 종전대로 `<YYYYMMDD-HHMM>-feed.json`) · 같은 이름 파일이 이미 있으면 **덮어쓰지 않고** `id`·파일 이름의 시각을 함께 1분 늦춘다 |
 | `queue-orch/` | 총괄(권한 1단계 이상) | 총괄 요청(`origin:"orchestrator"`) — **출처는 폴더로 정한다**(자기 신고 아님 · PLAN 불변식 5) |
 | `done/` | 러너 창(뒤에 E3) | 처리 끝(받아서 반영함 · 답만 기록함) — BarosOne 의 옛 `queue/done/` 은 여기로 옮긴다 |
 | `held/` | 〃 | 보류(사유 한 줄) — 기준 불명 v1 · 사람이 볼 양식 밖 칸 등 |
@@ -101,7 +101,7 @@ v1 변환 규칙: `holdUntilDone` → `doneGate`(뜻 그대로) · `humanAnswers
 ## 러너 창이 반영하는 순서 (E3 전까지)
 1. `validate`(경로 = 넣힌 폴더) → 실패면 `rejected/`. v1 이면 `dispose` 로 처분.
 2. `basis.at` 뒤로 원장이 바뀌었으면 후보 줄이 아직 열려 있는지 머리 문장으로 다시 확인(회고 조치는 `retroRef` 의 문서·조치 번호·담당·지문으로).
-3. `plan` 결과대로 등재 — `register` 만 상태표 `backlog` + epics 절 · `wait`(doneGate 미완료)는 대기열에 그대로 · `invalid`·`conflict` 는 사유와 함께 `held/` · `need-recheck` 는 `feed-scan.mjs --retro-recheck <회고 문서> --id <요청 id> --out <파일>` 출력(현재 기준 커밋 판 문서의 조치 행 + 이미 요청한 조치 = 처리 이력 ∪ `queue/`·`held/`·`done/` 의 다른 retro 요청 · `--id` 의 자기 요청만 뺀다)을 `--retro` 로 주고 다시 — 행이 없어졌거나 담당이 runner 가 아니거나 다른 요청이 이미 낸 조치면 `invalid` · 재검사가 보류(exit 5)면 그 요청은 대기열에 그대로 두고 사유를 보고.
+3. `plan` 결과대로 등재 — `register` 만 상태표 `backlog` + epics 절 · `wait`(doneGate 미완료)는 대기열에 그대로 · `invalid`·`conflict` 는 사유와 함께 `held/`(같은 보고서 항목 중복은 선행 대기보다 먼저 `conflict` 로 판정된다) · `need-recheck` 는 `feed-scan.mjs --retro-recheck <회고 문서> --id <요청 id> --out <파일>` 출력(현재 기준 커밋 판 문서의 조치 행 + 이미 요청한 조치 = 처리 이력 ∪ `queue/`·`held/`·`done/` 의 다른 retro 요청 · `--id` 의 자기 요청만 뺀다)을 `--retro` 로 주고 다시 — 행이 없어졌거나 담당이 runner 가 아니거나 다른 요청이 이미 낸 조치면 `invalid` · 재검사가 보류(exit 5)면 그 요청은 대기열에 그대로 두고 사유를 보고.
 4. File List 겹침이 새로 생겼으면 그 스토리만 보류.
 5. `answers` → 결정 창구에 「답 받음」 · `humanQuestions` → 결정 창구(같은 지문은 다시 올리지 않음). 사람 답 근거 스토리(`answerRef` · 원장 줄 없음)는 러너 창 손 반영(자동 흡수 대상 아님).
    - 보고서 근거 스토리(`reportRef` · 원장 줄 없음)도 러너 창 손 반영 — 그 문서의 항목을 열어 보고 등재한다.

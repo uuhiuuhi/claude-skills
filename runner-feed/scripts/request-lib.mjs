@@ -261,7 +261,7 @@ export function validate(req, { channel = 'feed', project = null } = {}) {
         if (!isObj(r)) bad.push(`${w}: reportRef 는 객체`)
         else {
           unknownKeys(r, REPORT_REF, `${w}.reportRef`, bad)
-          if (!isRelPath(r.file) || badText(r.file).length) bad.push(`${w}.reportRef: file(프로젝트 안 상대 경로 · 절대 경로·..·역슬래시 금지 · 한 줄 · ⏸ 없음) 필수`)
+          if (!isRelPath(r.file) || badText(r.file).length || r.file.includes('—')) bad.push(`${w}.reportRef: file(프로젝트 안 상대 경로 · 절대 경로·..·역슬래시·긴 줄표(—) 금지 · 한 줄 · ⏸ 없음) 필수`)
           if (!isStr(r.item, 300) || badText(r.item).length) bad.push(`${w}.reportRef: item(항목 번호·행 번호·제목 · 한 줄 · ⏸ 없음) 필수`)
           if (reportOk && typeof r.file === 'string' && typeof r.item === 'string') {
             const rk = JSON.stringify([r.file.trim(), r.item.trim()])
@@ -548,7 +548,7 @@ const reportLine = (r) => `- 보고서 근거: ${oneLine(r.file)} — ${oneLine(
 function reportedIn(epicsText, ref) {
   const want = reportLine(ref)
   let story = null
-  for (const line of lfLines(epicsText)) {
+  for (const line of lfLines(String(epicsText).replace(/^\uFEFF/, ''))) {
     if (/^#{1,3}\s/.test(line)) story = /^### Story (\d+\.\d+):/.exec(line)?.[1] ?? null
     else if (line.trimEnd() === want) return { story }
   }
@@ -659,7 +659,12 @@ export function absorbPlan(req, sprintText, { keys = [], retro = null, epicsText
     }
     // 꼬리표는 요청 id 가 다르면 못 막는다 — 같은 보고서 항목이 epics 에 있으면 선행 대기와 무관하게 중복
     const dup = s.reportRef && epicsText != null ? reportedIn(epicsText, s.reportRef) : null
-    if (dup) return { ...base, action: 'conflict', why: `같은 보고서 항목이 이미 등재됨 — 중복${dup.story ? `(스토리 ${dup.story})` : ''}` }
+    if (dup) {
+      const at = dup.story ? `(스토리 ${dup.story})` : ''
+      // 같은 요청의 epics 절만 먼저 들어가고 상태표 줄이 빠진 경우(반만 등재) — 중복이 아니라 복구 대상(sol 12-26)
+      if (epicsText.includes(feedTag(req.id, i + 1, s, answerOf(s)))) return { ...base, action: 'conflict', why: `epics 절은 있는데 상태표 줄이 없다 — 복구 대상${at}` }
+      return { ...base, action: 'conflict', why: `같은 보고서 항목이 이미 등재됨 — 중복${at}` }
+    }
     const d = gateDecision(s, text)
     if (d.action !== 'register') return { ...base, ...d }
     if (s.retroRef) {

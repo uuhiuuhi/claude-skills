@@ -611,6 +611,9 @@ test('plan: 같은 보고서 항목이 다른 요청 id 로 이미 epics 에 있
   assert.equal(again({}, `# Epics\n\n### Story 1.2: x\n\n## 부록\n- 보고서 근거: ${REPORT.file} — ${REPORT.item}\n`).why, '같은 보고서 항목이 이미 등재됨 — 중복') // 스토리 절 밖이면 번호 없이
   for (const item of ['찾은 것 3번 추가', '찾은 것 3', '찾은 것']) assert.equal(again({ reportRef: { ...REPORT, item } }).action, 'register', item)
   assert.equal(absorbPlan(first, sprint, { epicsText }).stories[0].action, 'already')
+  assert.equal(absorbPlan(first, SPRINT1, { epicsText }).stories[0].why, 'epics 절은 있는데 상태표 줄이 없다 — 복구 대상(스토리 1.2)') // 반만 등재(sol 12-26)
+  assert.equal(again({}, '\uFEFF' + `- 보고서 근거: ${REPORT.file} — ${REPORT.item}\n`).action, 'conflict') // 선두 BOM
+  assert.match(errs(feed({ origin: 'last-check', stories: [reported({ reportRef: { file: 'a.md — b', item: 'c' } })] })), /reportRef: file\(/) // 줄표가 든 file 은 file·item 경계를 흐린다
   assert.equal(absorbPlan(feed({ id: 'feed-x', stories: [story({ epic: 1 })] }), sprint, { epicsText }).stories[0].action, 'register') // 보고서 근거 없는 러너일감은 그대로
 })
 
