@@ -1,6 +1,6 @@
 ---
 name: git-runner
-description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서만 하는 배포 줄. 작업 창·러너 지휘 창은 리뷰·done 뒤 「배포 요청서」(JSON) 한 장을 대기열에 넣고 끝내고, 예약 작업 BaroOS-gitrunner 가 1분마다 1건씩 최신 main 과 합치기 → 합친 판 검사 → main 푸시(먼저) → 운영 DB 덧셈만 자동 적용 → 화면 배포(Cloudflare Workers) → 실측(RED 면 되돌림) → RELEASE-LOG·태그까지 한다. 배포 안 하는 시간(기본 평일 08:50~11:50·13:00~18:30 · 토·일·공휴일은 종일 배포)에는 사람이 직접 요청한 건만 처리하고 나머지는 「미리 검사」만 돌려 둔다. 기술 판정은 자동 검사로 하고(허용 값 목록 넓히기·발송 함수 이름표 줄·유일 색인은 운영 실측 뒤 자동 · 기존 Edge Function 코드 수정은 교차 검토 기록이 있으면 자동 배포 · 실패 시 직전 main 판으로 되돌림), 예약 실행·외부 발송·자료 삭제·새 Edge Function 처럼 업무에 닿는 변경은 요청서의 업무 영향 문장(businessImpact)으로 사람에게 묻는다(승인 C안 · 2026-11-29). "배포 요청 넣어줘", "깃러너 설치", "깃러너 상태", "배포 줄 어떻게 돼", "멈춘 배포 요청 봐줘"에 사용한다. 정본 = GitHub uuhiuuhi/claude-skills `git-runner/` (v0.1 · 2026-11-11).
+description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서만 하는 배포 줄. 작업 창·러너 지휘 창은 리뷰·done 뒤 「배포 요청서」(JSON) 한 장을 대기열에 넣고 끝내고, 예약 작업 BaroOS-gitrunner 가 5분마다 1건씩 최신 main 과 합치기 → 합친 판 검사 → main 푸시(먼저) → 운영 DB 덧셈만 자동 적용 → 화면 배포(Cloudflare Workers) → 실측(RED 면 되돌림) → RELEASE-LOG·태그까지 한다. 배포 안 하는 시간(기본 평일 08:50~11:50·13:00~18:30 · 토·일·공휴일은 종일 배포)에는 사람이 직접 요청한 건만 처리하고 나머지는 「미리 검사」만 돌려 둔다. 기술 판정은 자동 검사로 하고(허용 값 목록 넓히기·발송 함수 이름표 줄·유일 색인은 운영 실측 뒤 자동 · 기존 Edge Function 코드 수정은 교차 검토 기록이 있으면 자동 배포 · 실패 시 직전 main 판으로 되돌림), 예약 실행·외부 발송·자료 삭제·새 Edge Function 처럼 업무에 닿는 변경은 요청서의 업무 영향 문장(businessImpact)으로 사람에게 묻는다(승인 C안 · 2026-11-29). "배포 요청 넣어줘", "깃러너 설치", "깃러너 상태", "배포 줄 어떻게 돼", "멈춘 배포 요청 봐줘"에 사용한다. 정본 = GitHub uuhiuuhi/claude-skills `git-runner/` (v0.1 · 2026-11-11).
 ---
 
 # git-runner (v0.1 · 2026-11-11)
@@ -15,7 +15,7 @@ description: 깃러너 — 배포·main 반영을 한 곳(예약 작업)에서�
 | `gitrunner-state.mjs` | 단계 기록(`phase`) · 부작용 진입 표식(`side-effect`) · 고아 판정(`recover`) · held 재투입(`retry`) · 반영 증거(`evidence` · 읽기만) — 시험 `gitrunner-state.test.mjs`(단위) · `gitrunner-e1.itest.mjs`(진짜 gitrunner.sh 를 임시 폴더·가짜 도구로) |
 | `gitrunner-lib.mjs` | 요청서 검사(`validate`) · 칸 읽기(`get`) · 교체되는 함수/뷰·유일 색인 찾기(`replaced`) · 운영 적용 묶음 만들기(`build-apply` = 한 트랜잭션 · 이미 적용 가드 · 장부 기록) · 결과 파일(`result`) · C안 판정(`db-plan`·`widen-sql`·`widen-check`·`label-only`·`unique-plan`·`count-of` · 시험 `gitrunner-lib.test.mjs` = `node --test`) |
 | `run-gitrunner-hidden.ps1` | 예약 작업 실행기. 할 일(대기열 · running/ 에 남은 것 · held/*.retry)이 없으면 bash 도 띄우지 않고 끝 |
-| `register-gitrunner-task.ps1` | 예약 작업 등록(1분 반복 · IgnoreNew) — **사람이 한 번 실행**(대화 창 자동 실행 모드는 지속 실행 등록을 막는다) |
+| `register-gitrunner-task.ps1` | 예약 작업 등록(스크립트 기본값 1분 반복 · 운영 PC 의 `BaroOS-gitrunner` 는 5분 간격 — 다시 등록하면 1분으로 돌아가니 간격 확인 · IgnoreNew) — **사람이 한 번 실행**(대화 창 자동 실행 모드는 지속 실행 등록을 막는다) |
 | `references/REQUEST-FORM.md` | 요청서 양식·제출법·결과 위치 — 요청하는 창에 이 파일을 알려 준다 |
 
 ## 흐름
